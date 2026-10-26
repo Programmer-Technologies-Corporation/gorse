@@ -28,6 +28,21 @@ import (
 
 const defaultVectorSize = 4
 
+func TestInvalidVectorStoreURLsDoNotExposeCredentials(t *testing.T) {
+	for _, path := range []string{
+		"unknown://username:private@host",
+		"qdrant://bad port?apiKey=private",
+		"qdrant://host:65536?apiKey=private",
+		"qdrant://host?apiKey=private%zz",
+		"qdrant://host?apiKey=private&poolSize=-1",
+	} {
+		_, err := Open(path, "")
+		if assert.Error(t, err) {
+			assert.NotContains(t, err.Error(), "private")
+		}
+	}
+}
+
 func TestHalfBytes(t *testing.T) {
 	values := []uint16{0x0001, 0x3c00, 0x7e01, 0xffff}
 	encoded := Float16Bytes(values)

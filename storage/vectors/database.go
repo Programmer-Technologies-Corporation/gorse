@@ -16,6 +16,7 @@ package vectors
 
 import (
 	"context"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -232,5 +233,24 @@ func Open(path, tablePrefix string, opts ...storage.Option) (Database, error) {
 			return creator(path, tablePrefix, opts...)
 		}
 	}
-	return nil, errors.Errorf("Unknown database: %s", path)
+	return nil, errors.New("unknown vector database")
+}
+
+// Parsing errors from net/url can include the full connection string. Never
+// include credentials from the authority or query in an error sent to logs.
+func parseRemoteURL(path string) (*url.URL, url.Values, error) {
+	u, err := url.Parse(path)
+	if err != nil || u.Hostname() == "" {
+		return nil, nil, errors.New("invalid vector store URL")
+	}
+	if port := u.Port(); port != "" {
+		if value, err := strconv.ParseUint(port, 10, 16); err != nil || value == 0 {
+			return nil, nil, errors.New("invalid vector store port")
+		}
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, nil, errors.New("invalid vector store query parameters")
+	}
+	return u, query, nil
 }

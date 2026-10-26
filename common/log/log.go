@@ -280,8 +280,6 @@ func RedactDBURL(rawURL string) string {
 }
 
 // isDBCredentialKey matches documented connection credentials and SDK auth fields.
-// The vector database SDK fields below are sensitive when present, although
-// Gorse's current vector adapters do not read authentication from URL queries.
 func isDBCredentialKey(key string) bool {
 	key = strings.NewReplacer("-", "", "_", "", ".", "").Replace(strings.ToLower(key))
 	switch key {

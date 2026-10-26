@@ -30,7 +30,7 @@ data_store = "mysql://gorse:gorse_pass@tcp(localhost:3306)/gorse"
 #   hnsw://<path>[?m=32&ef_construction=200&ef_search=100&precision=auto]
 #     VideoHub fork: persistent, incrementally updated HNSW index owned by the
 #     master, see docs/videohub/README.md.
-#   qdrant://<host>:<port>
+#   qdrant://<host>[:<port>][?apiKey=<key>&useTLS=true&skipCompatibilityCheck=false&poolSize=3&keepAliveTime=10&keepAliveTimeout=2&versionCheckTimeout=1m]
 #   weaviate://<host>:<port>
 #   weaviates://<host>:<port>
 #   milvus://<host>:<port>

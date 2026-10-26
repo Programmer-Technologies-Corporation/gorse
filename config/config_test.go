@@ -36,7 +36,7 @@ func TestRedacted(t *testing.T) {
 		Database: DatabaseConfig{
 			DataStore:   "postgres://localhost/gorse?user=data-user&password=data-password&sslmode=require",
 			CacheStore:  "redis://cache:password@localhost:6379?protocol=3",
-			VectorStore: "qdrant://localhost:6334?api_key=vector-api-key&timeout=5",
+			VectorStore: "qdrant://localhost:6334?apiKey=vector%2Bapi%26key&useTLS=true",
 		},
 		Master: MasterConfig{
 			DashboardPassword: "p",
@@ -63,7 +63,7 @@ func TestRedacted(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "postgres://localhost/gorse?password=******&sslmode=require&user=******", masked.Database.DataStore)
 	assert.Equal(t, "redis://******:******@localhost:6379?protocol=3", masked.Database.CacheStore)
-	assert.Equal(t, "qdrant://localhost:6334?api_key=******&timeout=5", masked.Database.VectorStore)
+	assert.Equal(t, "qdrant://localhost:6334?apiKey=******&useTLS=true", masked.Database.VectorStore)
 	assert.Equal(t, "******", masked.Master.DashboardPassword)
 	assert.Equal(t, "******", masked.Master.AdminAPIKey)
 	assert.Equal(t, "******", masked.Server.APIKey)
