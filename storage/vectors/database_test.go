@@ -35,6 +35,10 @@ func TestInvalidVectorStoreURLsDoNotExposeCredentials(t *testing.T) {
 		"qdrant://host:65536?apiKey=private",
 		"qdrant://host?apiKey=private%zz",
 		"qdrant://host?apiKey=private&poolSize=-1",
+		"milvus://name:private@host:bad/db",
+		"milvus://name:private@host?enableTLSAuth=invalid",
+		"weaviate://host?apiKey=private&timeout=invalid",
+		"weaviates://host?apiKey=private%zz",
 	} {
 		_, err := Open(path, "")
 		if assert.Error(t, err) {
