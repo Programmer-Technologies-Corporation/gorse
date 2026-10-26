@@ -98,6 +98,10 @@ func TestRedactSecret(t *testing.T) {
 
 func TestRedactDBURL(t *testing.T) {
 	assert.Empty(t, RedactDBURL(""))
+	assert.Equal(t, "milvus://******:******@localhost:19530/data?apiKey=******&enableTLSAuth=true",
+		RedactDBURL("milvus://admin:p%40ss@localhost:19530/data?apiKey=a%2Bb%26c&enableTLSAuth=true"))
+	assert.Equal(t, "weaviates://localhost?apiKey=******&timeout=1s",
+		RedactDBURL("weaviates://localhost?apiKey=a%2Bb%26c&timeout=1s"))
 	assert.Equal(t, "sqlite://data/data.sqlite",
 		RedactDBURL("sqlite://data/data.sqlite"))
 	assert.Equal(t, "sqlite://:memory:",
