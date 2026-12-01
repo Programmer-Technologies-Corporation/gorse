@@ -24,6 +24,7 @@ import (
 	"github.com/gorse-io/gorse/storage"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type ProxyTestSuite struct {
@@ -47,7 +48,7 @@ func (suite *ProxyTestSuite) SetupSuite() {
 		err = suite.server.Serve(lis)
 		suite.NoError(err)
 	}()
-	suite.clientConn, err = grpc.Dial(lis.Addr().String(), grpc.WithInsecure())
+	suite.clientConn, err = grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	suite.NoError(err)
 	suite.Database = NewProxyClient(suite.clientConn)
 }
@@ -66,14 +67,14 @@ func TestProxy(t *testing.T) {
 // only DescribeCollection.
 func (suite *ProxyTestSuite) TestSentinelErrors() {
 	ctx := suite.T().Context()
-	_, err := suite.Database.GetVectors(ctx, "missing", []string{"a"})
+	_, err := suite.GetVectors(ctx, "missing", []string{"a"})
 	suite.ErrorIs(err, storage.ErrNotFound)
-	_, err = suite.Database.QueryVectors(ctx, "missing", Vector{Values: make([]float32, defaultVectorSize)}, nil, 1)
+	_, err = suite.QueryVectors(ctx, "missing", Vector{Values: make([]float32, defaultVectorSize)}, nil, 1)
 	suite.ErrorIs(err, storage.ErrNotFound)
-	_, err = suite.Database.CountVectors(ctx, "missing")
+	_, err = suite.CountVectors(ctx, "missing")
 	suite.ErrorIs(err, storage.ErrNotFound)
-	suite.ErrorIs(suite.Database.DeleteVectors(ctx, "missing", time.Now()), storage.ErrNotFound)
-	suite.ErrorIs(suite.Database.DeleteCollection(ctx, "missing"), storage.ErrNotFound)
-	suite.NoError(suite.Database.AddCollection(ctx, "dup", defaultVectorSize, Cosine, VectorConfig{}))
-	suite.ErrorIs(suite.Database.AddCollection(ctx, "dup", defaultVectorSize, Cosine, VectorConfig{}), storage.ErrAlreadyExists)
+	suite.ErrorIs(suite.DeleteVectors(ctx, "missing", time.Now()), storage.ErrNotFound)
+	suite.ErrorIs(suite.DeleteCollection(ctx, "missing"), storage.ErrNotFound)
+	suite.NoError(suite.AddCollection(ctx, "dup", defaultVectorSize, Cosine, VectorConfig{}))
+	suite.ErrorIs(suite.AddCollection(ctx, "dup", defaultVectorSize, Cosine, VectorConfig{}), storage.ErrAlreadyExists)
 }

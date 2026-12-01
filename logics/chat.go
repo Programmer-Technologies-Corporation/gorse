@@ -126,7 +126,10 @@ func parseArrayFromCompletion(completion string) []string {
 		}
 		if codeBlock, ok := n.(*ast.FencedCodeBlock); ok {
 			if string(codeBlock.Language(source)) == "json" {
-				bytes := codeBlock.Text(source)
+				bytes := codeBlock.Lines().Value(source)
+				if len(bytes) == 0 {
+					return nil
+				}
 				if bytes[0] == '[' {
 					var temp []any
 					err := json.Unmarshal(bytes, &temp)
@@ -152,7 +155,7 @@ func parseArrayFromCompletion(completion string) []string {
 				return []string{string(bytes)}
 			} else if string(codeBlock.Language(source)) == "csv" {
 				// If the code block is CSV, retrieve 1st column as IDs.
-				bytes := codeBlock.Text(source)
+				bytes := codeBlock.Lines().Value(source)
 				lines := strings.Split(string(bytes), "\n")
 				var result []string
 				for _, line := range lines {

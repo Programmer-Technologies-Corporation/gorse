@@ -126,6 +126,7 @@ func studyMeasure(t *testing.T, action func()) map[string]any {
 	runtime.ReadMemStats(&after)
 	cpuAfter, err := p.Times()
 	require.NoError(t, err)
-	return map[string]any{"wall_ms": float64(elapsed) / float64(time.Millisecond) / studyIterations, "cpu_ms": (cpuAfter.Total() - cpuBefore.Total()) * 1000 / studyIterations,
+	cpuSeconds := (cpuAfter.User - cpuBefore.User) + (cpuAfter.System - cpuBefore.System)
+	return map[string]any{"wall_ms": float64(elapsed) / float64(time.Millisecond) / studyIterations, "cpu_ms": cpuSeconds * 1000 / studyIterations,
 		"allocated_bytes": (after.TotalAlloc - before.TotalAlloc) / studyIterations, "heap_delta_bytes_total": int64(after.HeapAlloc) - int64(before.HeapAlloc)}
 }

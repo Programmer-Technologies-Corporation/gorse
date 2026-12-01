@@ -244,7 +244,7 @@ func copyBackViewCounts(t *testing.T, client *sql.DB, itemsTable, countsTable st
 	t.Helper()
 	tx, err := client.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	result, err := tx.Exec("UPDATE " + itemsTable + " i JOIN " + countsTable + " c ON i.item_id=c.item_id SET i.labels=JSON_SET(i.labels,'$.viewCount',c.view_count) WHERE JSON_TYPE(i.labels)='OBJECT' AND NOT JSON_CONTAINS_PATH(i.labels,'one','$.viewCount')")
 	require.NoError(t, err)
 	affected, err := result.RowsAffected()

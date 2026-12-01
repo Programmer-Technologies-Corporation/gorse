@@ -195,7 +195,6 @@ func (m *Master) reloadConfigFromFile() error {
 
 	m.ConfigMutex.Lock()
 	m.Config = newConfig
-	m.RestServer.Config = newConfig
 	m.ConfigMutex.Unlock()
 
 	select {
