@@ -70,6 +70,8 @@ func TestChatReranker(t *testing.T) {
 }
 
 func TestParseArrayFromCompletion(t *testing.T) {
+	assert.Empty(t, parseArrayFromCompletion("```json\n```"))
+
 	// parse JSON object
 	completion := "```json\n{\"a\": 1, \"b\": 2}\n```"
 	parsed := parseArrayFromCompletion(completion)

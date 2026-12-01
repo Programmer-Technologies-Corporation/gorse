@@ -41,11 +41,11 @@ func (suite *HNSWTestSuite) SetupSuite() {
 	var err error
 	suite.Database, err = Open(storage.HNSWPrefix+suite.T().TempDir(), "gorse_")
 	suite.Require().NoError(err)
-	suite.Require().NoError(suite.Database.Init())
+	suite.Require().NoError(suite.Init())
 }
 
 func (suite *HNSWTestSuite) TearDownSuite() {
-	suite.NoError(suite.Database.Close())
+	suite.NoError(suite.Close())
 }
 
 func TestHNSW(t *testing.T) {

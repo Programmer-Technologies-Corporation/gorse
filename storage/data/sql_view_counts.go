@@ -69,8 +69,9 @@ func (d *SQLDatabase) itemSelectColumns() string {
 
 func splitItemViewCount(item Item) (Item, *int64, error) {
 	object, ok := item.Labels.(map[string]any)
-	if !ok || !((object["platform"] == "twitch" && object["externalKind"] == "Live") ||
-		(object["platform"] == "youtube" && object["externalKind"] == "Video")) {
+	isTwitchLive := object["platform"] == "twitch" && object["externalKind"] == "Live"
+	isYouTubeVideo := object["platform"] == "youtube" && object["externalKind"] == "Video"
+	if !ok || !isTwitchLive && !isYouTubeVideo {
 		return item, nil, nil
 	}
 	// Parse just the scalar with UseNumber so int64 precision is retained.
