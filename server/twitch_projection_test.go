@@ -61,13 +61,21 @@ func (suite *ServerTestSuite) TestTwitchProjectionIntentDoesNotChangeOrdinaryUps
 }
 
 func (suite *ServerTestSuite) TestMySQLTwitchProjectionKeepsPatchedVectorInIndex() {
+	suite.testMySQLTwitchProjectionKeepsPatchedVectorInIndex("")
+}
+
+func (suite *ServerTestSuite) TestMySQLEmbeddingTwitchProjectionKeepsPatchedVectorInIndex() {
+	suite.testMySQLTwitchProjectionKeepsPatchedVectorInIndex("split")
+}
+
+func (suite *ServerTestSuite) testMySQLTwitchProjectionKeepsPatchedVectorInIndex(mode string) {
 	uri := os.Getenv("TWITCH_COUNT_MYSQL_URI")
 	if uri == "" {
 		suite.T().Skip("TWITCH_COUNT_MYSQL_URI is not set")
 	}
 	original := suite.DataClient
 	db, err := data.Open(uri, fmt.Sprintf("api_%d_", time.Now().UnixNano()),
-		storage.WithIsolationLevel("READ-COMMITTED"), storage.WithSeparateTwitchViewCounts(true))
+		storage.WithIsolationLevel("READ-COMMITTED"), storage.WithSeparateTwitchViewCounts(true), storage.WithItemEmbeddingsMode(mode))
 	suite.Require().NoError(err)
 	suite.Require().NoError(db.Init())
 	suite.DataClient = db
@@ -115,13 +123,21 @@ func (suite *ServerTestSuite) TestMySQLTwitchProjectionKeepsPatchedVectorInIndex
 }
 
 func (suite *ServerTestSuite) TestMySQLYouTubeCountProjectionKeepsRecommendationsAndHealsIndex() {
+	suite.testMySQLYouTubeCountProjectionKeepsRecommendationsAndHealsIndex("")
+}
+
+func (suite *ServerTestSuite) TestMySQLEmbeddingYouTubeProjectionKeepsRecommendationsAndHealsIndex() {
+	suite.testMySQLYouTubeCountProjectionKeepsRecommendationsAndHealsIndex("split")
+}
+
+func (suite *ServerTestSuite) testMySQLYouTubeCountProjectionKeepsRecommendationsAndHealsIndex(mode string) {
 	uri := os.Getenv("TWITCH_COUNT_MYSQL_URI")
 	if uri == "" {
 		suite.T().Skip("TWITCH_COUNT_MYSQL_URI is not set")
 	}
 	original := suite.DataClient
 	db, err := data.Open(uri, fmt.Sprintf("api_yt_%d_", time.Now().UnixNano()),
-		storage.WithIsolationLevel("READ-COMMITTED"), storage.WithSeparateTwitchViewCounts(true))
+		storage.WithIsolationLevel("READ-COMMITTED"), storage.WithSeparateTwitchViewCounts(true), storage.WithItemEmbeddingsMode(mode))
 	suite.Require().NoError(err)
 	suite.Require().NoError(db.Init())
 	suite.DataClient = db

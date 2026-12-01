@@ -7,6 +7,7 @@ import (
 
 type Options struct {
 	SeparateTwitchViewCounts bool
+	ItemEmbeddingsMode       string
 	IsolationLevel           string
 	MaxOpenConns             int
 	MaxIdleConns             int
@@ -79,4 +80,10 @@ func NewOptions(opts ...Option) Options {
 // WithSeparateTwitchViewCounts opts into the coordinated MySQL storage layout.
 func WithSeparateTwitchViewCounts(enabled bool) Option {
 	return func(o *Options) { o.SeparateTwitchViewCounts = enabled }
+}
+
+// WithItemEmbeddingsMode selects off, compatible (read/rehydrate), or split.
+// Enabling split requires a separately established fence against old binaries.
+func WithItemEmbeddingsMode(mode string) Option {
+	return func(o *Options) { o.ItemEmbeddingsMode = mode }
 }

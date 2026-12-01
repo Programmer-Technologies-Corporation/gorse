@@ -23,6 +23,7 @@ import (
 	"net/http/pprof"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -62,10 +63,11 @@ const (
 
 // RestServer implements a REST-ful API server.
 type RestServer struct {
-	Config       *config.Config
-	CacheClient  cache.Database
-	DataClient   data.Database
-	VectorClient vectors.Database
+	storageRestartRequired atomic.Bool
+	Config                 *config.Config
+	CacheClient            cache.Database
+	DataClient             data.Database
+	VectorClient           vectors.Database
 
 	HttpHost string
 	HttpPort int
@@ -94,6 +96,11 @@ func (r *CountingReadCloser) Read(p []byte) (int, error) {
 
 // StartHttpServer starts the REST-ful API server.
 func (s *RestServer) StartHttpServer(container *restful.Container) {
+	s.prepareHttpServer(container)
+	s.serveHttp()
+}
+
+func (s *RestServer) prepareHttpServer(container *restful.Container) {
 	// register restful APIs
 	s.CreateWebService()
 	container.Add(s.WebService)
@@ -142,6 +149,9 @@ func (s *RestServer) StartHttpServer(container *restful.Container) {
 		Addr:    fmt.Sprintf("%s:%d", s.HttpHost, s.HttpPort),
 		Handler: container,
 	}
+}
+
+func (s *RestServer) serveHttp() {
 	if err := s.HttpServer.ListenAndServe(); err != http.ErrServerClosed {
 		log.Logger().Fatal("failed to start http server", zap.Error(err))
 	}
@@ -2116,7 +2126,7 @@ func (s *RestServer) checkHealth() HealthStatus {
 	healthStatus.CacheStoreError = s.CacheClient.Ping()
 	healthStatus.DataStoreConnected = healthStatus.DataStoreError == nil
 	healthStatus.CacheStoreConnected = healthStatus.CacheStoreError == nil
-	healthStatus.Ready = healthStatus.DataStoreConnected && healthStatus.CacheStoreConnected
+	healthStatus.Ready = healthStatus.DataStoreConnected && healthStatus.CacheStoreConnected && !s.storageRestartRequired.Load()
 	return healthStatus
 }
 

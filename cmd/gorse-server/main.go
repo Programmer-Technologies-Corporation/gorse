@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
@@ -71,8 +72,11 @@ var serverCommand = &cobra.Command{
 		done := make(chan struct{})
 		go func() {
 			sigint := make(chan os.Signal, 1)
-			signal.Notify(sigint, os.Interrupt)
-			<-sigint
+			signal.Notify(sigint, os.Interrupt, syscall.SIGTERM)
+			select {
+			case <-sigint:
+			case <-s.Done():
+			}
 			s.Shutdown()
 			close(done)
 		}()
@@ -80,6 +84,9 @@ var serverCommand = &cobra.Command{
 		// start server
 		s.Serve()
 		<-done
+		if s.RequiresRestart() {
+			log.Logger().Fatal("database configuration changed; restart required")
+		}
 		log.Logger().Info("stop gorse server successfully")
 	},
 }

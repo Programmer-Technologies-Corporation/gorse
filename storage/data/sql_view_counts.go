@@ -59,12 +59,17 @@ func (d *SQLDatabase) itemSelectColumns() string {
 	}
 	base := mysqlIdentifier(d.ItemsTable())
 	counts := mysqlIdentifier(d.itemViewCountsTable())
+	embedded := base + ".labels"
 	labels := fmt.Sprintf(`CASE WHEN JSON_TYPE(%[1]s.labels) = 'OBJECT'
 		AND NOT JSON_CONTAINS_PATH(%[1]s.labels, 'one', '$.viewCount')
-		THEN COALESCE((SELECT JSON_SET(%[1]s.labels, '$.viewCount', counts.view_count)
-		FROM %[2]s counts WHERE counts.item_id = %[1]s.item_id), %[1]s.labels)
-		ELSE %[1]s.labels END AS labels`, base, counts)
-	return "item_id, is_hidden, categories, time_stamp, " + labels + ", comment"
+		THEN COALESCE((SELECT JSON_SET((%[3]s), '$.viewCount', counts.view_count)
+		FROM %[2]s counts WHERE counts.item_id = %[1]s.item_id), (%[3]s))
+		ELSE (%[3]s) END AS labels`, base, counts, embedded)
+	columns := "item_id, is_hidden, categories, time_stamp, " + labels + ", comment"
+	if d.itemEmbeddingsEnabled() {
+		columns += fmt.Sprintf(`, CASE WHEN JSON_TYPE(%[1]s.labels)='OBJECT' AND NOT JSON_CONTAINS_PATH(%[1]s.labels,'one','$.embedding') THEN (SELECT e.embedding_json FROM %[2]s e WHERE e.item_id=%[1]s.item_id) ELSE NULL END AS gorse_embedding_json`, base, mysqlIdentifier(d.itemEmbeddingsTable()))
+	}
+	return columns
 }
 
 func splitItemViewCount(item Item) (Item, *int64, error) {
@@ -131,14 +136,14 @@ type sqlProjectionComparison struct {
 	LabelsEqual     bool      `gorm:"column:labels_equal"`
 }
 
-func projectionComparisonSelect(ids []string, rows map[string]SQLItem) (string, []any) {
+func (d *SQLDatabase) projectionComparisonSelect(ids []string, rows map[string]SQLItem) (string, []any) {
 	var categories, labels strings.Builder
 	categories.WriteString("CASE item_id")
 	labels.WriteString("CASE item_id")
 	categoryArgs, labelArgs := make([]any, 0, 2*len(ids)), make([]any, 0, 2*len(ids))
 	for _, id := range ids {
 		categories.WriteString(" WHEN ? THEN categories = CAST(? AS JSON)")
-		labels.WriteString(" WHEN ? THEN labels = CAST(? AS JSON)")
+		labels.WriteString(" WHEN ? THEN (" + d.itemEmbeddingLabelsExpression() + ") = CAST(? AS JSON)")
 		categoryArgs = append(categoryArgs, id, rows[id].Categories)
 		labelArgs = append(labelArgs, id, rows[id].Labels)
 	}
@@ -225,11 +230,21 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 			}
 		}
 		decisions.evaluate(ViewCountBranchUnsplittable, len(ids))
-		comparisonSelect, comparisonArgs := projectionComparisonSelect(ids, rows)
+		comparisonSelect, comparisonArgs := d.projectionComparisonSelect(ids, rows)
 		var committedProjectionDecisions itemProjectionDecisions
 		err := retryMySQLDeadlocks(ctx, func() error {
 			projectionDecisions := itemProjectionDecisions{}
 			err := d.gormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				lockedIDs := make(map[string]bool)
+				if d.itemEmbeddingsEnabled() {
+					var locked []SQLItem
+					if err := tx.Select("item_id").Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id IN ?", ids).Order("item_id").Find(&locked).Error; err != nil {
+						return err
+					}
+					for _, row := range locked {
+						lockedIDs[row.ItemId] = true
+					}
+				}
 				var existing []sqlProjectionComparison
 				if err := tx.Model(&SQLItem{}).Select(comparisonSelect, comparisonArgs...).Clauses(clause.Locking{Strength: "UPDATE"}).
 					Where("item_id IN ?", ids).Order("item_id").Find(&existing).Error; err != nil {
@@ -246,7 +261,10 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 					case !exists:
 						projectionDecisions.evaluate(ItemProjectionBranchCreated)
 						changed = append(changed, rows[id])
-					case current.CategoriesEqual && current.LabelsEqual &&
+					// A row inserted after pre-lock may be visible to the locking
+					// read but absent from its auxiliary subquery's snapshot. Never
+					// suppress that full replacement based on an incomplete image.
+					case (!d.itemEmbeddingsEnabled() || lockedIDs[id]) && current.CategoriesEqual && current.LabelsEqual &&
 						current.IsHidden == rows[id].IsHidden && current.Timestamp.Equal(rows[id].Timestamp) && current.Comment == rows[id].Comment:
 						projectionDecisions.evaluate(ItemProjectionBranchUnchanged)
 					default:
@@ -255,10 +273,7 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 					}
 				}
 				if len(changed) > 0 {
-					if err := tx.Clauses(clause.OnConflict{
-						Columns:   []clause.Column{{Name: "item_id"}},
-						DoUpdates: clause.AssignmentColumns([]string{"is_hidden", "categories", "time_stamp", "labels", "comment"}),
-					}).Create(changed).Error; err != nil {
+					if err := d.writeItemRows(tx, changed); err != nil {
 						return err
 					}
 				}
@@ -289,58 +304,112 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 		committedProjectionDecisions.committed()
 		return nil
 	}
-	err := d.gormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for _, id := range ids {
-			cold, count, err := splitItemViewCount(unique[id])
-			if err != nil {
-				return err
+	operation := func() error {
+		attemptDecisions := viewCountDecisions{}
+		err := d.gormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var pendingRows []SQLItem
+			var pendingCounts []sqlItemViewCount
+			var clearCounts []string
+			if d.itemEmbeddingsEnabled() {
+				var locked []SQLItem
+				if err := tx.Select("item_id").Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id IN ?", ids).Order("item_id").Find(&locked).Error; err != nil {
+					return err
+				}
 			}
-			row := NewSQLItem(cold)
-			row.Timestamp = d.normalizeTimestampForWrite(row.Timestamp)
+			for _, id := range ids {
+				cold, count, err := splitItemViewCount(unique[id])
+				if err != nil {
+					return err
+				}
+				row := NewSQLItem(cold)
+				row.Timestamp = d.normalizeTimestampForWrite(row.Timestamp)
 
-			encoded, err := json.Marshal(row)
-			if err != nil {
-				return err
-			}
-			fingerprint := sha256.Sum256(encoded)
-			labels, _ := unique[id].Labels.(map[string]any)
-			state := viewCountWriteState{marked: IsTwitchLiveProjection(ctx) && labels["platform"] == "twitch" && labels["externalKind"] == "Live", splittable: count != nil}
-			var current SQLItem
-			err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id = ?", id).Take(&current).Error
-			state.exists = err == nil
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-			if state.exists && count != nil {
-				var previous sqlItemViewCount
-				err = tx.Table(d.itemViewCountsTable()).Where("item_id = ?", id).Take(&previous).Error
+				encoded, err := json.Marshal(row)
+				if err != nil {
+					return err
+				}
+				fingerprint := sha256.Sum256(encoded)
+				labels, _ := unique[id].Labels.(map[string]any)
+				state := viewCountWriteState{marked: IsTwitchLiveProjection(ctx) && labels["platform"] == "twitch" && labels["externalKind"] == "Live", splittable: count != nil}
+				var current SQLItem
+				err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id = ?", id).Take(&current).Error
+				state.exists = err == nil
 				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 					return err
 				}
-				state.countRow = err == nil
-				state.sameFingerprint = state.countRow && bytes.Equal(previous.ProjectionHash, fingerprint[:])
-				var currentLabels map[string]any
-				if json.Unmarshal([]byte(current.Labels), &currentLabels) == nil {
-					_, state.legacyLabel = currentLabels["viewCount"]
+				if state.exists && count != nil {
+					var previous sqlItemViewCount
+					err = tx.Table(d.itemViewCountsTable()).Where("item_id = ?", id).Take(&previous).Error
+					if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+						return err
+					}
+					state.countRow = err == nil
+					state.sameFingerprint = state.countRow && bytes.Equal(previous.ProjectionHash, fingerprint[:])
+					var currentLabels map[string]any
+					if json.Unmarshal([]byte(current.Labels), &currentLabels) == nil {
+						_, state.legacyLabel = currentLabels["viewCount"]
+					}
+				}
+				// The branch describes the source/count decision. Native equality
+				// can also suppress a non-short-path base rewrite with embeddings on.
+				branch := classifyViewCountWrite(state)
+				attemptDecisions.evaluate(branch, 1)
+				if branch != ViewCountBranchShortPath {
+					same := false
+					if d.itemEmbeddingsEnabled() && state.exists {
+						same, err = d.logicalItemRowEqual(tx, row)
+						if err != nil {
+							return err
+						}
+					}
+					if !same {
+						if d.itemEmbeddingsEnabled() {
+							pendingRows = append(pendingRows, row)
+						} else {
+							if err = d.writeItemRows(tx, []SQLItem{row}); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				if d.itemEmbeddingsEnabled() {
+					if count == nil {
+						clearCounts = append(clearCounts, id)
+					} else {
+						pendingCounts = append(pendingCounts, sqlItemViewCount{ItemId: id, ViewCount: *count, ProjectionHash: append([]byte(nil), fingerprint[:]...)})
+					}
+				} else {
+					if err = d.saveViewCount(tx, id, count, fingerprint[:], true); err != nil {
+						return err
+					}
 				}
 			}
-			// The branch is the decision: only the short path skips the item row.
-			branch := classifyViewCountWrite(state)
-			decisions.evaluate(branch, 1)
-			if branch != ViewCountBranchShortPath {
-				if err = tx.Clauses(clause.OnConflict{
-					Columns:   []clause.Column{{Name: "item_id"}},
-					DoUpdates: clause.AssignmentColumns([]string{"is_hidden", "categories", "time_stamp", "labels", "comment"}),
-				}).Create(&row).Error; err != nil {
+			if d.itemEmbeddingsEnabled() {
+				if err := d.writeItemRows(tx, pendingRows); err != nil {
 					return err
 				}
+				if len(pendingCounts) > 0 {
+					if err := tx.Table(d.itemViewCountsTable()).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "item_id"}}, DoUpdates: clause.AssignmentColumns([]string{"view_count", "projection_hash"})}).Create(pendingCounts).Error; err != nil {
+						return err
+					}
+				}
+				if len(clearCounts) > 0 {
+					return tx.Table(d.itemViewCountsTable()).Where("item_id IN ?", clearCounts).Delete(&sqlItemViewCount{}).Error
+				}
 			}
-			if err = d.saveViewCount(tx, id, count, fingerprint[:], true); err != nil {
-				return err
-			}
+			return nil
+		})
+		if err == nil {
+			decisions = attemptDecisions
 		}
-		return nil
-	})
+		return err
+	}
+	var err error
+	if d.itemEmbeddingsEnabled() {
+		err = retryMySQLDeadlocks(ctx, operation)
+	} else {
+		err = operation()
+	}
 	if err != nil {
 		return err
 	}
@@ -372,6 +441,7 @@ func (d *SQLDatabase) modifyItemWithViewCount(ctx context.Context, itemId string
 // AtomicItemLabelPatcher is optional. The validator runs against the actual
 // merged object while the item row is locked, retaining endpoint size/vector
 // checks without a read/modify/write race with a viewer-count projection.
+// validate must be repeatable: an embedding transaction may retry a deadlock.
 type AtomicItemLabelPatcher interface {
 	PatchItemLabelsAtomic(context.Context, string, map[string]any, func(Item) error) (Item, bool, error)
 }
@@ -382,68 +452,109 @@ func (d *SQLDatabase) PatchItemLabelsAtomic(ctx context.Context, itemId string, 
 	}
 	var item Item
 	changed := false
-	err := d.gormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Lock the base row first, matching all full-item/count writers.
-		var row SQLItem
-		if err := tx.Select("item_id").Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id = ?", itemId).Take(&row).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return storage.ErrNotFound
+	operation := func() error {
+		item = Item{}
+		changed = false
+		return d.gormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// Lock the base row first, matching all full-item/count writers.
+			var row SQLItem
+			if err := tx.Select("item_id").Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id = ?", itemId).Take(&row).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return storage.ErrNotFound
+				}
+				return err
 			}
-			return err
-		}
-		if err := tx.Table(d.ItemsTable()).Select(d.itemSelectColumns()).Where("item_id = ?", itemId).Take(&item).Error; err != nil {
-			return err
-		}
-		// Seed legacy rows with their pre-patch source fingerprint. Subsequent
-		// count-only projections must not overwrite this patch's embedding.
-		originalCold, _, err := splitItemViewCount(item)
-		if err != nil {
-			return err
-		}
-		originalRow := NewSQLItem(originalCold)
-		originalRow.Timestamp = d.normalizeTimestampForWrite(originalRow.Timestamp)
-		originalBytes, err := json.Marshal(originalRow)
-		if err != nil {
-			return err
-		}
-		originalHash := sha256.Sum256(originalBytes)
-		labels, ok := item.Labels.(map[string]any)
-		if item.Labels == nil {
-			labels = make(map[string]any)
-			ok = true
-		}
-		if !ok {
-			return errors.New("item labels are not a JSON object and cannot be merged")
-		}
-		for key, value := range patch {
-			if value == nil {
-				delete(labels, key)
+			query := tx.Table(d.ItemsTable()).Select(d.itemSelectColumns()).Where("item_id = ?", itemId)
+			if d.itemEmbeddingsEnabled() {
+				var row sqlItemRead
+				if err := query.Take(&row).Error; err != nil {
+					return err
+				}
+				var err error
+				item, err = row.materialize()
+				if err != nil {
+					return err
+				}
 			} else {
-				labels[key] = value
+				if err := query.Take(&item).Error; err != nil {
+					return err
+				}
 			}
-		}
-		item.Labels = labels
-		if err := validate(item); err != nil {
-			return err
-		}
-		cold, count, err := splitItemViewCount(item)
-		if err != nil {
-			return err
-		}
-		encoded, err := json.Marshal(cold.Labels)
-		if err != nil {
-			return err
-		}
-		// Let MySQL compare binary JSON instead of its lossy display spelling.
-		// The predicate makes an identical patch a zero-row update; RowsAffected
-		// stays correct even when the client uses CLIENT_FOUND_ROWS.
-		update := tx.Model(&SQLItem{}).Where("item_id = ? AND NOT (labels = CAST(? AS JSON))", itemId, string(encoded)).Update("labels", string(encoded))
-		if update.Error != nil {
-			return update.Error
-		}
-		changed = update.RowsAffected > 0
-		return d.saveViewCount(tx, itemId, count, originalHash[:], false)
-	})
+			// Seed legacy rows with their pre-patch source fingerprint. Subsequent
+			// count-only projections must not overwrite this patch's embedding.
+			originalCold, _, err := splitItemViewCount(item)
+			if err != nil {
+				return err
+			}
+			originalRow := NewSQLItem(originalCold)
+			originalRow.Timestamp = d.normalizeTimestampForWrite(originalRow.Timestamp)
+			originalBytes, err := json.Marshal(originalRow)
+			if err != nil {
+				return err
+			}
+			originalHash := sha256.Sum256(originalBytes)
+			labels, ok := item.Labels.(map[string]any)
+			if item.Labels == nil {
+				labels = make(map[string]any)
+				ok = true
+			}
+			if !ok {
+				return errors.New("item labels are not a JSON object and cannot be merged")
+			}
+			for key, value := range patch {
+				if value == nil {
+					delete(labels, key)
+				} else {
+					labels[key] = value
+				}
+			}
+			item.Labels = labels
+			if err := validate(item); err != nil {
+				return err
+			}
+			cold, count, err := splitItemViewCount(item)
+			if err != nil {
+				return err
+			}
+			_, replacesEmbedding := patch["embedding"]
+			preserveEmbedding := d.itemEmbeddingsEnabled() && !replacesEmbedding
+			if preserveEmbedding {
+				withoutVector := make(map[string]any)
+				for key, value := range cold.Labels.(map[string]any) {
+					if key != "embedding" {
+						withoutVector[key] = value
+					}
+				}
+				cold.Labels = withoutVector
+			}
+			encoded, err := json.Marshal(cold.Labels)
+			if err != nil {
+				return err
+			}
+			// Let MySQL compare binary JSON instead of its lossy display spelling.
+			// The predicate makes an identical patch a zero-row update; RowsAffected
+			// stays correct even when the client uses CLIENT_FOUND_ROWS.
+			if d.itemEmbeddingsEnabled() {
+				changed, err = d.writePatchedLabelsWithEmbeddings(tx, itemId, string(encoded), preserveEmbedding)
+				if err != nil {
+					return err
+				}
+			} else {
+				update := tx.Model(&SQLItem{}).Where("item_id = ? AND NOT (labels = CAST(? AS JSON))", itemId, string(encoded)).Update("labels", string(encoded))
+				if update.Error != nil {
+					return update.Error
+				}
+				changed = update.RowsAffected > 0
+			}
+			return d.saveViewCount(tx, itemId, count, originalHash[:], false)
+		})
+	}
+	var err error
+	if d.itemEmbeddingsEnabled() {
+		err = retryMySQLDeadlocks(ctx, operation)
+	} else {
+		err = operation()
+	}
 	if err == nil {
 		result := "unchanged"
 		if changed {

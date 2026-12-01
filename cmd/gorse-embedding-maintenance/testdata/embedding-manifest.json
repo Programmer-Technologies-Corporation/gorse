@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "storage_epoch": 1,
+  "storage_capability": "embedding-cache-v1",
+  "server_uuid": "fixture-uuid",
+  "database": "synthetic",
+  "prefix": "ops_",
+  "maintenance_account": "maintenance@localhost",
+  "expires_utc": "2099-01-01T00:00:00Z",
+  "docker_context": "fixture-context",
+  "docker_engine_id": "fixture-engine",
+  "images": {
+    "gorse-master": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "gorse-server": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "gorse-worker": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "compose_project": "synthetic",
+  "master_dsn_file": "/run/secrets/fixture",
+  "retired_dsn_sha256": "496ffc8b0c25960f2f677f2c22b553775f7025bb3a995d9479e296d881ec4395",
+  "mysql_container_id": "fixture-mysql",
+  "mysql_image_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+  "mysql_volume": "fixture-volume"
+}

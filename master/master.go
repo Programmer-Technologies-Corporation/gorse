@@ -74,13 +74,14 @@ type Master struct {
 	server.RestServer
 	grpcServer *grpc.Server
 
-	tracer         *monitor.Monitor
-	remoteProgress sync.Map
-	cachePath      string
-	configPath     string
-	standalone     bool
-	openAIClient   *openai.Client
-	ConfigMutex    sync.RWMutex
+	tracer          *monitor.Monitor
+	remoteProgress  sync.Map
+	cachePath       string
+	configPath      string
+	standalone      bool
+	openAIClient    *openai.Client
+	ConfigMutex     sync.RWMutex
+	startupDatabase *config.DatabaseConfig
 
 	// cluster meta cache
 	metaStore  meta.Database
@@ -144,13 +145,15 @@ func NewMaster(cfg *config.Config, cacheFolder string, standalone bool, configPa
 	parallel.InitEmbeddingLimiters(cfg.OpenAI.EmbeddingRPM, cfg.OpenAI.EmbeddingTPM)
 
 	duration := min(cfg.Recommend.Collaborative.FitPeriod, cfg.Recommend.Ranker.FitPeriod)
+	database := cfg.Database
 	m := &Master{
 		// create task monitor
-		cachePath:    cacheFolder,
-		configPath:   configPath,
-		standalone:   standalone,
-		tracer:       monitor.NewTracer("master"),
-		openAIClient: openai.NewClientWithConfig(clientConfig),
+		cachePath:       cacheFolder,
+		configPath:      configPath,
+		standalone:      standalone,
+		tracer:          monitor.NewTracer("master"),
+		openAIClient:    openai.NewClientWithConfig(clientConfig),
+		startupDatabase: &database,
 		RestServer: server.RestServer{
 			Config:       cfg,
 			CacheClient:  cache.NoDatabase{},
@@ -196,6 +199,10 @@ func (m *Master) reloadConfigFromFile() error {
 	}
 
 	m.ConfigMutex.Lock()
+	if m.Config.Database != newConfig.Database {
+		m.ConfigMutex.Unlock()
+		return errors.New("database configuration changes require a coordinated restart")
+	}
 	m.Config = newConfig
 	m.RestServer.Config = newConfig
 	m.ConfigMutex.Unlock()
@@ -281,6 +288,10 @@ func (m *Master) watchConfigFile(ctx context.Context) {
 
 // Serve starts the master node.
 func (m *Master) Serve() {
+	// Snapshot before starting any reload watcher or RPC server. Never derive the
+	// compatibility fence from mutable recommendation/runtime configuration.
+	database := m.Config.Database
+	m.startupDatabase = &database
 	// connect blob store
 	var err error
 	if !strings.Contains(m.Config.Blob.URI, "://") {
@@ -384,7 +395,9 @@ func (m *Master) Serve() {
 			zap.String("ssl_ca", m.Config.Master.SSLCA),
 			zap.String("ssl_cert", m.Config.Master.SSLCert),
 			zap.String("ssl_key", m.Config.Master.SSLKey))
-		opts := []grpc.ServerOption{grpc.MaxSendMsgSize(math.MaxInt)}
+		opts := []grpc.ServerOption{grpc.MaxSendMsgSize(math.MaxInt),
+			grpc.ChainUnaryInterceptor(protocol.ItemStorageUnaryGuard(m.itemStorageFenceActive())),
+			grpc.ChainStreamInterceptor(protocol.ItemStorageStreamGuard(m.itemStorageFenceActive()))}
 		if m.Config.Master.SSLMode {
 			c, err := util.NewServerCreds(&util.TLSConfig{
 				SSLCA:   m.Config.Master.SSLCA,

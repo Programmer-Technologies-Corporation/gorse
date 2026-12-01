@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorse-io/gorse/cmd/version"
@@ -55,6 +56,8 @@ const batchSize = 10000
 
 // Worker manages states of a worker node.
 type Worker struct {
+	startupDatabase *config.DatabaseConfig
+	restartRequired atomic.Bool
 	Pipeline
 	testMode bool
 
@@ -148,6 +151,7 @@ func (w *Worker) Sync() {
 	for {
 		var meta *protocol.Meta
 		var err error
+		var nextConfig config.Config
 		if meta, err = w.masterClient.GetMeta(context.Background(),
 			&protocol.NodeInfo{
 				NodeType:      protocol.NodeType_Worker,
@@ -160,11 +164,25 @@ func (w *Worker) Sync() {
 		}
 
 		// load master config
-		err = json.Unmarshal([]byte(meta.Config), &w.Config)
+		err = json.Unmarshal([]byte(meta.Config), &nextConfig)
 		if err != nil {
 			log.Logger().Error("failed to parse master config", zap.Error(err))
 			goto sleep
 		}
+
+		if w.startupDatabase != nil && *w.startupDatabase != nextConfig.Database {
+			w.restartRequired.Store(true)
+			log.Logger().Error("database configuration changed; coordinated restart required")
+			if !w.testMode {
+				w.Shutdown()
+			}
+			return
+		}
+		if w.startupDatabase == nil {
+			database := nextConfig.Database
+			w.startupDatabase = &database
+		}
+		w.Config = &nextConfig
 
 		// connect to data store
 		if w.dataPath != w.Config.Database.DataStore || w.dataPrefix != w.Config.Database.DataTablePrefix {
@@ -175,10 +193,13 @@ func (w *Worker) Sync() {
 				log.Logger().Info("connect data store",
 					zap.String("database", log.RedactDBURL(w.Config.Database.DataStore)))
 				dataOpts := w.Config.Database.StorageOptions(w.Config.Database.DataStore)
-				if w.DataClient, err = data.Open(w.Config.Database.DataStore, w.Config.Database.DataTablePrefix, dataOpts...); err != nil {
+				client, openErr := data.Open(w.Config.Database.DataStore, w.Config.Database.DataTablePrefix, dataOpts...)
+				if openErr != nil {
+					err = openErr
 					log.Logger().Error("failed to connect data store", zap.Error(err))
 					goto sleep
 				}
+				w.DataClient = client
 			}
 			w.dataPath = w.Config.Database.DataStore
 			w.dataPrefix = w.Config.Database.DataTablePrefix
@@ -329,11 +350,17 @@ func (w *Worker) Pull() {
 }
 
 // ServeHTTP serves Prometheus metrics and API.
+func (w *Worker) prepareHTTP() {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	mux.HandleFunc("/api/health/live", w.checkLive)
+	mux.HandleFunc("/api/health/ready", w.checkReady)
+	w.httpServer = &http.Server{Addr: fmt.Sprintf("%s:%d", w.httpHost, w.httpPort), Handler: mux}
+}
 func (w *Worker) ServeHTTP() {
-	http.Handle("/metrics", promhttp.Handler())
-	http.HandleFunc("/api/health/live", w.checkLive)
-	http.HandleFunc("/api/health/ready", w.checkReady)
-	w.httpServer = &http.Server{Addr: fmt.Sprintf("%s:%d", w.httpHost, w.httpPort)}
+	if w.httpServer == nil {
+		w.prepareHTTP()
+	}
 	err := w.httpServer.ListenAndServe()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Logger().Fatal("failed to start http server", zap.Error(err))
@@ -397,7 +424,7 @@ func (w *Worker) Serve() {
 	w.Tracer = monitor.NewTracer(w.workerName)
 
 	// connect to master
-	var opts []grpc.DialOption
+	opts := []grpc.DialOption{grpc.WithPerRPCCredentials(protocol.ItemStorageCredentials{})}
 	opts = append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(512*1024*1024)))
 	if w.tlsConfig != nil {
 		c, err := util.NewClientCreds(w.tlsConfig)
@@ -415,6 +442,7 @@ func (w *Worker) Serve() {
 	w.masterClient = protocol.NewMasterClient(w.conn)
 	defer w.close()
 
+	w.prepareHTTP()
 	w.syncWait.Add(1)
 	go func() {
 		defer w.syncWait.Done()
@@ -532,7 +560,7 @@ func (w *Worker) checkHealth() HealthStatus {
 	healthStatus.CacheStoreError = w.CacheClient.Ping()
 	healthStatus.DataStoreConnected = healthStatus.DataStoreError == nil
 	healthStatus.CacheStoreConnected = healthStatus.CacheStoreError == nil
-	healthStatus.Ready = healthStatus.DataStoreConnected && healthStatus.CacheStoreConnected
+	healthStatus.Ready = healthStatus.DataStoreConnected && healthStatus.CacheStoreConnected && !w.restartRequired.Load()
 	return healthStatus
 }
 
@@ -554,3 +582,5 @@ func (w *Worker) checkReady(writer http.ResponseWriter, _ *http.Request) {
 		}
 	}
 }
+
+func (w *Worker) RequiresRestart() bool { return w.restartRequired.Load() }

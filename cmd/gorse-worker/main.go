@@ -18,6 +18,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gorse-io/gorse/cmd/version"
@@ -70,11 +71,14 @@ var workerCommand = &cobra.Command{
 		w := worker.NewWorker(masterHost, masterPort, httpHost, httpPort, workingJobs, cachePath, tlsConfig, interval)
 		go func() {
 			sigint := make(chan os.Signal, 1)
-			signal.Notify(sigint, os.Interrupt)
+			signal.Notify(sigint, os.Interrupt, syscall.SIGTERM)
 			<-sigint
 			w.Shutdown()
 		}()
 		w.Serve()
+		if w.RequiresRestart() {
+			log.Logger().Fatal("database configuration changed; restart required")
+		}
 		log.Logger().Info("stop gorse worker successfully")
 	},
 }

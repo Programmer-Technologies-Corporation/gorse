@@ -120,6 +120,7 @@ type DatabaseConfig struct {
 
 type MySQLConfig struct {
 	SeparateTwitchViewCounts bool          `mapstructure:"separate_twitch_view_counts"`
+	ItemEmbeddingsMode       string        `mapstructure:"item_embeddings_mode" validate:"omitempty,oneof=off compatible split"`
 	IsolationLevel           string        `mapstructure:"isolation_level" validate:"oneof=READ-UNCOMMITTED READ-COMMITTED REPEATABLE-READ SERIALIZABLE"`
 	MaxOpenConns             int           `mapstructure:"max_open_conns" validate:"gte=0"`
 	MaxIdleConns             int           `mapstructure:"max_idle_conns" validate:"gte=0"`
@@ -145,6 +146,7 @@ func (db *DatabaseConfig) StorageOptions(path string) []storage.Option {
 		return []storage.Option{
 			storage.WithIsolationLevel(db.MySQL.IsolationLevel),
 			storage.WithSeparateTwitchViewCounts(db.MySQL.SeparateTwitchViewCounts),
+			storage.WithItemEmbeddingsMode(db.MySQL.ItemEmbeddingsMode),
 			storage.WithMaxOpenConns(db.MySQL.MaxOpenConns),
 			storage.WithMaxIdleConns(db.MySQL.MaxIdleConns),
 			storage.WithConnMaxLifetime(db.MySQL.ConnMaxLifetime),
@@ -548,10 +550,11 @@ func GetDefaultConfig() *Config {
 			VectorStore:     storage.XvecPrefix + filepath.Join(MkDir(), "vectors"),
 			CacheClientName: "gorse_cache_client",
 			MySQL: MySQLConfig{
-				IsolationLevel:  "READ-UNCOMMITTED",
-				MaxOpenConns:    0,
-				MaxIdleConns:    0,
-				ConnMaxLifetime: 0,
+				ItemEmbeddingsMode: "off",
+				IsolationLevel:     "READ-UNCOMMITTED",
+				MaxOpenConns:       0,
+				MaxIdleConns:       0,
+				ConnMaxLifetime:    0,
 			},
 			Postgres: SQLConfig{
 				MaxOpenConns:    64,
@@ -708,6 +711,7 @@ func setDefault() {
 	viper.SetDefault("database.cache_client_name", defaultConfig.Database.CacheClientName)
 	// [database.mysql]
 	viper.SetDefault("database.mysql.separate_twitch_view_counts", false)
+	viper.SetDefault("database.mysql.item_embeddings_mode", defaultConfig.Database.MySQL.ItemEmbeddingsMode)
 	viper.SetDefault("database.mysql.isolation_level", defaultConfig.Database.MySQL.IsolationLevel)
 	viper.SetDefault("database.mysql.max_open_conns", defaultConfig.Database.MySQL.MaxOpenConns)
 	viper.SetDefault("database.mysql.max_idle_conns", defaultConfig.Database.MySQL.MaxIdleConns)
@@ -882,6 +886,9 @@ func LoadConfig(path string) (*Config, error) {
 	var conf Config
 	if err := viper.Unmarshal(&conf); err != nil {
 		return nil, errors.WithStack(err)
+	}
+	if err := loadDataStoreFile(&conf); err != nil {
+		return nil, err
 	}
 
 	// validate config file

@@ -47,6 +47,8 @@ import (
 
 // Server manages states of a server node.
 type Server struct {
+	lifecycleMutex  sync.Mutex
+	startupDatabase *config.DatabaseConfig
 	RestServer
 	traceConfig  config.TracingConfig
 	cachePath    string
@@ -113,7 +115,7 @@ func (s *Server) Serve() {
 		zap.Int("master_port", s.masterPort))
 
 	// connect to master
-	var opts []grpc.DialOption
+	opts := []grpc.DialOption{grpc.WithPerRPCCredentials(protocol.ItemStorageCredentials{})}
 	if s.tlsConfig != nil {
 		c, err := util.NewClientCreds(s.tlsConfig)
 		if err != nil {
@@ -123,19 +125,29 @@ func (s *Server) Serve() {
 	} else {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
-	s.conn, err = grpc.Dial(net.JoinHostPort(s.masterHost, strconv.Itoa(s.masterPort)), opts...)
+	conn, err := grpc.Dial(net.JoinHostPort(s.masterHost, strconv.Itoa(s.masterPort)), opts...)
 	if err != nil {
 		log.Logger().Fatal("failed to connect master", zap.Error(err))
 	}
-	s.masterClient = protocol.NewMasterClient(s.conn)
-
+	s.lifecycleMutex.Lock()
+	select {
+	case <-s.done:
+		s.lifecycleMutex.Unlock()
+		_ = conn.Close()
+		return
+	default:
+	}
+	s.conn = conn
+	s.masterClient = protocol.NewMasterClient(conn)
+	container := restful.NewContainer()
+	s.prepareHttpServer(container)
 	s.syncWait.Add(1)
 	go func() {
 		defer s.syncWait.Done()
 		s.Sync()
 	}()
-	container := restful.NewContainer()
-	s.StartHttpServer(container)
+	s.lifecycleMutex.Unlock()
+	s.serveHttp()
 }
 
 func (s *Server) ServerName() (string, error) {
@@ -153,6 +165,8 @@ func (s *Server) ServerName() (string, error) {
 
 func (s *Server) Shutdown() {
 	s.shutdown.Do(func() {
+		s.lifecycleMutex.Lock()
+		defer s.lifecycleMutex.Unlock()
 		close(s.done)
 		if s.HttpServer != nil {
 			if err := s.HttpServer.Shutdown(context.TODO()); err != nil {
@@ -184,6 +198,7 @@ func (s *Server) Sync() {
 	for {
 		var meta *protocol.Meta
 		var err error
+		var nextConfig config.Config
 		if meta, err = s.masterClient.GetMeta(context.Background(),
 			&protocol.NodeInfo{
 				NodeType:      protocol.NodeType_Server,
@@ -196,11 +211,25 @@ func (s *Server) Sync() {
 		}
 
 		// load master config
-		err = json.Unmarshal([]byte(meta.Config), &s.Config)
+		err = json.Unmarshal([]byte(meta.Config), &nextConfig)
 		if err != nil {
 			log.Logger().Error("failed to parse master config", zap.Error(err))
 			goto sleep
 		}
+
+		if s.startupDatabase != nil && *s.startupDatabase != nextConfig.Database {
+			s.storageRestartRequired.Store(true)
+			log.Logger().Error("database configuration changed; coordinated restart required")
+			if !s.testMode {
+				go s.Shutdown()
+			}
+			return
+		}
+		if s.startupDatabase == nil {
+			database := nextConfig.Database
+			s.startupDatabase = &database
+		}
+		s.Config = &nextConfig
 
 		// connect to data store
 		if s.dataPath != s.Config.Database.DataStore || s.dataPrefix != s.Config.Database.DataTablePrefix {
@@ -211,10 +240,13 @@ func (s *Server) Sync() {
 				log.Logger().Info("connect data store",
 					zap.String("database", log.RedactDBURL(s.Config.Database.DataStore)))
 				dataOpts := s.Config.Database.StorageOptions(s.Config.Database.DataStore)
-				if s.DataClient, err = data.Open(s.Config.Database.DataStore, s.Config.Database.DataTablePrefix, dataOpts...); err != nil {
+				client, openErr := data.Open(s.Config.Database.DataStore, s.Config.Database.DataTablePrefix, dataOpts...)
+				if openErr != nil {
+					err = openErr
 					log.Logger().Error("failed to connect data store", zap.Error(err))
 					goto sleep
 				}
+				s.DataClient = client
 			}
 			s.dataPath = s.Config.Database.DataStore
 			s.dataPrefix = s.Config.Database.DataTablePrefix
@@ -277,3 +309,6 @@ func (s *Server) Sync() {
 		}
 	}
 }
+
+func (s *Server) RequiresRestart() bool { return s.storageRestartRequired.Load() }
+func (s *Server) Done() <-chan struct{} { return s.done }

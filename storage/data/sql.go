@@ -26,7 +26,7 @@ import (
 
 	"github.com/XSAM/otelsql"
 	mapset "github.com/deckarep/golang-set/v2"
-	_ "github.com/go-sql-driver/mysql"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/common/jsonutil"
 	"github.com/gorse-io/gorse/common/log"
@@ -52,6 +52,15 @@ func init() {
 	Register([]string{storage.MySQLPrefix}, func(path, tablePrefix string, opts ...storage.Option) (Database, error) {
 		name := path[len(storage.MySQLPrefix):]
 		option := storage.NewOptions(opts...)
+		if option.ItemEmbeddingsMode == "" {
+			option.ItemEmbeddingsMode = "off"
+		}
+		if option.ItemEmbeddingsMode != "off" && option.ItemEmbeddingsMode != "compatible" && option.ItemEmbeddingsMode != "split" {
+			return nil, errors.New("item embeddings mode must be off, compatible or split")
+		}
+		if option.ItemEmbeddingsMode != "off" && !option.SeparateTwitchViewCounts {
+			return nil, errors.New("item embeddings require the coordinated MySQL separate-count layout")
+		}
 		if option.SeparateTwitchViewCounts && option.IsolationLevel != "READ-COMMITTED" && option.IsolationLevel != "REPEATABLE-READ" && option.IsolationLevel != "SERIALIZABLE" {
 			return nil, errors.New("separate Twitch view counts require READ-COMMITTED or stronger session isolation")
 		}
@@ -71,7 +80,13 @@ func init() {
 		// connect to database
 		database := new(SQLDatabase)
 		database.driver = MySQL
+		connectionConfig, err := mysqldriver.ParseDSN(name)
+		if err != nil {
+			return nil, errors.New("invalid MySQL connection configuration")
+		}
+		database.mysqlNetwork, database.mysqlAddress = connectionConfig.Net, connectionConfig.Addr
 		database.separateTwitchViewCounts = option.SeparateTwitchViewCounts
+		database.itemEmbeddingsMode = option.ItemEmbeddingsMode
 		database.TablePrefix = storage.TablePrefix(tablePrefix)
 		if database.client, err = otelsql.Open("mysql", name,
 			otelsql.WithAttributes(semconv.DBSystemMySQL),
@@ -249,12 +264,14 @@ func FeedbackTypeExpressionToSQL(db *gorm.DB, e expression.FeedbackTypeExpressio
 
 // SQLDatabase use MySQL as data storage.
 type SQLDatabase struct {
+	mysqlNetwork, mysqlAddress string
 	storage.TablePrefix
 	gormDB                   *gorm.DB
 	client                   *sql.DB
 	driver                   SQLDriver
 	searchVector             string
 	separateTwitchViewCounts bool
+	itemEmbeddingsMode       string
 }
 
 const (
@@ -316,6 +333,9 @@ func (d *SQLDatabase) Init() error {
 			if err = d.initItemViewCounts(); err != nil {
 				return errors.WithStack(err)
 			}
+		}
+		if err = d.initItemEmbeddings(); err != nil {
+			return errors.WithStack(err)
 		}
 	case Postgres:
 		// create tables
@@ -491,6 +511,13 @@ func (d *SQLDatabase) Ping() error {
 
 // Reconcile reconciles tables and indices in SQL databases.
 func (d *SQLDatabase) Reconcile(searchConfig config.SearchConfig) error {
+	if d.itemEmbeddingsEnabled() {
+		for _, column := range searchConfig.Columns {
+			if column == "item.Labels" || column == "item.Labels.embedding" || strings.HasPrefix(column, "item.Labels.embedding.") {
+				return errors.New("split embeddings cannot be indexed as full-label or embedding text; use explicit stable search columns")
+			}
+		}
+	}
 	if d.separateTwitchViewCounts {
 		for _, column := range searchConfig.Columns {
 			if column == "item.Labels" || column == "item.Labels.viewCount" || strings.HasPrefix(column, "item.Labels.viewCount.") {
@@ -1026,7 +1053,7 @@ func (d *SQLDatabase) BatchGetItems(ctx context.Context, itemIds []string, opts 
 	var items []Item
 	for result.Next() {
 		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
+		if err = d.scanItemRow(result, &item); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		items = append(items, item)
@@ -1067,7 +1094,7 @@ func (d *SQLDatabase) GetItem(ctx context.Context, itemId string) (Item, error) 
 	defer result.Close()
 	if result.Next() {
 		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
+		if err = d.scanItemRow(result, &item); err != nil {
 			return Item{}, errors.WithStack(err)
 		}
 		return item, nil
@@ -1133,7 +1160,7 @@ func (d *SQLDatabase) SearchItems(ctx context.Context, query string, n int) ([]S
 	items := make([]ScoredItem, 0)
 	for result.Next() {
 		var item ScoredItem
-		if err := d.gormDB.ScanRows(result, &item); err != nil {
+		if err := d.scanScoredItemRow(result, &item); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		items = append(items, item)
@@ -1143,6 +1170,9 @@ func (d *SQLDatabase) SearchItems(ctx context.Context, query string, n int) ([]S
 
 // ModifyItem modify an item in MySQL.
 func (d *SQLDatabase) ModifyItem(ctx context.Context, itemId string, patch ItemPatch) error {
+	if d.itemEmbeddingsEnabled() {
+		return errors.WithStack(d.modifyItemWithEmbeddings(ctx, itemId, patch))
+	}
 	if d.separateTwitchViewCounts && patch.Labels != nil {
 		return errors.WithStack(d.modifyItemWithViewCount(ctx, itemId, patch))
 	}
@@ -1205,7 +1235,7 @@ func (d *SQLDatabase) GetItems(ctx context.Context, cursor string, n int, timeLi
 	defer result.Close()
 	for result.Next() {
 		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
+		if err = d.scanItemRow(result, &item); err != nil {
 			return "", nil, errors.WithStack(err)
 		}
 		items = append(items, item)
@@ -1251,9 +1281,10 @@ func (d *SQLDatabase) GetLatestItems(ctx context.Context, n int, categories []st
 	}
 	items := make([]Item, 0)
 	defer result.Close()
+
 	for result.Next() {
 		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
+		if err = d.scanItemRow(result, &item); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		items = append(items, item)
@@ -1285,7 +1316,7 @@ func (d *SQLDatabase) GetItemStream(ctx context.Context, batchSize int, timeLimi
 		defer result.Close()
 		for result.Next() {
 			var item Item
-			if err = d.gormDB.ScanRows(result, &item); err != nil {
+			if err = d.scanItemRow(result, &item); err != nil {
 				errChan <- errors.WithStack(err)
 				return
 			}

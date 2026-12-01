@@ -17,16 +17,35 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/gorse-io/gorse/common/monitor"
 	"github.com/gorse-io/gorse/protocol"
+	"github.com/gorse-io/gorse/storage"
 	"github.com/gorse-io/gorse/storage/meta"
 	"github.com/pkg/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // GetMeta returns latest configuration.
 func (m *Master) GetMeta(ctx context.Context, nodeInfo *protocol.NodeInfo) (*protocol.Meta, error) {
+	if nodeInfo == nil {
+		return nil, status.Error(codes.InvalidArgument, "node info is required")
+	}
+	// Check the same locked configuration snapshot that will be returned, before
+	// registering a node or exposing any connection credentials.
+	m.ConfigMutex.RLock()
+	if m.itemStorageFenceActive() && !protocol.HasItemStorageCapability(ctx) {
+		m.ConfigMutex.RUnlock()
+		return nil, status.Error(codes.FailedPrecondition, "node does not support the active item storage layout")
+	}
+	s, err := json.Marshal(m.Config)
+	m.ConfigMutex.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	// register node
 	node := &meta.Node{
 		UUID:       nodeInfo.Uuid,
@@ -36,13 +55,6 @@ func (m *Master) GetMeta(ctx context.Context, nodeInfo *protocol.NodeInfo) (*pro
 		UpdateTime: time.Now().UTC(),
 	}
 	if err := m.metaStore.UpdateNode(node); err != nil {
-		return nil, err
-	}
-	// marshall config
-	m.ConfigMutex.RLock()
-	s, err := json.Marshal(m.Config)
-	m.ConfigMutex.RUnlock()
-	if err != nil {
 		return nil, err
 	}
 	// save ranking model version
@@ -76,6 +88,17 @@ func (m *Master) GetMeta(ctx context.Context, nodeInfo *protocol.NodeInfo) (*pro
 		Workers:                       workers,
 		Servers:                       servers,
 	}, nil
+}
+
+// The startup snapshot stays fixed throughout the process lifetime. Literal
+// Master instances in tests use their configuration until Serve captures it.
+func (m *Master) itemStorageFenceActive() bool {
+	database := m.startupDatabase
+	if database == nil {
+		database = &m.Config.Database
+	}
+	mode := database.MySQL.ItemEmbeddingsMode
+	return strings.HasPrefix(database.DataStore, storage.MySQLPrefix) && (mode == "compatible" || mode == "split")
 }
 
 func (m *Master) PushProgress(

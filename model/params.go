@@ -15,8 +15,10 @@
 package model
 
 import (
+	"encoding/json"
+	"fmt"
 	"maps"
-	"reflect"
+	"strconv"
 
 	"github.com/gorse-io/gorse/common/log"
 	"go.uber.org/zap"
@@ -60,6 +62,54 @@ const (
 //		}
 type Params map[ParamName]any
 
+// UnmarshalJSON restores the integer types of parameters consumed by the models.
+// Gob decoding intentionally keeps its historical behavior: old model files can
+// contain float64 parameters whose actual trained dimensions used the fallback.
+// Changing their interpretation at load time would invalidate those tensors.
+func (parameters *Params) UnmarshalJSON(data []byte) error {
+	var raw map[ParamName]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw == nil {
+		*parameters = nil
+		return nil
+	}
+	decoded := make(Params, len(raw))
+	for name, encoded := range raw {
+		var value any
+		if err := json.Unmarshal(encoded, &value); err != nil {
+			return err
+		}
+		if _, numeric := value.(float64); numeric {
+			bits := 0
+			switch name {
+			case NFactors, NEpochs, BatchSize:
+				bits = strconv.IntSize
+			case RandomState:
+				bits = 64
+			}
+			if bits != 0 {
+				// Integer literals retain exact int64 precision. Fractions,
+				// exponent notation and overflow retain the old getter fallback.
+				if integer, err := strconv.ParseInt(string(encoded), 10, bits); err == nil {
+					if name == RandomState {
+						value = integer
+					} else {
+						value = int(integer)
+					}
+				}
+			}
+		}
+		decoded[name] = value
+	}
+	if *parameters == nil {
+		*parameters = make(Params, len(decoded))
+	}
+	maps.Copy(*parameters, decoded)
+	return nil
+}
+
 // Copy hyper-parameters.
 func (parameters Params) Copy() Params {
 	newParams := make(Params)
@@ -76,29 +126,28 @@ func (parameters Params) GetBool(name ParamName, _default bool) bool {
 		default:
 			log.Logger().Error("type mismatch",
 				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+				zap.String("actual_type", fmt.Sprintf("%T", val)))
 		}
 	}
 	return _default
 }
 
-// GetInt gets a integer parameter by name. Returns _default if not exists or type doesn't match.
+// GetInt gets an integer parameter. Returns _default if absent or of another type.
 func (parameters Params) GetInt(name ParamName, _default int) int {
 	if val, exist := parameters[name]; exist {
 		switch val := val.(type) {
 		case int:
 			return val
-		default:
-			log.Logger().Error("type mismatch",
-				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
 		}
+		log.Logger().Error("type mismatch",
+			zap.String("param_name", string(name)),
+			zap.String("actual_type", fmt.Sprintf("%T", val)))
 	}
 	return _default
 }
 
-// GetInt64 gets a int64 parameter by name. Returns _default if not exists or type doesn't match. The
-// type will be converted if given int.
+// GetInt64 gets an int64 parameter, converting int values as well.
+// Returns _default if absent or of another type.
 func (parameters Params) GetInt64(name ParamName, _default int64) int64 {
 	if val, exist := parameters[name]; exist {
 		switch val := val.(type) {
@@ -106,11 +155,10 @@ func (parameters Params) GetInt64(name ParamName, _default int64) int64 {
 			return val
 		case int:
 			return int64(val)
-		default:
-			log.Logger().Error("type mismatch",
-				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
 		}
+		log.Logger().Error("type mismatch",
+			zap.String("param_name", string(name)),
+			zap.String("actual_type", fmt.Sprintf("%T", val)))
 	}
 	return _default
 }
@@ -127,7 +175,7 @@ func (parameters Params) GetFloat32(name ParamName, _default float32) float32 {
 		default:
 			log.Logger().Error("type mismatch",
 				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+				zap.String("actual_type", fmt.Sprintf("%T", val)))
 		}
 	}
 	return _default
@@ -149,7 +197,7 @@ func (parameters Params) GetIntSlice(name ParamName, _default []int) []int {
 		default:
 			log.Logger().Error("type mismatch",
 				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+				zap.String("actual_type", fmt.Sprintf("%T", val)))
 		}
 	}
 	return _default
