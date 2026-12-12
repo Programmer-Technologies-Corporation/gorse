@@ -428,8 +428,11 @@ func (db *Xvec) QueryVectors(ctx context.Context, name string, q Vector, categor
 			continue
 		}
 		result := ScoredVector{Vector: Vector{Id: document.PrimaryKey}, Score: document.Score}
-		if info.Distance != Dot {
+		switch info.Distance {
+		case Euclidean:
 			result.Score = -result.Score
+		case Cosine:
+			result.Score = 1 - result.Score
 		}
 		if value, found := document.Field(xvecCategoriesField); found {
 			result.Categories = []string(value.(xvec.StringArray))
