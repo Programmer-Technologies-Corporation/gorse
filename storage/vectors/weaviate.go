@@ -396,6 +396,10 @@ func (db *Weaviate) QueryVectors(ctx context.Context, collection string, q Vecto
 		{Name: weaviatePayloadHiddenKey},
 		{Name: "_additional", Fields: []graphql.Field{{Name: "distance"}}},
 	}
+	info, err := db.DescribeCollection(ctx, collection)
+	if err != nil {
+		return nil, err
+	}
 
 	explore := db.client.GraphQL().NearVectorArgBuilder().WithVector(q.Float32Values())
 	builder := db.client.GraphQL().Get().
@@ -442,13 +446,17 @@ func (db *Weaviate) QueryVectors(ctx context.Context, collection string, q Vecto
 		}
 		additional := m["_additional"].(map[string]any)
 		distance := additional["distance"].(float64)
+		score := -distance // Weaviate reports squared L2 or negative dot product.
+		if info.Distance == Cosine {
+			score = 1 - distance
+		}
 		results = append(results, ScoredVector{
 			Vector: Vector{
 				Id:         id,
 				IsHidden:   m[weaviatePayloadHiddenKey].(bool),
 				Categories: cats,
 			},
-			Score: -float32(distance),
+			Score: float32(score),
 		})
 	}
 	return results, nil
