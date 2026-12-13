@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/gorse-io/gorse/common/event"
 	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/logics"
@@ -214,7 +213,7 @@ func (s *MasterTestSuite) TestFindItemToItem() {
 	}
 
 	// load mock dataset
-	_, dataSet, _, err := s.LoadDataFromDatabase(s.T().Context(), s.DataClient,
+	_, dataSet, err := s.LoadDataFromDatabase(s.T().Context(), s.DataClient,
 		[]expression.FeedbackTypeExpression{expression.MustParseFeedbackTypeExpression("FeedbackType")},
 		nil, nil, 0, 0, NewOnlineEvaluator(nil, nil), nil)
 	s.NoError(err)
@@ -297,7 +296,7 @@ func (s *MasterTestSuite) TestUserToUser() {
 	s.NoError(err)
 	err = s.DataClient.BatchInsertFeedback(ctx, feedbacks, true, true, true)
 	s.NoError(err)
-	_, dataSet, _, err := s.LoadDataFromDatabase(s.T().Context(), s.DataClient,
+	_, dataSet, err := s.LoadDataFromDatabase(s.T().Context(), s.DataClient,
 		[]expression.FeedbackTypeExpression{expression.MustParseFeedbackTypeExpression("FeedbackType")},
 		nil, nil, 0, 0, NewOnlineEvaluator(nil, nil), nil)
 	s.NoError(err)
@@ -339,16 +338,6 @@ func (s *MasterTestSuite) TestUserToUser() {
 	s.Equal([]string{"7", "5", "3"}, cache.ConvertDocumentsToValues(similar))
 }
 
-type snapshotHandler struct {
-	snapshots chan event.Snapshot
-}
-
-func (h *snapshotHandler) EmitRequest(context.Context, event.Request) {}
-
-func (h *snapshotHandler) EmitSnapshot(_ context.Context, snapshot event.Snapshot) {
-	h.snapshots <- snapshot
-}
-
 func (s *MasterTestSuite) TestEmitSnapshot() {
 	ctx := s.T().Context()
 	s.Config = &config.Config{}
@@ -370,26 +359,23 @@ func (s *MasterTestSuite) TestEmitSnapshot() {
 	s.NoError(s.DataClient.BatchInsertItems(ctx, items))
 	s.NoError(s.DataClient.BatchInsertFeedback(ctx, feedbacks, false, false, false))
 
-	handler := &snapshotHandler{snapshots: make(chan event.Snapshot, 1)}
-	event.SetEventHandler(handler)
-	s.T().Cleanup(func() { event.SetEventHandler(&event.NopHandler{}) })
+	var snapshots []DatasetSnapshot
+	s.OnSnapshot = func(snapshot DatasetSnapshot) { snapshots = append(snapshots, snapshot) }
+	s.T().Cleanup(func() { s.OnSnapshot = nil })
 
 	datasets, err := s.loadDataset(ctx)
 	s.Require().NoError(err)
 	s.Equal(1, datasets.clickTrainSet.Count()+datasets.clickTestSet.Count())
 
-	select {
-	case snapshot := <-handler.snapshots:
-		s.Equal(int64(len(users)), snapshot.UserCount)
-		s.Equal(deepSize(users), snapshot.UserBytes)
-		s.Equal(int64(len(items)), snapshot.ItemCount)
-		s.Equal(deepSize(items), snapshot.ItemBytes)
-		s.Equal(int64(len(feedbacks)), snapshot.FeedbackCount)
-		s.Equal(deepSize(feedbacks), snapshot.FeedbackBytes)
-		s.False(snapshot.Timestamp.IsZero())
-	case <-time.After(time.Second):
-		s.Fail("snapshot was not emitted")
-	}
+	s.Require().Len(snapshots, 1)
+	snapshot := snapshots[0]
+	s.Equal(int64(len(users)), snapshot.UserCount)
+	s.Equal(deepSize(users), snapshot.UserBytes)
+	s.Equal(int64(len(items)), snapshot.ItemCount)
+	s.Equal(deepSize(items), snapshot.ItemBytes)
+	s.Equal(int64(len(feedbacks)), snapshot.FeedbackCount)
+	s.Equal(deepSize(feedbacks), snapshot.FeedbackBytes)
+	s.False(snapshot.Timestamp.IsZero())
 }
 
 func (s *MasterTestSuite) TestLoadDataFromDatabase() {

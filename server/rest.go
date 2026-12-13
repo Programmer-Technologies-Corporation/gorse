@@ -30,7 +30,6 @@ import (
 	mapset "github.com/deckarep/golang-set/v2"
 	restfulspec "github.com/emicklei/go-restful-openapi/v2"
 	"github.com/emicklei/go-restful/v3"
-	"github.com/gorse-io/gorse/common/event"
 	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/common/heap"
 	"github.com/gorse-io/gorse/common/jsonutil"
@@ -60,6 +59,24 @@ const (
 	apiDocsPath          = "/apidocs/"
 )
 
+// RequestEvent describes one completed, logged REST request.
+type RequestEvent struct {
+	// Request metadata
+	RequestID    string // Unique request identifier (X-Request-ID)
+	RequestBytes int64  // Number of request body bytes read by the handler
+	Method       string // HTTP method (GET, POST, PUT, DELETE, PATCH)
+	Route        string // API route template (e.g., /api/recommend/{user-id})
+
+	// Response metadata
+	StatusCode    int           // HTTP response status code
+	ResponseTime  time.Duration // Response time
+	ResponseBytes int64         // Number of response body bytes written by the handler
+
+	// Additional metadata
+	Timestamp  time.Time // Event timestamp
+	RemoteAddr string    // Client remote address
+}
+
 // RestServer implements a REST-ful API server.
 type RestServer struct {
 	Config       *config.Config
@@ -70,23 +87,19 @@ type RestServer struct {
 	HttpHost string
 	HttpPort int
 
+	// Set before serving. The callback runs inline and must return promptly.
+	OnRequest  func(RequestEvent)
 	DisableLog bool
 	WebService *restful.WebService
 	HttpServer *http.Server
 }
 
-type CountingReadCloser struct {
+type countingReadCloser struct {
 	io.ReadCloser
 	bytesRead int64
 }
 
-func NewCountingReadCloser(r io.ReadCloser) *CountingReadCloser {
-	return &CountingReadCloser{
-		ReadCloser: r,
-	}
-}
-
-func (r *CountingReadCloser) Read(p []byte) (int, error) {
+func (r *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	r.bytesRead += int64(n)
 	return n, err
@@ -152,9 +165,15 @@ func (s *RestServer) LogFilter(req *restful.Request, resp *restful.Response, cha
 	requestId := uuid.NewV4().String()
 	resp.AddHeader("X-Request-ID", requestId)
 
-	var requestReader *CountingReadCloser
-	if req.Request.Body != nil {
-		requestReader = NewCountingReadCloser(req.Request.Body)
+	if s.DisableLog || req.Request.URL.Path == "/api/dashboard/cluster" || req.Request.URL.Path == "/api/dashboard/tasks" {
+		chain.ProcessFilter(req, resp)
+		return
+	}
+
+	onRequest := s.OnRequest
+	var requestReader *countingReadCloser
+	if onRequest != nil && req.Request.Body != nil {
+		requestReader = &countingReadCloser{ReadCloser: req.Request.Body}
 		req.Request.Body = requestReader
 	}
 	start := time.Now()
@@ -162,30 +181,29 @@ func (s *RestServer) LogFilter(req *restful.Request, resp *restful.Response, cha
 	responseTime := time.Since(start)
 
 	// Log access
-	if !s.DisableLog && req.Request.URL.Path != "/api/dashboard/cluster" &&
-		req.Request.URL.Path != "/api/dashboard/tasks" {
-		route := req.SelectedRoute().Path()
-		var requestBytes int64
-		if requestReader != nil {
-			requestBytes = requestReader.bytesRead
-		}
-		log.AccessLogger().Info(fmt.Sprintf("%s %s", req.Request.Method, req.Request.URL.Path),
-			zap.String("request_id", requestId),
-			zap.Int("status_code", resp.StatusCode()),
-			zap.Duration("response_time", responseTime),
-			zap.String("remote_addr", req.Request.RemoteAddr))
-		go event.Emit(context.WithoutCancel(req.Request.Context()), event.Request{
-			RequestID:     requestId,
-			Method:        req.Request.Method,
-			Route:         route,
-			RequestBytes:  requestBytes,
-			ResponseBytes: int64(resp.ContentLength()),
-			StatusCode:    resp.StatusCode(),
-			ResponseTime:  responseTime,
-			Timestamp:     start,
-			RemoteAddr:    req.Request.RemoteAddr,
-		})
+	log.AccessLogger().Info(fmt.Sprintf("%s %s", req.Request.Method, req.Request.URL.Path),
+		zap.String("request_id", requestId),
+		zap.Int("status_code", resp.StatusCode()),
+		zap.Duration("response_time", responseTime),
+		zap.String("remote_addr", req.Request.RemoteAddr))
+	if onRequest == nil {
+		return
 	}
+	var requestBytes int64
+	if requestReader != nil {
+		requestBytes = requestReader.bytesRead
+	}
+	onRequest(RequestEvent{
+		RequestID:     requestId,
+		Method:        req.Request.Method,
+		Route:         req.SelectedRoute().Path(),
+		RequestBytes:  requestBytes,
+		ResponseBytes: int64(resp.ContentLength()),
+		StatusCode:    resp.StatusCode(),
+		ResponseTime:  responseTime,
+		Timestamp:     start,
+		RemoteAddr:    req.Request.RemoteAddr,
+	})
 }
 
 func (s *RestServer) AuthFilter(req *restful.Request, resp *restful.Response, chain *restful.FilterChain) {

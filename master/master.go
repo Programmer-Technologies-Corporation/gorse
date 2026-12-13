@@ -67,6 +67,17 @@ type Datasets struct {
 	clickTestSet    *ctr.Dataset
 }
 
+// DatasetSnapshot counts the raw records seen during a successful dataset load.
+type DatasetSnapshot struct {
+	UserCount     int64
+	UserBytes     int64
+	ItemCount     int64
+	ItemBytes     int64
+	FeedbackCount int64
+	FeedbackBytes int64
+	Timestamp     time.Time
+}
+
 // Master is the master node.
 type Master struct {
 	protocol.UnimplementedMasterServer
@@ -108,6 +119,9 @@ type Master struct {
 	oauth2Config oauth2.Config
 	verifier     *oidc.IDTokenVerifier
 	tokenCache   *ttlcache.Cache[string, UserInfo]
+
+	// Set before starting the master. Row sizes are measured only when requested.
+	OnSnapshot func(DatasetSnapshot)
 
 	// events
 	ticker              *time.Ticker

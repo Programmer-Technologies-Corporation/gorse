@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorse-io/gorse/common/event"
 	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/common/floats"
 	"github.com/gorse-io/gorse/config"
@@ -192,7 +191,7 @@ func retentionTypes(kind string) []expression.FeedbackTypeExpression {
 
 // Canonicalize preexisting map/set iteration order while preserving feature names,
 // values, FP16 bits, row identities, targets, timestamps and item stream order.
-func retentionDigest(t *testing.T, ranking *dataset.Dataset, click *ctr.Dataset, snapshot event.Snapshot, scores []cache.Score) string {
+func retentionDigest(t *testing.T, ranking *dataset.Dataset, click *ctr.Dataset, snapshot DatasetSnapshot, scores []cache.Score) string {
 	snapshot.Timestamp = time.Time{}
 	type row struct {
 		User, Item string
@@ -245,12 +244,27 @@ func retentionDigest(t *testing.T, ranking *dataset.Dataset, click *ctr.Dataset,
 		ItemFeatures, UserFeatures []map[string]float32
 		Embeddings                 []map[string][]uint16
 		Dimensions                 map[string]int
-		Snapshot                   event.Snapshot
+		Snapshot                   DatasetSnapshot
 		Scores                     []cache.Score
 	}{ranking.GetItems(), ranking.GetUsers(), ranking.GetUserFeedback(), ranking.GetItemFeedback(), rows, itemFeatures, userFeatures, embeddings, dims, snapshot, scores}
 	encoded, err := json.Marshal(result)
 	require.NoError(t, err)
 	return fmt.Sprintf("%x", sha256.Sum256(encoded))
+}
+
+func TestDatasetSnapshotDoesNotChangeTrainingInputs(t *testing.T) {
+	load := func(onSnapshot func(DatasetSnapshot)) string {
+		store := &retentionStreamStore{n: 12, dim: 4, malformed: true}
+		m, recommenders := retentionLoader(t, true, store.n)
+		m.OnSnapshot = onSnapshot
+		click, ranking, err := m.LoadDataFromDatabase(t.Context(), store,
+			retentionTypes("positive"), retentionTypes("negative"), retentionTypes("read"),
+			0, 0, NewOnlineEvaluator(nil, nil), recommenders)
+		require.NoError(t, err)
+		return retentionDigest(t, ranking, click, DatasetSnapshot{}, recommenders[0].PopAll())
+	}
+	withSnapshot := load(func(s DatasetSnapshot) { require.EqualValues(t, 9, s.FeedbackCount) })
+	require.Equal(t, withSnapshot, load(nil))
 }
 
 func TestDatasetRetentionLoader(t *testing.T) {
@@ -259,7 +273,9 @@ func TestDatasetRetentionLoader(t *testing.T) {
 			t.Run(fmt.Sprintf("nonpersonalized=%v/no_feedback=%v", nonempty, noFeedback), func(t *testing.T) {
 				store := &retentionStreamStore{n: 12, dim: 4, malformed: true, noFeedback: noFeedback}
 				m, recommenders := retentionLoader(t, nonempty, store.n)
-				click, ranking, snapshot, err := m.LoadDataFromDatabase(t.Context(), store, retentionTypes("positive"), retentionTypes("negative"), retentionTypes("read"), 0, 0, NewOnlineEvaluator(nil, nil), recommenders)
+				var snapshot DatasetSnapshot
+				m.OnSnapshot = func(s DatasetSnapshot) { snapshot = s }
+				click, ranking, err := m.LoadDataFromDatabase(t.Context(), store, retentionTypes("positive"), retentionTypes("negative"), retentionTypes("read"), 0, 0, NewOnlineEvaluator(nil, nil), recommenders)
 				require.NoError(t, err)
 				require.Equal(t, 12, ranking.CountItems())
 				require.Equal(t, 2, ranking.CountUsers())
