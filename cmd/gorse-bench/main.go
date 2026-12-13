@@ -314,6 +314,7 @@ func EvaluateReranker(cfg *config.Config, train, test *ctr.Dataset, items []data
 var benchEmbeddingCmd = &cobra.Command{
 	Use:   "embedding",
 	Short: "Compare Euclidean weights and cosine on the same item embeddings and samples",
+	Long:  "Compare Euclidean weights and cosine against up to 99 sampled negatives per user. Each candidate is scored against every history item, without serving-time neighbor cutoffs or reranking.",
 	Run: func(cmd *cobra.Command, args []string) {
 		// Load configuration
 		configPath, _ := cmd.Flags().GetString("config")
@@ -340,7 +341,17 @@ var benchEmbeddingCmd = &cobra.Command{
 		evaluator := master.NewOnlineEvaluator(
 			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
 			m.Config.Recommend.DataSource.ReadFeedbackTypes)
-		_, dataset, err := m.LoadDataFromDatabase(context.Background(), m.DataClient,
+		defer m.DataClient.Close()
+		reader := m.DataClient
+		var source *textSource
+		if textColumn != "" {
+			source, err = newTextSource(reader, textColumn)
+			if err != nil {
+				log.Logger().Fatal("failed to compile text expression", zap.Error(err))
+			}
+			reader = source
+		}
+		_, dataset, err := m.LoadDataFromDatabase(cmd.Context(), reader,
 			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
 			m.Config.Recommend.DataSource.NegativeFeedbackTypes,
 			m.Config.Recommend.DataSource.ReadFeedbackTypes,
@@ -371,24 +382,41 @@ var benchEmbeddingCmd = &cobra.Command{
 		}))
 		lo.Must0(table.Render())
 
-		embeddings, err := loadEmbeddings(cmd.Context(), m.DataClient, cfg.OpenAI, test, embeddingColumn, textColumn, jobs)
+		var embeddings *embeddingSet
+		var samples []embeddingSample
+		label := embeddingColumn
+		if source != nil {
+			label = cfg.OpenAI.EmbeddingModel
+			samples = sampleEmbeddings(dataset, train, test, func(i int) bool { return source.texts[i] != "" })
+			bits, requested, genErr := source.generate(cmd.Context(), cfg.OpenAI, samples, jobs)
+			if genErr != nil {
+				log.Logger().Fatal("failed to generate embeddings", zap.Error(genErr))
+			}
+			embeddings, err = prepareEmbeddings(bits, requested, 0)
+		} else {
+			embeddings, err = storedEmbeddings(cmd.Context(), test.GetItems(), embeddingColumn, jobs)
+			if err == nil {
+				samples = sampleEmbeddings(dataset, train, test, func(i int) bool { return embeddings.items[i].values != nil })
+			}
+		}
 		if err != nil {
 			log.Logger().Fatal("failed to load embeddings", zap.Error(err))
 		}
-		// Exclude all previously seen items, even when --shots truncates the history.
-		scores, users, err := compareEmbeddings(cmd.Context(), embeddings.items, train, test, test.SampleUserNegatives(dataset, 99), topK, jobs)
+		evaluation, err := compareEmbeddings(cmd.Context(), embeddings.items, samples, topK, jobs)
 		if err != nil {
 			log.Logger().Fatal("failed to compare embeddings", zap.Error(err))
 		}
-		source := embeddingColumn
-		if textColumn != "" {
-			source = cfg.OpenAI.EmbeddingModel
+		fmt.Printf("%s (%d dimensions), %d/%d usable embeddings (%d invalid)\n", label, embeddings.dim, embeddings.usable, embeddings.attempted, embeddings.invalid)
+		candidates := strconv.Itoa(evaluation.minCandidates)
+		if evaluation.minCandidates != evaluation.maxCandidates {
+			candidates += " to " + strconv.Itoa(evaluation.maxCandidates)
 		}
-		fmt.Printf("%s (%d dimensions), %d/%d usable items, %d/%d evaluated users\n", source, embeddings.dim, embeddings.usable, test.CountItems(), users, test.CountUsers())
+		fmt.Printf("%d/%d users evaluated, %d missing targets, %s candidates per user\n",
+			evaluation.users, test.CountUsers(), evaluation.missingTargets, candidates)
 		table = tablewriter.NewWriter(os.Stdout)
 		table.Header([]string{"Score", fmt.Sprintf("NDCG@%d", topK), fmt.Sprintf("Precision@%d", topK), fmt.Sprintf("Recall@%d", topK)})
 		for i, label := range []string{"Euclidean 1/(1+d²)", "Cosine"} {
-			score := scores[i]
+			score := evaluation.scores[i]
 			lo.Must0(table.Append([]string{label, fmt.Sprintf("%.4f", score.NDCG), fmt.Sprintf("%.4f", score.Precision), fmt.Sprintf("%.4f", score.Recall)}))
 		}
 		lo.Must0(table.Render())
