@@ -21,6 +21,12 @@ type projectionRecorder struct {
 	data.Database
 	projection bool
 	afterWrite func()
+	reads      int
+}
+
+func (d *projectionRecorder) BatchGetItems(ctx context.Context, ids []string, opts data.GetOptions) ([]data.Item, error) {
+	d.reads++
+	return d.Database.BatchGetItems(ctx, ids, opts)
 }
 
 func (d *projectionRecorder) BatchInsertItems(ctx context.Context, items []data.Item) error {
@@ -53,9 +59,11 @@ func (suite *ServerTestSuite) TestTwitchProjectionIntentDoesNotChangeOrdinaryUps
 	apitest.New().Handler(suite.handler).Post("/api/items").Query("twitch_live_projection", "true").
 		Header("X-API-Key", apiKey).JSON(items).Expect(suite.T()).Status(http.StatusOK).End()
 	suite.True(recorder.projection)
+	suite.Equal(1, recorder.reads, "only the committed projection needs to be reloaded")
 	apitest.New().Handler(suite.handler).Post("/api/items").
 		Header("X-API-Key", apiKey).JSON(items).Expect(suite.T()).Status(http.StatusOK).End()
 	suite.False(recorder.projection)
+	suite.Equal(1, recorder.reads, "ordinary upserts do not need to reload any labels")
 	apitest.New().Handler(suite.handler).Post("/api/items").Query("twitch_live_projection", "true").
 		Header("X-API-Key", apiKey).JSON(append(items, Item{ItemId: "other"})).Expect(suite.T()).Status(http.StatusBadRequest).End()
 }

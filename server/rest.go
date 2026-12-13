@@ -1274,7 +1274,7 @@ func (s *RestServer) checkUserCountLimit(ctx context.Context, userIds []string) 
 	return nil
 }
 
-func (s *RestServer) checkItemCountLimit(ctx context.Context, itemIds []string) error {
+func (s *RestServer) checkItemCountLimit(ctx context.Context, itemCount int) error {
 	limit := s.Config.Quota.MaxItemsCount
 	if limit <= 0 {
 		return nil
@@ -1284,8 +1284,8 @@ func (s *RestServer) checkItemCountLimit(ctx context.Context, itemIds []string) 
 		log.Logger().Warn("failed to check item count limit", zap.Error(err))
 		return nil
 	}
-	if totalItems+len(itemIds) > limit {
-		return errors.Errorf("items count exceeds limit (%d > %d)", totalItems+len(itemIds), limit)
+	if totalItems+itemCount > limit {
+		return errors.Errorf("items count exceeds limit (%d > %d)", totalItems+itemCount, limit)
 	}
 	return nil
 }
@@ -1528,36 +1528,12 @@ type Item struct {
 }
 
 func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Response, temp []Item) {
-	var (
-		count                int
-		items                = make([]data.Item, 0, len(temp))
-		loadExistedItemsTime time.Duration
-		parseTimesatmpTime   time.Duration
-		insertItemsTime      time.Duration
-		insertCacheTime      time.Duration
-	)
-	// load existed items
-	start := time.Now()
-	existedItems, err := s.DataClient.BatchGetItems(ctx, lo.Map(temp, func(t Item, i int) string {
-		return t.ItemId
-	}), data.GetOptions{})
-	if err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	existedItemsSet := make(map[string]data.Item)
-	for _, item := range existedItems {
-		existedItemsSet[item.ItemId] = item
-	}
-	if err = s.checkItemCountLimit(ctx, lo.Map(temp, func(item Item, index int) string {
-		return item.ItemId
-	})); err != nil {
+	if err := s.checkItemCountLimit(ctx, len(temp)); err != nil {
 		TooManyRequests(response, err)
 		return
 	}
-	loadExistedItemsTime = time.Since(start)
-
-	start = time.Now()
+	start := time.Now()
+	items := make([]data.Item, 0, len(temp))
 	for _, item := range temp {
 		// parse datetime
 		var timestamp time.Time
@@ -1576,35 +1552,26 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 			Labels:     item.Labels,
 			Comment:    item.Comment,
 		}
-		if err = s.checkItemSize(dataItem); err != nil {
+		if err := s.checkItemSize(dataItem); err != nil {
 			TooManyRequests(response, err)
 			return
 		}
 		items = append(items, dataItem)
-		// Projections refresh cache metadata only after their transaction commits.
-		if !data.IsTwitchLiveProjection(ctx) {
-			if err = s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, item.ItemId, cache.ScorePatch{
-				Categories: withWildCard(item.Categories), IsHidden: &item.IsHidden,
-			}); err != nil {
-				InternalServerError(response, err)
-				return
-			}
-		}
-		count++
 	}
-	parseTimesatmpTime = time.Since(start)
-	if err = s.validateItemEmbeddings(items); err != nil {
+	parseTimestampTime := time.Since(start)
+	if err := s.validateItemEmbeddings(items); err != nil {
 		BadRequest(response, err)
 		return
 	}
 
 	// insert items
 	start = time.Now()
-	if err = s.DataClient.BatchInsertItems(ctx, items); err != nil {
+	if err := s.DataClient.BatchInsertItems(ctx, items); err != nil {
 		InternalServerError(response, err)
 		return
 	}
-	insertItemsTime = time.Since(start)
+	insertItemsTime := time.Since(start)
+	start = time.Now()
 	if data.IsTwitchLiveProjection(ctx) {
 		// Persistence already committed. Complete required cache/index refresh
 		// even if the HTTP caller has disconnected, with a bounded deadline.
@@ -1623,35 +1590,35 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 			return
 		}
 		items = persisted
-		for _, item := range items {
-			if err = s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, item.ItemId, cache.ScorePatch{
-				Categories: withWildCard(item.Categories), IsHidden: &item.IsHidden,
-			}); err != nil {
-				InternalServerError(response, err)
-				return
-			}
+	}
+	// Publish visibility only after validation and persistence. A rejected
+	// batch must leave cached scores for existing items untouched.
+	for _, item := range items {
+		if err := s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, item.ItemId, cache.ScorePatch{
+			Categories: withWildCard(item.Categories), IsHidden: &item.IsHidden,
+		}); err != nil {
+			InternalServerError(response, err)
+			return
 		}
 	}
 	s.indexItemVectors(ctx, items)
 
 	// insert modify timestamp
-	start = time.Now()
 	values := make([]cache.Value, len(items))
 	for i, item := range items {
 		values[i] = cache.Time(cache.Key(cache.LastModifyItemTime, item.ItemId), time.Now())
 	}
-	if err = s.CacheClient.Set(ctx, values...); err != nil {
+	if err := s.CacheClient.Set(ctx, values...); err != nil {
 		InternalServerError(response, err)
 		return
 	}
 
-	insertCacheTime = time.Since(start)
+	insertCacheTime := time.Since(start)
 	log.ResponseLogger(response).Info("batch insert items",
-		zap.Duration("load_existed_items_time", loadExistedItemsTime),
-		zap.Duration("parse_timestamp_time", parseTimesatmpTime),
+		zap.Duration("parse_timestamp_time", parseTimestampTime),
 		zap.Duration("insert_items_time", insertItemsTime),
 		zap.Duration("insert_cache_time", insertCacheTime))
-	Ok(response, Success{RowAffected: count})
+	Ok(response, Success{RowAffected: len(items)})
 }
 
 func (s *RestServer) insertItems(request *restful.Request, response *restful.Response) {
@@ -1991,7 +1958,7 @@ func (s *RestServer) insertFeedback(overwrite bool) func(request *restful.Reques
 			}
 		}
 		if s.Config.Server.AutoInsertItem {
-			if err = s.checkItemCountLimit(ctx, items.ToSlice()); err != nil {
+			if err = s.checkItemCountLimit(ctx, items.Cardinality()); err != nil {
 				TooManyRequests(response, err)
 				return
 			}
