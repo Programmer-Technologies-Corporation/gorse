@@ -189,6 +189,24 @@ func (suite *baseTestSuite) TestPatchMissingAndUnchanged() {
 	suite.NoError(suite.ModifyItem(ctx, "i", item))
 }
 
+func (suite *baseTestSuite) TestPatchCategoryPresence() {
+	ctx := suite.T().Context()
+	suite.Require().NoError(suite.BatchInsertItems(ctx, []Item{
+		{ItemId: "i", Categories: []string{"keep"}, Comment: "original"},
+	}))
+	suite.Require().NoError(suite.Optimize())
+	suite.Require().NoError(suite.ModifyItem(ctx, "i", ItemPatch{IsHidden: new(true)}))
+	item, err := suite.GetItem(ctx, "i")
+	suite.Require().NoError(err)
+	suite.Equal([]string{"keep"}, item.Categories)
+	suite.Require().NoError(suite.ModifyItem(ctx, "i", ItemPatch{Categories: []string{}}))
+	item, err = suite.GetItem(ctx, "i")
+	suite.Require().NoError(err)
+	suite.Empty(item.Categories)
+	suite.True(item.IsHidden)
+	suite.Equal("original", item.Comment)
+}
+
 func (suite *baseTestSuite) TestUsers() {
 	ctx := suite.T().Context()
 	// Insert users

@@ -251,9 +251,13 @@ func (p *ProxyServer) ModifyItem(ctx context.Context, in *protocol.ModifyItemReq
 	if in.Patch.Timestamp != nil {
 		timestamp = new(in.Patch.Timestamp.AsTime())
 	}
+	categories := in.Patch.Categories
+	if in.Patch.CategoriesSet && categories == nil {
+		categories = []string{}
+	}
 	err := p.database.ModifyItem(ctx, in.ItemId, ItemPatch{
 		IsHidden:   in.Patch.IsHidden,
-		Categories: in.Patch.Categories,
+		Categories: categories,
 		Labels:     labels,
 		Comment:    in.Patch.Comment,
 		Timestamp:  timestamp,
@@ -784,11 +788,12 @@ func (p ProxyClient) ModifyItem(ctx context.Context, itemId string, patch ItemPa
 	_, err := p.DataStoreClient.ModifyItem(ctx, &protocol.ModifyItemRequest{
 		ItemId: itemId,
 		Patch: &protocol.ItemPatch{
-			IsHidden:   patch.IsHidden,
-			Categories: patch.Categories,
-			Labels:     labels,
-			Comment:    patch.Comment,
-			Timestamp:  timestamp,
+			IsHidden:      patch.IsHidden,
+			Categories:    patch.Categories,
+			CategoriesSet: patch.Categories != nil,
+			Labels:        labels,
+			Comment:       patch.Comment,
+			Timestamp:     timestamp,
 		},
 	})
 	return patchError(err)

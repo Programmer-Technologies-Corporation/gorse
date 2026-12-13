@@ -47,6 +47,9 @@ message ItemPatch {
   optional google.protobuf.Timestamp timestamp = 3;
   bytes labels = 4;
   optional string comment = 5;
+  // A repeated field alone cannot distinguish clearing all categories from
+  // leaving the existing categories unchanged.
+  bool categories_set = 6;
 }
 
 message ScanOptions {
