@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorse-io/gorse/common/floats"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/storage/cache"
 	"github.com/gorse-io/gorse/storage/data"
@@ -43,6 +44,21 @@ func newIncrementalFixture(t *testing.T) (vectors.Database, data.Database) {
 	return vectorClient, dataClient
 }
 
+func BenchmarkItemEmbedding(b *testing.B) {
+	cfg := config.ItemToItemConfig{Type: "embedding", Column: "item.Labels.embedding"}
+	values := make([]any, 256)
+	for i := range values {
+		values[i] = float64(i) / 256
+	}
+	item := data.Item{Labels: map[string]any{"embedding": values}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok, err := ItemEmbedding(cfg, &item); err != nil || !ok {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestItemEmbedding(t *testing.T) {
 	cfg := config.ItemToItemConfig{Name: "neighbors", Type: "embedding", Column: "item.Labels.embedding"}
 
@@ -51,14 +67,14 @@ func TestItemEmbedding(t *testing.T) {
 		embedding, present, err := ItemEmbedding(cfg, item)
 		require.NoError(t, err)
 		assert.True(t, present)
-		assert.Equal(t, []float32{0.5, 1}, embedding)
+		assert.Equal(t, floats.FromFloat32([]float32{0.5, 1}), embedding)
 	})
 	t.Run("float64 from the data store", func(t *testing.T) {
 		item := &data.Item{ItemId: "a", Labels: map[string]any{"embedding": []any{0.5, 1.0}}}
 		embedding, present, err := ItemEmbedding(cfg, item)
 		require.NoError(t, err)
 		assert.True(t, present)
-		assert.Equal(t, []float32{0.5, 1}, embedding)
+		assert.Equal(t, floats.FromFloat32([]float32{0.5, 1}), embedding)
 	})
 	t.Run("missing column", func(t *testing.T) {
 		item := &data.Item{ItemId: "a", Labels: map[string]any{"title": "x"}}

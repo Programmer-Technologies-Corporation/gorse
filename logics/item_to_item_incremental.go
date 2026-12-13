@@ -26,8 +26,6 @@ package logics
 
 import (
 	"context"
-	"encoding/json"
-	"reflect"
 	"sync"
 	"time"
 
@@ -63,9 +61,9 @@ func compileItemColumn(column string) (*vm.Program, error) {
 // ItemEmbedding evaluates the embedding column of an embedding-based
 // item-to-item recommender for one item. present reports whether the column
 // holds a value; err reports a value that is present but is not a numeric
-// vector. Values are rounded through FP16 exactly like the master job so the
-// incrementally indexed vector equals the one the periodic job would write.
-func ItemEmbedding(cfg config.ItemToItemConfig, item *data.Item) (embedding []float32, present bool, err error) {
+// vector. The result is the same FP16 representation the
+// periodic master job sends to the vector store.
+func ItemEmbedding(cfg config.ItemToItemConfig, item *data.Item) (embedding []uint16, present bool, err error) {
 	if cfg.Type != "embedding" {
 		return nil, false, nil
 	}
@@ -82,59 +80,14 @@ func ItemEmbedding(cfg config.ItemToItemConfig, item *data.Item) (embedding []fl
 		// legacy string-array labels): the item simply has no embedding.
 		return nil, false, nil
 	}
-	values, ok := toFloat32Slice(result)
+	values, ok := floats.FromAny(result)
 	if !ok {
 		return nil, true, errors.Errorf("column %s of item %s is not a numeric vector", cfg.Column, item.ItemId)
 	}
 	if len(values) == 0 {
 		return nil, false, nil
 	}
-	return floats.ToFloat32(floats.FromFloat32(values)), true, nil
-}
-
-// toFloat32Slice converts the label representations produced by the REST
-// layer (json.Number elements), by the data stores (float64 elements) and by
-// Go callers ([]float32, []float64, FP16 []uint16) into a float32 vector.
-func toFloat32Slice(v any) ([]float32, bool) {
-	switch typed := v.(type) {
-	case []float32:
-		return typed, true
-	case []float64:
-		values := make([]float32, len(typed))
-		for i, value := range typed {
-			values[i] = float32(value)
-		}
-		return values, true
-	case []uint16:
-		return floats.ToFloat32(typed), true
-	case []any:
-		values := make([]float32, len(typed))
-		for i, element := range typed {
-			if number, ok := element.(json.Number); ok {
-				f, err := number.Float64()
-				if err != nil {
-					return nil, false
-				}
-				values[i] = float32(f)
-				continue
-			}
-			converted, ok := floats.FromAny([]any{element})
-			if !ok || len(converted) != 1 {
-				return nil, false
-			}
-			values[i] = floats.ToFloat32(converted)[0]
-		}
-		return values, true
-	}
-	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Slice {
-		return nil, false
-	}
-	converted, ok := floats.FromAny(v)
-	if !ok {
-		return nil, false
-	}
-	return floats.ToFloat32(converted), true
+	return values, true, nil
 }
 
 // IndexItemVector upserts the embedding-based item-to-item vector of an item.
@@ -160,7 +113,7 @@ func IndexItemVector(
 	}
 	if err = client.AddVectors(ctx, collection, []vectors.Vector{{
 		Id:         item.ItemId,
-		Values:     embedding,
+		HValues:    embedding,
 		IsHidden:   item.IsHidden,
 		Categories: item.Categories,
 		Timestamp:  timestamp,
@@ -230,7 +183,7 @@ func QueryItemToItemWithFallback(
 	if err != nil || !present {
 		return nil, true, err
 	}
-	neighbors, err := client.QueryVectors(ctx, vectors.ItemToItemCollection(cfg.Name), vectors.Vector{Values: embedding}, categories, n+1)
+	neighbors, err := client.QueryVectors(ctx, vectors.ItemToItemCollection(cfg.Name), vectors.Vector{HValues: embedding}, categories, n+1)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, true, nil
