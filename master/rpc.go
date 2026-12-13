@@ -26,6 +26,17 @@ import (
 	"github.com/pkg/errors"
 )
 
+// A settings-only reload can publish new routes while the first scan is
+// still running. Transfer its completion only to identical index definitions.
+func (m *Master) finishInitialItemRefresh() {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
+	m.initialItemRefreshDone.Store(true)
+	if live := m.current(); live != m && slices.Equal(m.Config.Recommend.ItemToItem, live.Config.Recommend.ItemToItem) {
+		live.initialItemRefreshDone.Store(true)
+	}
+}
+
 // Avoid caching neighbors from a partially populated index on cold start.
 // Online traffic, model downloads and unrelated rankers can proceed normally.
 func (m *Master) buildingRankerIndex() bool {

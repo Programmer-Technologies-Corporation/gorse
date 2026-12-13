@@ -84,6 +84,7 @@ type Worker struct {
 	peers             []string
 	me                string
 	itemIndexBuilding bool
+	runAfterPull      bool
 
 	// events
 	tickDuration  time.Duration

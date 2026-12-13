@@ -113,6 +113,20 @@ func TestConfigChangesDuringStartup(t *testing.T) {
 		require.Same(t, active, m.current())
 		require.Empty(t, m.scheduled)
 	}
+	working, stop := context.WithCancel(t.Context())
+	defer stop()
+	m.cancel = stop
+	write("[server]\ndefault_n = 8\n")
+	require.NoError(t, m.reloadConfigFromFile())
+	require.NoError(t, working.Err(), "a settings-only edit lets the existing cycle finish")
+	require.Len(t, m.scheduled, 1)
+	<-m.scheduled
+	write("[[recommend.item-to-item]]\nname = 'similar'\ntype = 'embedding'\ncolumn = 'item.Labels.embedding'\n")
+	require.NoError(t, m.reloadConfigFromFile())
+	require.ErrorIs(t, working.Err(), context.Canceled)
+	require.Len(t, m.scheduled, 1)
+	<-m.scheduled
+	active = m.current()
 	require.NoError(t, os.Remove(m.configPath))
 	require.Error(t, m.reloadConfigFromFile())
 	require.Same(t, active, m.current(), "a missing file must not publish defaults")
@@ -177,15 +191,15 @@ func TestInitialEmbeddingIndexReadiness(t *testing.T) {
 	m.WebService = new(restful.WebService)
 	m.handler = m.newHandler()
 	m.active.Store(&m.Master)
-	m.initialItemRefreshDone.Store(true)
-	require.False(t, pending())
-
 	next := *m.Config
 	next.Server.DefaultN++
 	m.configMu.Lock()
 	m.publishConfig(&next)
 	m.configMu.Unlock()
-	require.False(t, pending(), "unrelated edits must preserve readiness")
+	require.True(t, pending(), "the initial scan is still running")
+	m.finishInitialItemRefresh()
+	require.False(t, pending(), "an unrelated edit during the first scan must not require a second scan")
+	previous := m.current()
 	changed := next
 	rec.Column = "item.Labels.replacement"
 	changed.Recommend.ItemToItem = []config.ItemToItemConfig{rec}
@@ -193,7 +207,10 @@ func TestInitialEmbeddingIndexReadiness(t *testing.T) {
 	m.publishConfig(&changed)
 	m.configMu.Unlock()
 	require.True(t, pending(), "an embedding source change requires another build")
-	require.False(t, m.buildingRankerIndex(), "an old cycle cannot signal completion for the new index")
+	previous.finishInitialItemRefresh()
+	require.True(t, pending(), "an old cycle cannot signal completion for the new index")
+	m.current().finishInitialItemRefresh()
+	require.False(t, pending())
 }
 
 func TestMasterConfigPublication(t *testing.T) {

@@ -98,13 +98,16 @@ func (w *Worker) applyMeta(meta *protocol.Meta) error {
 		w.stores, w.blobStore = stores, blobs
 		w.DataClient, w.CacheClient, w.VectorClient = stores.Data, stores.Cache, stores.Vectors
 	}
-	indexReady := w.itemIndexBuilding && !meta.ItemIndexBuilding
+	indexReady := (w.itemIndexBuilding || w.runAfterPull) && !meta.ItemIndexBuilding
 	w.itemIndexBuilding = meta.ItemIndexBuilding
 	w.me, w.peers = meta.Me, meta.Workers
 	w.latestCollaborativeFilteringModelId = meta.CollaborativeFilteringModelId
 	w.latestClickThroughRateModelId = meta.ClickThroughRateModelId
 	needModels := meta.CollaborativeFilteringModelId > w.GetMatrixFactorizationId() ||
 		meta.ClickThroughRateModelId > w.clickThroughRateModelId
+	// Give a pending download its first chance to supply the ranker. A
+	// failed attempt must still wake the worker now that the index is ready.
+	w.runAfterPull = indexReady && needModels
 	w.mu.Unlock()
 	if changed {
 		old.Release()
@@ -219,7 +222,9 @@ func (w *Worker) pullModels() bool {
 		ModelIdVec.WithLabelValues("click_through_rate").Set(float64(clickID))
 		installed = true
 	}
-	return installed
+	resume := w.runAfterPull
+	w.runAfterPull = false
+	return installed || resume
 }
 
 func loadRankingModel(p *Pipeline, blobs blob.Store, id int64) error {

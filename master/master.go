@@ -269,13 +269,19 @@ func (m *Master) reloadConfigFromFile() error {
 	if err = m.applyRecommendOverride(newConfig); err != nil {
 		return errors.WithStack(err)
 	}
-	if live := m.active.Load(); live != nil {
+	live := m.active.Load()
+	if live != nil {
 		if err = validateReload(live.Config, newConfig); err != nil {
 			return err
 		}
 	}
 	m.publishConfig(newConfig)
-
+	if live != nil && !slices.Equal(live.Config.Recommend.ItemToItem, newConfig.Recommend.ItemToItem) {
+		// Workers are waiting on a different index. Do not make them wait
+		// through training and optimization of the superseded configuration.
+		m.reschedule()
+		return nil
+	}
 	select {
 	case m.scheduled <- struct{}{}:
 	default:
@@ -587,16 +593,16 @@ func (m *Master) RunTasksLoop() {
 		if m.backgroundContext.Err() != nil {
 			return
 		}
+		ctx, cancel := context.WithCancel(m.backgroundContext)
+		m.cancelMu.Lock()
+		m.cancel = cancel
 		current := m.current()
+		m.cancelMu.Unlock()
 		if next := current.taskPeriod(); next != period {
 			period = next
 			ticker.Reset(period)
 		}
 		// download dataset
-		ctx, cancel := context.WithCancel(m.backgroundContext)
-		m.cancelMu.Lock()
-		m.cancel = cancel
-		m.cancelMu.Unlock()
 		err := current.runLoadDatasetTask(ctx)
 		cancel()
 		if m.backgroundContext.Err() != nil {
