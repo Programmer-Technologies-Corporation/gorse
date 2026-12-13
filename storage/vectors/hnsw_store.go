@@ -15,6 +15,7 @@
 package vectors
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -527,6 +528,7 @@ func (db *HNSWStore) maintain() {
 // per visited vector.
 type slotMeta struct {
 	ids        []string
+	idBytes    int64 // includes tombstoned slots until compaction
 	hidden     []bool
 	deleted    []bool
 	timestamps []int64
@@ -552,6 +554,22 @@ func newSlotMeta() *slotMeta {
 		catIDs: make(map[string]uint32),
 		setIDs: make(map[string]int32),
 	}
+}
+
+// Most refreshes preserve the category list. Reuse its interned ID without
+// building a key. Reordered or duplicate categories still go through internSet.
+func (m *slotMeta) refreshSet(slot int32, categories []string) int32 {
+	set := m.catSet[slot]
+	ids := m.sets[set]
+	if len(ids) != len(categories) {
+		return m.internSet(categories)
+	}
+	for i, id := range ids {
+		if m.catNames[id] != categories[i] {
+			return m.internSet(categories)
+		}
+	}
+	return set
 }
 
 func (m *slotMeta) internSet(categories []string) int32 {
@@ -615,6 +633,7 @@ func (m *slotMeta) countVisible(slot int32, delta int) {
 func (m *slotMeta) appendSlot(id string, hidden bool, timestamp int64, set int32) {
 	slot := int32(len(m.ids))
 	m.ids = append(m.ids, id)
+	m.idBytes += int64(len(id))
 	m.hidden = append(m.hidden, hidden)
 	m.deleted = append(m.deleted, false)
 	m.timestamps = append(m.timestamps, timestamp)
@@ -769,10 +788,7 @@ func (c *hnswCollection) publishGaugesLocked() {
 }
 
 func (c *hnswCollection) bytesLocked() int64 {
-	size := int64(len(c.meta.ids)) * (16 + 1 + 1 + 8 + 4 + 48)
-	for _, id := range c.meta.ids {
-		size += int64(len(id))
-	}
+	size := int64(len(c.meta.ids))*(16+1+1+8+4+48) + c.meta.idBytes
 	if c.dense != nil {
 		size += c.dense.bytes()
 	}
@@ -896,7 +912,6 @@ func (c *hnswCollection) upsert(ctx context.Context, vectors []Vector) error {
 	var inserted, replaced, unchanged, updated int
 	defer func() {
 		// Timestamp-only refreshes change neither counts nor estimated memory.
-		// Recounting walks the entire index, so skip it for unchanged ingestion.
 		// Publish partial mutations too if cancellation interrupts a batch.
 		if inserted+replaced+updated > 0 {
 			c.publishGauges()
@@ -917,18 +932,23 @@ func (c *hnswCollection) upsert(ctx context.Context, vectors []Vector) error {
 			fp16 := c.opts.precision == hnswPrecisionFP16 ||
 				c.opts.precision == hnswPrecisionAuto && losslessFP16(vectors)
 			c.dense = newDenseIndex(c.dim, c.distance, fp16, c.opts.params)
-			c.dense.phi = hnswPhiHeadroom * maxNorm(vectors)
+			if c.distance == Dot {
+				c.dense.phi = hnswPhiHeadroom * maxNorm(vectors)
+			}
 		}
 		timestamp := vector.Timestamp.UnixMilli()
-		set := c.meta.internSet(vector.Categories)
 		slot, exists := c.meta.slots[vector.Id]
+		var set int32
 		same := false
 		if exists {
+			set = c.meta.refreshSet(slot, vector.Categories)
 			if c.dim > 0 {
 				same = c.sameDense(slot, vector, &encoded)
 			} else {
 				same = c.sparse.equal(slot, normalized[i].indices, normalized[i].values)
 			}
+		} else {
+			set = c.meta.internSet(vector.Categories)
 		}
 		switch {
 		case same && c.meta.hidden[slot] == vector.IsHidden && c.meta.catSet[slot] == set:
@@ -937,6 +957,8 @@ func (c *hnswCollection) upsert(ctx context.Context, vectors []Vector) error {
 			// not worth a snapshot on its own.
 			c.meta.timestamps[slot] = timestamp
 			unchanged++
+			c.mu.Unlock()
+			continue
 		case same:
 			c.meta.countVisible(slot, -1)
 			c.meta.hidden[slot] = vector.IsHidden
@@ -990,7 +1012,7 @@ func (c *hnswCollection) sameDense(slot int32, vector Vector, encoded *[]uint16)
 		floats.FromFloat32To(*encoded, vector.Values)
 		bits = *encoded
 	}
-	return slices.Equal(c.dense.vec16[offset:offset+c.dim], bits)
+	return bytes.Equal(Float16Bytes(c.dense.vec16[offset:offset+c.dim]), Float16Bytes(bits))
 }
 
 func (c *hnswCollection) deleteBefore(timestamp time.Time) {
@@ -1006,8 +1028,8 @@ func (c *hnswCollection) deleteBefore(timestamp time.Time) {
 	if deleted > 0 {
 		c.version++
 		c.lastWrite = time.Now()
+		c.publishGaugesLocked()
 	}
-	c.publishGaugesLocked()
 	c.mu.Unlock()
 	hnswDeletesTotal.WithLabelValues(c.name).Add(float64(deleted))
 }

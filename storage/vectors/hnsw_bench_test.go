@@ -157,6 +157,50 @@ func offsetVectors(data [][]float32, start, end int, timestamp time.Time) []Vect
 	return vectors
 }
 
+// BenchmarkHNSWRefreshBatch models a master refresh of a populated collection.
+// Measure the actual FP16 representation and metadata sent by the writer.
+func BenchmarkHNSWRefreshBatch(b *testing.B) {
+	const size = 1024
+	ctx := b.Context()
+	db := openHNSW(b, b.TempDir(), "?snapshot_interval=24h")
+	b.Cleanup(func() { require.NoError(b, db.Close()) })
+	require.NoError(b, db.AddCollection(ctx, "batch", 256, Euclidean, VectorConfig{}))
+	batch := make([]Vector, size)
+	for i, v := range embeddingLike(10, size, 256) {
+		batch[i] = Vector{
+			Id: strconv.Itoa(i), HValues: floats.FromFloat32(v),
+			Categories: []string{"video", fmt.Sprintf("category-%d", i%50)},
+			Timestamp:  time.UnixMilli(1700000000000),
+		}
+	}
+	require.NoError(b, db.AddVectors(ctx, "batch", batch))
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range batch {
+			batch[i].Timestamp = batch[i].Timestamp.Add(time.Minute)
+		}
+		if err := db.AddVectors(ctx, "batch", batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkHNSWMetadataRefresh(b *testing.B) {
+	const n = 4096
+	ctx := b.Context()
+	db := openHNSW(b, b.TempDir(), "?snapshot_interval=24h")
+	b.Cleanup(func() { require.NoError(b, db.Close()) })
+	require.NoError(b, db.AddCollection(ctx, "metadata", 16, Euclidean, VectorConfig{}))
+	batch := offsetVectors(fp16Vectors(3, n, 16, 20), 0, n, time.UnixMilli(1700000000000))
+	require.NoError(b, db.AddVectors(ctx, "metadata", batch))
+	for b.Loop() {
+		batch[0].IsHidden = !batch[0].IsHidden
+		if err := db.AddVectors(ctx, "metadata", batch[:1]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // Incremental ingestion refreshes one item at a time, unlike the bulk cycle.
 func BenchmarkHNSWUnchangedRefresh(b *testing.B) {
 	for _, n := range []int{10000, 100000} {

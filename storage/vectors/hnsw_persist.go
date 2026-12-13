@@ -584,6 +584,7 @@ func decodeHNSWCollection(r *snapshotReader, name, dir string, opts hnswOptions)
 	meta.ids = make([]string, n)
 	for i := range meta.ids {
 		meta.ids[i] = r.str()
+		meta.idBytes += int64(len(meta.ids[i]))
 	}
 	meta.hidden = r.bools(n)
 	meta.deleted = r.bools(n)
@@ -638,9 +639,7 @@ func decodeHNSWCollection(r *snapshotReader, name, dir string, opts hnswOptions)
 				continue
 			}
 			indices, values := x.vector(int32(slot))
-			for i, index := range indices {
-				x.postings[index] = append(x.postings[index], sparsePosting{slot: int32(slot), value: values[i]})
-			}
+			x.addPostings(int32(slot), indices, values)
 		}
 		collection.savedVersion = collection.version
 		return collection
@@ -676,7 +675,12 @@ func decodeHNSWCollection(r *snapshotReader, name, dir string, opts hnswOptions)
 			r.fail("upper layer refers to an unknown slot")
 			return nil
 		}
+		if x.upper[slot] != nil {
+			r.fail("duplicate upper layer slot")
+			return nil
+		}
 		x.upper[slot] = r.i32s(int(x.levels[slot]) * (params.M + 1))
+		x.upperBytes += int64(len(x.upper[slot])) * 4
 	}
 	if r.err != nil {
 		return nil

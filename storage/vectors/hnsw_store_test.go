@@ -415,6 +415,18 @@ func TestHNSWTornSnapshotRecoversPrevious(t *testing.T) {
 	stat, err := os.Stat(filepath.Join(dir, hnswSnapshotFile))
 	require.NoError(t, err)
 	require.Greater(t, stat.Size(), int64(3), "a fresh snapshot replaced the torn file")
+
+	// A full refresh restores missing vectors after rollback and removes
+	// stale ones while preserving writes newer than the dataset snapshot.
+	cycle := time.Now().UTC().Truncate(time.Millisecond)
+	recovered := Vector{Id: "b", Values: []float32{0, 1, 0, 0}, Categories: []string{"movie"}, Timestamp: cycle}
+	fresh := Vector{Id: "new", Values: []float32{0, 0, 1, 0}, Timestamp: cycle.Add(time.Second)}
+	require.NoError(t, db.AddVectors(ctx, "c", []Vector{fresh}))
+	require.NoError(t, db.AddVectors(ctx, "c", []Vector{recovered}))
+	require.NoError(t, db.DeleteVectors(ctx, "c", cycle))
+	actual, err := db.GetVectors(ctx, "c", []string{"a", "b", "new"})
+	require.NoError(t, err)
+	require.Equal(t, []Vector{recovered, fresh}, actual)
 }
 
 func TestHNSWCompaction(t *testing.T) {
