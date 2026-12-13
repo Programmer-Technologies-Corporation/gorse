@@ -173,7 +173,7 @@ func TestFailedItemCursorDoesNotReportACompleteScan(t *testing.T) {
 	require.NoError(t, db.Init())
 	require.NoError(t, db.BatchInsertItems(t.Context(), []Item{{ItemId: "valid"}}))
 	// The first row is valid. Advancing to the second SELECT fails inside
-	// SQLite, after both the query and the first ScanRows call succeeded.
+	// SQLite, after both the query and the first Scan call succeeded.
 	conn := db.(*SQLDatabase).client
 	_, err = conn.Exec("ALTER TABLE items RENAME TO originals")
 	require.NoError(t, err)
@@ -188,6 +188,50 @@ func TestFailedItemCursorDoesNotReportACompleteScan(t *testing.T) {
 	}
 	require.Equal(t, []string{"valid"}, ids)
 	require.ErrorContains(t, <-failures, "integer overflow")
+
+	_, items, err := db.GetItems(t.Context(), "", 10, nil)
+	require.ErrorContains(t, err, "integer overflow")
+	require.Empty(t, items)
+}
+
+func TestSQLJSONReads(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open("sqlite://"+t.TempDir()+"/labels.db", "")
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Init())
+	labels := map[string]any{"embedding": []any{1.5, -2.0}, "language": "en"}
+	item := Item{ItemId: "video", Categories: []string{"live", "games"}, Labels: labels, Comment: "title"}
+	require.NoError(t, db.BatchInsertItems(ctx, []Item{item}))
+	got, err := db.GetItem(ctx, item.ItemId)
+	require.NoError(t, err)
+	require.Equal(t, item, got)
+
+	// SQLite returns bare numeric JSON as a native number. A nullable
+	// feedback column can also contain SQL NULL instead of JSON null.
+	conn := db.(*SQLDatabase).client
+	_, err = conn.Exec("INSERT INTO users(user_id, labels) VALUES ('viewer', 42)")
+	require.NoError(t, err)
+	user, err := db.GetUser(ctx, "viewer")
+	require.NoError(t, err)
+	require.Equal(t, float64(42), user.Labels)
+	_, err = conn.Exec("INSERT INTO feedback(feedback_type, user_id, item_id, labels) VALUES ('like', 'viewer', 'video', NULL)")
+	require.NoError(t, err)
+	feedback, err := db.GetItemFeedback(ctx, item.ItemId)
+	require.NoError(t, err)
+	require.Len(t, feedback, 1)
+	require.Equal(t, FeedbackKey{"like", "viewer", "video"}, feedback[0].FeedbackKey)
+	require.Nil(t, feedback[0].Labels)
+
+	_, err = conn.Exec("UPDATE items SET labels = '{broken'")
+	require.NoError(t, err)
+	_, err = db.GetItem(ctx, item.ItemId)
+	require.ErrorContains(t, err, "labels")
+	stream, failures := db.GetItemStream(ctx, 1, nil)
+	for range stream {
+		t.Error("item with invalid JSON reached the consumer")
+	}
+	require.ErrorContains(t, <-failures, "labels")
 }
 
 func TestSQLite(t *testing.T) {

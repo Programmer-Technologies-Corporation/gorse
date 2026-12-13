@@ -392,7 +392,8 @@ func (d *SQLDatabase) PatchItemLabelsAtomic(ctx context.Context, itemId string, 
 			}
 			return err
 		}
-		if err := tx.Table(d.ItemsTable()).Select(d.itemSelectColumns()).Where("item_id = ?", itemId).Take(&item).Error; err != nil {
+		locked := tx.Table(d.ItemsTable()).Select(d.itemSelectColumns()).Where("item_id = ?", itemId).Row()
+		if err := locked.Scan(itemFields(&item)...); err != nil {
 			return err
 		}
 		// Seed legacy rows with their pre-patch source fingerprint. Subsequent
