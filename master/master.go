@@ -128,6 +128,7 @@ type Master struct {
 	scheduled           chan struct{}
 	cancelMu            sync.Mutex
 	cancel              context.CancelFunc
+	started             atomic.Bool
 	stopped             chan struct{}
 	backgroundContext   context.Context
 	backgroundCancel    context.CancelFunc
@@ -191,9 +192,18 @@ func (m *Master) applyRecommendOverride(cfg *config.Config) error {
 	if metaStr == nil {
 		return nil
 	}
-	if err = json.Unmarshal([]byte(*metaStr), &cfg.Recommend); err != nil {
+	// The dashboard stores a complete Recommend section. Decode separately:
+	// a malformed override must not mutate any of the file's existing slices.
+	var override config.RecommendConfig
+	if err = json.Unmarshal([]byte(*metaStr), &override); err != nil {
 		return errors.WithStack(err)
 	}
+	candidate := *cfg
+	candidate.Recommend = override
+	if err = candidate.Validate(); err != nil {
+		return errors.WithStack(err)
+	}
+	cfg.Recommend = override
 	return nil
 }
 
@@ -205,10 +215,6 @@ func (m *Master) reloadConfigFromFile() error {
 	if err = m.applyRecommendOverride(newConfig); err != nil {
 		return errors.WithStack(err)
 	}
-	if err = newConfig.Validate(); err != nil {
-		return errors.WithStack(err)
-	}
-
 	m.ConfigMutex.Lock()
 	m.Config = newConfig
 	m.ConfigMutex.Unlock()
@@ -294,7 +300,13 @@ func (m *Master) watchConfigFile(ctx context.Context) {
 
 // Serve starts the master node.
 func (m *Master) Serve() {
+	if !m.started.CompareAndSwap(false, true) {
+		return
+	}
 	defer close(m.stopped)
+	if m.backgroundContext.Err() != nil {
+		return
+	}
 	// connect blob store
 	var err error
 	if !strings.Contains(m.Config.Blob.URI, "://") {
@@ -347,7 +359,7 @@ func (m *Master) Serve() {
 	}
 	// load config overrides
 	if err = m.applyRecommendOverride(m.Config); err != nil {
-		log.Logger().Error("failed to apply config overrides", zap.Error(err))
+		log.Logger().Error("ignoring invalid or unavailable dashboard settings, using file configuration", zap.Error(err))
 	}
 
 	// load collective filtering model meta
@@ -425,7 +437,6 @@ func (m *Master) Serve() {
 	if m.tokenCache != nil {
 		m.tokenCache.Stop()
 	}
-	m.ticker.Stop()
 	m.backgroundWaitGroup.Wait()
 	// close databases
 	if err = m.metaStore.Close(); err != nil {
@@ -479,7 +490,10 @@ func (m *Master) newRPCServer() (*grpc.Server, net.Listener) {
 
 func (m *Master) Shutdown() {
 	m.backgroundCancel()
-	<-m.stopped
+	m.ticker.Stop()
+	if m.started.Load() {
+		<-m.stopped
+	}
 }
 
 // Imports and dashboard changes replace pending work with one fresh cycle.

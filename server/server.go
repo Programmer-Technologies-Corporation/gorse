@@ -23,6 +23,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emicklei/go-restful/v3"
@@ -61,6 +62,7 @@ type Server struct {
 	testMode     bool
 	cacheFile    string
 	done         chan struct{}
+	started      atomic.Bool
 	stopped      chan struct{}
 	shutdown     sync.Once
 	syncWait     sync.WaitGroup
@@ -97,7 +99,15 @@ func NewServer(
 
 // Serve starts a server node.
 func (s *Server) Serve() {
+	if !s.started.CompareAndSwap(false, true) {
+		return
+	}
 	defer close(s.stopped)
+	select {
+	case <-s.done:
+		return
+	default:
+	}
 	var err error
 	s.serverName, err = s.ServerName()
 	if err != nil {
@@ -184,7 +194,9 @@ func (s *Server) ServerName() (string, error) {
 
 func (s *Server) Shutdown() {
 	s.shutdown.Do(func() { close(s.done) })
-	<-s.stopped
+	if s.started.Load() {
+		<-s.stopped
+	}
 }
 
 // Sync this server to the master.

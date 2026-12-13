@@ -26,6 +26,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestServerShutdownBeforeServing(t *testing.T) {
+	s := NewServer("127.0.0.1", 0, "127.0.0.1", 0, "", nil)
+	s.Shutdown()
+	s.Serve()
+	s.Shutdown()
+	require.Nil(t, s.conn)
+}
+
 func TestServerReloadWhileServing(t *testing.T) {
 	log.SetTestLogger(t)
 	s := NewServer("", 0, "", 0, "", nil)
