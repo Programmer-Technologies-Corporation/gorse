@@ -534,7 +534,6 @@ func (db *MongoDB) GetItemStream(ctx context.Context, batchSize int, timeLimit *
 		defer close(itemChan)
 		defer close(errChan)
 		// send query
-		ctx := context.Background()
 		c := db.client.Database(db.dbName).Collection(db.ItemsTable())
 		opt := options.Find()
 		filter := bson.M{}
@@ -547,25 +546,14 @@ func (db *MongoDB) GetItemStream(ctx context.Context, batchSize int, timeLimit *
 			return
 		}
 		// fetch result
-		items := make([]Item, 0, batchSize)
 		defer r.Close(ctx)
-		for r.Next(ctx) {
-			var item Item
-			if err = r.Decode(&item); err != nil {
-				errChan <- errors.WithStack(err)
-				return
+		errChan <- readBatches(ctx, itemChan, batchSize, func() bool { return r.Next(ctx) }, r.Err, func(item *Item) error {
+			if err := r.Decode(item); err != nil {
+				return err
 			}
 			item.Labels = unpack(item.Labels)
-			items = append(items, item)
-			if len(items) == batchSize {
-				itemChan <- items
-				items = make([]Item, 0, batchSize)
-			}
-		}
-		if len(items) > 0 {
-			itemChan <- items
-		}
-		errChan <- nil
+			return nil
+		})
 	}()
 	return itemChan, errChan
 }
@@ -709,7 +697,6 @@ func (db *MongoDB) GetUserStream(ctx context.Context, batchSize int) (chan []Use
 		defer close(userChan)
 		defer close(errChan)
 		// send query
-		ctx := context.Background()
 		c := db.client.Database(db.dbName).Collection(db.UsersTable())
 		opt := options.Find()
 		r, err := c.Find(ctx, bson.M{}, opt)
@@ -717,25 +704,14 @@ func (db *MongoDB) GetUserStream(ctx context.Context, batchSize int) (chan []Use
 			errChan <- errors.WithStack(err)
 			return
 		}
-		users := make([]User, 0, batchSize)
 		defer r.Close(ctx)
-		for r.Next(ctx) {
-			var user User
-			if err = r.Decode(&user); err != nil {
-				errChan <- errors.WithStack(err)
-				return
+		errChan <- readBatches(ctx, userChan, batchSize, func() bool { return r.Next(ctx) }, r.Err, func(user *User) error {
+			if err := r.Decode(user); err != nil {
+				return err
 			}
 			user.Labels = unpack(user.Labels)
-			users = append(users, user)
-			if len(users) == batchSize {
-				userChan <- users
-				users = make([]User, 0, batchSize)
-			}
-		}
-		if len(users) > 0 {
-			userChan <- users
-		}
-		errChan <- nil
+			return nil
+		})
 	}()
 	return userChan, errChan
 }
@@ -957,7 +933,6 @@ func (db *MongoDB) GetFeedbackStream(ctx context.Context, batchSize int, scanOpt
 		defer close(feedbackChan)
 		defer close(errChan)
 		// send query
-		ctx := context.Background()
 		c := db.client.Database(db.dbName).Collection(db.FeedbackTable())
 		opt := options.Find()
 		filter := make(bson.M)
@@ -1010,25 +985,14 @@ func (db *MongoDB) GetFeedbackStream(ctx context.Context, batchSize int, scanOpt
 			errChan <- errors.WithStack(err)
 			return
 		}
-		feedbacks := make([]Feedback, 0, batchSize)
 		defer r.Close(ctx)
-		for r.Next(ctx) {
-			var feedback Feedback
-			if err = r.Decode(&feedback); err != nil {
-				errChan <- errors.WithStack(err)
-				return
+		errChan <- readBatches(ctx, feedbackChan, batchSize, func() bool { return r.Next(ctx) }, r.Err, func(feedback *Feedback) error {
+			if err := r.Decode(feedback); err != nil {
+				return err
 			}
 			feedback.Labels = unpack(feedback.Labels)
-			feedbacks = append(feedbacks, feedback)
-			if len(feedbacks) == batchSize {
-				feedbackChan <- feedbacks
-				feedbacks = make([]Feedback, 0, batchSize)
-			}
-		}
-		if len(feedbacks) > 0 {
-			feedbackChan <- feedbacks
-		}
-		errChan <- nil
+			return nil
+		})
 	}()
 	return feedbackChan, errChan
 }

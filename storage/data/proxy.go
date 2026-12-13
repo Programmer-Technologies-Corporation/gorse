@@ -1058,7 +1058,10 @@ func (p ProxyClient) GetUserStream(ctx context.Context, batchSize int) (chan []U
 					Comment: user.Comment,
 				}
 			}
-			usersChan <- users
+			if err := sendBatch(ctx, usersChan, users); err != nil {
+				errChan <- err
+				return
+			}
 		}
 	}()
 	return usersChan, errChan
@@ -1100,7 +1103,10 @@ func (p ProxyClient) GetItemStream(ctx context.Context, batchSize int, timeLimit
 					Comment:    item.Comment,
 				}
 			}
-			itemsChan <- items
+			if err := sendBatch(ctx, itemsChan, items); err != nil {
+				errChan <- err
+				return
+			}
 		}
 	}()
 	return itemsChan, errChan
@@ -1159,7 +1165,10 @@ func (p ProxyClient) GetFeedbackStream(ctx context.Context, batchSize int, optio
 				errChan <- err
 				return
 			}
-			feedbackChan <- feedback
+			if err := sendBatch(ctx, feedbackChan, feedback); err != nil {
+				errChan <- err
+				return
+			}
 		}
 	}()
 	return feedbackChan, errChan

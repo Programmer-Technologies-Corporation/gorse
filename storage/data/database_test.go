@@ -176,6 +176,51 @@ func (suite *baseTestSuite) TestInit() {
 	suite.NoError(err)
 }
 
+func checkAbandonedStream[T any](t *testing.T, start func(context.Context) (chan []T, chan error)) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	batches, failures := start(ctx)
+	first, ok := <-batches
+	require.True(t, ok)
+	require.Len(t, first, 1)
+	cancel()
+	// The reader stopped consuming after the first batch. Further sends
+	// must not keep a database cursor open indefinitely.
+	select {
+	case err := <-failures:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		for range batches {
+		}
+		t.Fatal("cancellation failed to release a blocked stream")
+	}
+	// The error channel is buffered. Join the cursor cleanup before
+	// the suite reuses or closes the database.
+	for range batches {
+	}
+}
+
+func (suite *baseTestSuite) TestCancelAbandonedStreams() {
+	ctx := suite.T().Context()
+	signals := make([]Feedback, 8)
+	for i := range signals {
+		id := strconv.Itoa(i)
+		signals[i] = Feedback{FeedbackKey: FeedbackKey{FeedbackType: "like", UserId: id, ItemId: id}, Timestamp: time.Now().UTC(), Value: 1}
+	}
+	suite.Require().NoError(suite.BatchInsertFeedback(ctx, signals, true, true, true))
+	suite.Require().NoError(suite.Optimize())
+	checkAbandonedStream(suite.T(), func(ctx context.Context) (chan []User, chan error) {
+		return suite.GetUserStream(ctx, 1)
+	})
+	checkAbandonedStream(suite.T(), func(ctx context.Context) (chan []Item, chan error) {
+		return suite.GetItemStream(ctx, 1, nil)
+	})
+	checkAbandonedStream(suite.T(), func(ctx context.Context) (chan []Feedback, chan error) {
+		return suite.GetFeedbackStream(ctx, 1)
+	})
+}
+
 func (suite *baseTestSuite) TestPatchMissingAndUnchanged() {
 	ctx := suite.T().Context()
 	user := UserPatch{Comment: new("same")}

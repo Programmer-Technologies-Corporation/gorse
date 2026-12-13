@@ -166,6 +166,30 @@ func (suite *SQLiteTestSuite) TearDownSuite() {
 	suite.NoError(suite.Close())
 }
 
+func TestFailedItemCursorDoesNotReportACompleteScan(t *testing.T) {
+	db, err := Open("sqlite://"+t.TempDir()+"/cursor.db", "")
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Init())
+	require.NoError(t, db.BatchInsertItems(t.Context(), []Item{{ItemId: "valid"}}))
+	// The first row is valid. Advancing to the second SELECT fails inside
+	// SQLite, after both the query and the first ScanRows call succeeded.
+	conn := db.(*SQLDatabase).client
+	_, err = conn.Exec("ALTER TABLE items RENAME TO originals")
+	require.NoError(t, err)
+	_, err = conn.Exec("CREATE VIEW items AS SELECT * FROM originals UNION ALL SELECT * FROM originals WHERE abs(-9223372036854775808) > 0")
+	require.NoError(t, err)
+	stream, failures := db.GetItemStream(t.Context(), 1, nil)
+	var ids []string
+	for batch := range stream {
+		for _, item := range batch {
+			ids = append(ids, item.ItemId)
+		}
+	}
+	require.Equal(t, []string{"valid"}, ids)
+	require.ErrorContains(t, <-failures, "integer overflow")
+}
+
 func TestSQLite(t *testing.T) {
 	suite.Run(t, new(SQLiteTestSuite))
 }

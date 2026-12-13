@@ -45,8 +45,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const bufSize = 1
-
 func init() {
 	Register([]string{storage.MySQLPrefix}, func(path, tablePrefix string, opts ...storage.Option) (Database, error) {
 		name := path[len(storage.MySQLPrefix):]
@@ -1299,24 +1297,10 @@ func (d *SQLDatabase) GetItemStream(ctx context.Context, batchSize int, timeLimi
 			return
 		}
 		// fetch result
-		items := make([]Item, 0, batchSize)
 		defer result.Close()
-		for result.Next() {
-			var item Item
-			if err = d.gormDB.ScanRows(result, &item); err != nil {
-				errChan <- errors.WithStack(err)
-				return
-			}
-			items = append(items, item)
-			if len(items) == batchSize {
-				itemChan <- items
-				items = make([]Item, 0, batchSize)
-			}
-		}
-		if len(items) > 0 {
-			itemChan <- items
-		}
-		errChan <- nil
+		errChan <- readBatches(ctx, itemChan, batchSize, result.Next, result.Err, func(item *Item) error {
+			return d.gormDB.ScanRows(result, item)
+		})
 	}()
 	return itemChan, errChan
 }
@@ -1499,24 +1483,10 @@ func (d *SQLDatabase) GetUserStream(ctx context.Context, batchSize int) (chan []
 			return
 		}
 		// fetch result
-		users := make([]User, 0, batchSize)
 		defer result.Close()
-		for result.Next() {
-			var user User
-			if err = d.gormDB.ScanRows(result, &user); err != nil {
-				errChan <- errors.WithStack(err)
-				return
-			}
-			users = append(users, user)
-			if len(users) == batchSize {
-				userChan <- users
-				users = make([]User, 0, batchSize)
-			}
-		}
-		if len(users) > 0 {
-			userChan <- users
-		}
-		errChan <- nil
+		errChan <- readBatches(ctx, userChan, batchSize, result.Next, result.Err, func(user *User) error {
+			return d.gormDB.ScanRows(result, user)
+		})
 	}()
 	return userChan, errChan
 }
@@ -1841,24 +1811,10 @@ func (d *SQLDatabase) GetFeedbackStream(ctx context.Context, batchSize int, scan
 			return
 		}
 		// fetch result
-		feedbacks := make([]Feedback, 0, batchSize)
 		defer result.Close()
-		for result.Next() {
-			var feedback Feedback
-			if err = d.gormDB.ScanRows(result, &feedback); err != nil {
-				errChan <- errors.WithStack(err)
-				return
-			}
-			feedbacks = append(feedbacks, feedback)
-			if len(feedbacks) == batchSize {
-				feedbackChan <- feedbacks
-				feedbacks = make([]Feedback, 0, batchSize)
-			}
-		}
-		if len(feedbacks) > 0 {
-			feedbackChan <- feedbacks
-		}
-		errChan <- nil
+		errChan <- readBatches(ctx, feedbackChan, batchSize, result.Next, result.Err, func(feedback *Feedback) error {
+			return d.gormDB.ScanRows(result, feedback)
+		})
 	}()
 	return feedbackChan, errChan
 }
