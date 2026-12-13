@@ -1023,7 +1023,12 @@ func (d *SQLDatabase) BatchGetItems(ctx context.Context, itemIds []string, opts 
 	var items []Item
 	for result.Next() {
 		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
+		if opts.ReturnId {
+			err = result.Scan(&item.ItemId)
+		} else {
+			err = result.Scan(itemFields(&item)...)
+		}
+		if err != nil {
 			return nil, errors.WithStack(err)
 		}
 		items = append(items, item)
@@ -1055,24 +1060,17 @@ func (d *SQLDatabase) DeleteItem(ctx context.Context, itemId string) error {
 
 // GetItem get a item from MySQL.
 func (d *SQLDatabase) GetItem(ctx context.Context, itemId string) (Item, error) {
-	var result *sql.Rows
-	var err error
-	result, err = d.gormDB.WithContext(ctx).
-		Table(d.ItemsTable()).
-		Select(d.itemSelectColumns()).
-		Where("item_id = ?", itemId).Rows()
+	row := d.gormDB.WithContext(ctx).Table(d.ItemsTable()).
+		Select(d.itemSelectColumns()).Where("item_id = ?", itemId).Row()
+	var item Item
+	err := row.Scan(itemFields(&item)...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Item{}, fmt.Errorf("item %s %w", itemId, storage.ErrNotFound)
+	}
 	if err != nil {
 		return Item{}, errors.WithStack(err)
 	}
-	defer result.Close()
-	if result.Next() {
-		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
-			return Item{}, errors.WithStack(err)
-		}
-		return item, nil
-	}
-	return Item{}, fmt.Errorf("item %s %w", itemId, storage.ErrNotFound)
+	return item, nil
 }
 
 // SearchItems searches items from the database.
@@ -1133,7 +1131,7 @@ func (d *SQLDatabase) SearchItems(ctx context.Context, query string, n int) ([]S
 	items := make([]ScoredItem, 0)
 	for result.Next() {
 		var item ScoredItem
-		if err := d.gormDB.ScanRows(result, &item); err != nil {
+		if err := result.Scan(append(itemFields(&item.Item), &item.Score)...); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		items = append(items, item)
@@ -1221,10 +1219,13 @@ func (d *SQLDatabase) GetItems(ctx context.Context, cursor string, n int, timeLi
 	defer result.Close()
 	for result.Next() {
 		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
+		if err = result.Scan(itemFields(&item)...); err != nil {
 			return "", nil, errors.WithStack(err)
 		}
 		items = append(items, item)
+	}
+	if err := result.Err(); err != nil {
+		return "", nil, errors.WithStack(err)
 	}
 	if len(items) == n+1 {
 		return base64.StdEncoding.EncodeToString([]byte(items[len(items)-1].ItemId)), items[:len(items)-1], nil
@@ -1269,10 +1270,13 @@ func (d *SQLDatabase) GetLatestItems(ctx context.Context, n int, categories []st
 	defer result.Close()
 	for result.Next() {
 		var item Item
-		if err = d.gormDB.ScanRows(result, &item); err != nil {
+		if err = result.Scan(itemFields(&item)...); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		items = append(items, item)
+	}
+	if err := result.Err(); err != nil {
+		return nil, errors.WithStack(err)
 	}
 	return items, nil
 }
@@ -1299,7 +1303,7 @@ func (d *SQLDatabase) GetItemStream(ctx context.Context, batchSize int, timeLimi
 		// fetch result
 		defer result.Close()
 		errChan <- readBatches(ctx, itemChan, batchSize, result.Next, result.Err, func(item *Item) error {
-			return d.gormDB.ScanRows(result, item)
+			return result.Scan(itemFields(item)...)
 		})
 	}()
 	return itemChan, errChan
@@ -1310,11 +1314,11 @@ func (d *SQLDatabase) GetItemFeedback(ctx context.Context, itemId string, feedba
 	tx := d.gormDB.WithContext(ctx)
 	if d.driver == ClickHouse {
 		tx = tx.Table(d.ItemFeedbackTable()).
-			Select("user_id, item_id, feedback_type, sum(value) AS value, min(time_stamp) AS time_stamp, max(updated) AS updated, anyLast(labels) AS labels, anyLast(comment) AS comment").
+			Select(aggregatedFeedbackColumns).
 			Group("user_id, item_id, feedback_type")
 	} else {
 		tx = tx.Table(d.FeedbackTable()).
-			Select("user_id, item_id, feedback_type, value, time_stamp, updated, labels, comment")
+			Select(feedbackColumns)
 	}
 	switch d.driver {
 	case SQLite:
@@ -1336,16 +1340,7 @@ func (d *SQLDatabase) GetItemFeedback(ctx context.Context, itemId string, feedba
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	feedbacks := make([]Feedback, 0)
-	defer result.Close()
-	for result.Next() {
-		var feedback Feedback
-		if err = d.gormDB.ScanRows(result, &feedback); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		feedbacks = append(feedbacks, feedback)
-	}
-	return feedbacks, nil
+	return readFeedbackRows(result)
 }
 
 // BatchInsertUsers inserts users into MySQL.
@@ -1402,23 +1397,17 @@ func (d *SQLDatabase) DeleteUser(ctx context.Context, userId string) error {
 
 // GetUser returns a user from MySQL.
 func (d *SQLDatabase) GetUser(ctx context.Context, userId string) (User, error) {
-	var result *sql.Rows
-	var err error
-	result, err = d.gormDB.WithContext(ctx).Table(d.UsersTable()).
-		Select("user_id, labels, comment").
-		Where("user_id = ?", userId).Rows()
+	row := d.gormDB.WithContext(ctx).Table(d.UsersTable()).
+		Select(userColumns).Where("user_id = ?", userId).Row()
+	var user User
+	err := row.Scan(userFields(&user)...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, fmt.Errorf("user %s %w", userId, storage.ErrNotFound)
+	}
 	if err != nil {
 		return User{}, errors.WithStack(err)
 	}
-	defer result.Close()
-	if result.Next() {
-		var user User
-		if err = d.gormDB.ScanRows(result, &user); err != nil {
-			return User{}, errors.WithStack(err)
-		}
-		return user, nil
-	}
-	return User{}, fmt.Errorf("user %s %w", userId, storage.ErrNotFound)
+	return user, nil
 }
 
 // ModifyUser modify a user in MySQL.
@@ -1446,7 +1435,7 @@ func (d *SQLDatabase) GetUsers(ctx context.Context, cursor string, n int) (strin
 	cursorUser := string(buf)
 	tx := d.gormDB.WithContext(ctx).
 		Table(d.UsersTable()).
-		Select("user_id, labels, comment")
+		Select(userColumns)
 	if cursorUser != "" {
 		tx.Where("user_id >= ?", cursorUser)
 	}
@@ -1458,10 +1447,13 @@ func (d *SQLDatabase) GetUsers(ctx context.Context, cursor string, n int) (strin
 	defer result.Close()
 	for result.Next() {
 		var user User
-		if err = d.gormDB.ScanRows(result, &user); err != nil {
+		if err = result.Scan(userFields(&user)...); err != nil {
 			return "", nil, errors.WithStack(err)
 		}
 		users = append(users, user)
+	}
+	if err := result.Err(); err != nil {
+		return "", nil, errors.WithStack(err)
 	}
 	if len(users) == n+1 {
 		return base64.StdEncoding.EncodeToString([]byte(users[len(users)-1].UserId)), users[:len(users)-1], nil
@@ -1477,7 +1469,7 @@ func (d *SQLDatabase) GetUserStream(ctx context.Context, batchSize int) (chan []
 		defer close(userChan)
 		defer close(errChan)
 		// send query
-		result, err := d.gormDB.WithContext(ctx).Table(d.UsersTable()).Select("user_id, labels, comment").Rows()
+		result, err := d.gormDB.WithContext(ctx).Table(d.UsersTable()).Select(userColumns).Rows()
 		if err != nil {
 			errChan <- errors.WithStack(err)
 			return
@@ -1485,7 +1477,7 @@ func (d *SQLDatabase) GetUserStream(ctx context.Context, batchSize int) (chan []
 		// fetch result
 		defer result.Close()
 		errChan <- readBatches(ctx, userChan, batchSize, result.Next, result.Err, func(user *User) error {
-			return d.gormDB.ScanRows(result, user)
+			return result.Scan(userFields(user)...)
 		})
 	}()
 	return userChan, errChan
@@ -1500,13 +1492,13 @@ func (d *SQLDatabase) GetUserFeedback(ctx context.Context, userId string, endTim
 		tx = tx.Table(d.FeedbackTable())
 	}
 	if d.driver == ClickHouse {
-		tx.Select("feedback_type, user_id, item_id, sum(value) AS value, min(time_stamp) AS time_stamp, max(updated) AS updated, anyLast(labels) AS labels, anyLast(comment) AS comment").
+		tx.Select(aggregatedFeedbackColumns).
 			Group("feedback_type, user_id, item_id")
 		if endTime != nil {
 			tx.Having("time_stamp <= ?", d.convertTimeZone(endTime))
 		}
 	} else {
-		tx.Select("feedback_type, user_id, item_id, value, time_stamp, updated, labels, comment")
+		tx.Select(feedbackColumns)
 		if endTime != nil {
 			tx.Where("time_stamp <= ?", d.convertTimeZone(endTime))
 		}
@@ -1527,16 +1519,7 @@ func (d *SQLDatabase) GetUserFeedback(ctx context.Context, userId string, endTim
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	feedbacks := make([]Feedback, 0)
-	defer result.Close()
-	for result.Next() {
-		var feedback Feedback
-		if err = d.gormDB.ScanRows(result, &feedback); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		feedbacks = append(feedbacks, feedback)
-	}
-	return feedbacks, nil
+	return readFeedbackRows(result)
 }
 
 // BatchInsertFeedback insert a batch feedback into MySQL.
@@ -1717,7 +1700,7 @@ func (d *SQLDatabase) GetFeedback(ctx context.Context, cursor string, n int, beg
 	if err != nil {
 		return "", nil, errors.WithStack(err)
 	}
-	tx := d.gormDB.WithContext(ctx).Table(d.FeedbackTable()).Select("feedback_type, user_id, item_id, value, time_stamp, updated, labels, comment")
+	tx := d.gormDB.WithContext(ctx).Table(d.FeedbackTable()).Select(feedbackColumns)
 	if len(buf) > 0 {
 		var cursorKey FeedbackKey
 		if err := jsonutil.Unmarshal(buf, &cursorKey); err != nil {
@@ -1743,14 +1726,9 @@ func (d *SQLDatabase) GetFeedback(ctx context.Context, cursor string, n int, beg
 	if err != nil {
 		return "", nil, errors.WithStack(err)
 	}
-	feedbacks := make([]Feedback, 0)
-	defer result.Close()
-	for result.Next() {
-		var feedback Feedback
-		if err = d.gormDB.ScanRows(result, &feedback); err != nil {
-			return "", nil, errors.WithStack(err)
-		}
-		feedbacks = append(feedbacks, feedback)
+	feedbacks, err := readFeedbackRows(result)
+	if err != nil {
+		return "", nil, err
 	}
 	if len(feedbacks) == n+1 {
 		nextCursorKey := feedbacks[len(feedbacks)-1].FeedbackKey
@@ -1774,7 +1752,7 @@ func (d *SQLDatabase) GetFeedbackStream(ctx context.Context, batchSize int, scan
 		// send query
 		tx := d.gormDB.WithContext(ctx).
 			Table(d.FeedbackTable()).
-			Select("feedback_type, user_id, item_id, value, time_stamp, updated, labels, comment")
+			Select(feedbackColumns)
 		if len(scan.FeedbackTypes) > 0 {
 			db := d.gormDB
 			for _, feedbackType := range scan.FeedbackTypes {
@@ -1813,7 +1791,7 @@ func (d *SQLDatabase) GetFeedbackStream(ctx context.Context, batchSize int, scan
 		// fetch result
 		defer result.Close()
 		errChan <- readBatches(ctx, feedbackChan, batchSize, result.Next, result.Err, func(feedback *Feedback) error {
-			return d.gormDB.ScanRows(result, feedback)
+			return result.Scan(feedbackFields(feedback)...)
 		})
 	}()
 	return feedbackChan, errChan
@@ -1828,7 +1806,7 @@ func (d *SQLDatabase) GetUserItemFeedback(ctx context.Context, userId, itemId st
 			Group("feedback_type, user_id, item_id")
 	} else {
 		tx = tx.Table(d.FeedbackTable()).
-			Select("feedback_type, user_id, item_id, value, time_stamp, updated, labels, comment")
+			Select(feedbackColumns)
 	}
 	tx.Where("user_id = ? AND item_id = ?", userId, itemId)
 	if len(feedbackTypes) > 0 {
@@ -1842,16 +1820,7 @@ func (d *SQLDatabase) GetUserItemFeedback(ctx context.Context, userId, itemId st
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	feedbacks := make([]Feedback, 0)
-	defer result.Close()
-	for result.Next() {
-		var feedback Feedback
-		if err = d.gormDB.ScanRows(result, &feedback); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		feedbacks = append(feedbacks, feedback)
-	}
-	return feedbacks, nil
+	return readFeedbackRows(result)
 }
 
 // DeleteUserItemFeedback deletes a feedback by user id and item id from MySQL.
