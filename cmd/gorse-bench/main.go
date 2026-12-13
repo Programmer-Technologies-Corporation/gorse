@@ -33,7 +33,6 @@ import (
 	"github.com/gorse-io/gorse/logics"
 	"github.com/gorse-io/gorse/master"
 	"github.com/gorse-io/gorse/model/ctr"
-	"github.com/gorse-io/gorse/storage"
 	"github.com/gorse-io/gorse/storage/data"
 	"github.com/olekukonko/tablewriter"
 	"github.com/samber/lo"
@@ -63,15 +62,16 @@ var benchRerankerCmd = &cobra.Command{
 
 		// Load dataset
 		m := master.NewMaster(cfg, os.TempDir(), false, configPath)
-		m.DataClient, err = data.Open(m.Config.Database.DataStore, m.Config.Database.DataTablePrefix,
-			storage.WithIsolationLevel(m.Config.Database.MySQL.IsolationLevel))
+		m.DataClient, err = data.Open(cfg.Database.DataStore, cfg.Database.DataTablePrefix,
+			cfg.Database.StorageOptions(cfg.Database.DataStore)...)
 		if err != nil {
 			log.Logger().Fatal("failed to open data client", zap.Error(err))
 		}
+		defer m.DataClient.Close()
 		evaluator := master.NewOnlineEvaluator(
 			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
 			m.Config.Recommend.DataSource.ReadFeedbackTypes)
-		dataset, cfDataset, err := m.LoadDataFromDatabase(context.Background(), m.DataClient,
+		dataset, cfDataset, err := m.LoadDataFromDatabase(cmd.Context(), m.DataClient,
 			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
 			m.Config.Recommend.DataSource.NegativeFeedbackTypes,
 			m.Config.Recommend.DataSource.ReadFeedbackTypes,
@@ -333,15 +333,15 @@ var benchEmbeddingCmd = &cobra.Command{
 
 		// Load dataset
 		m := master.NewMaster(cfg, os.TempDir(), false, configPath)
-		m.DataClient, err = data.Open(m.Config.Database.DataStore, m.Config.Database.DataTablePrefix,
-			storage.WithIsolationLevel(m.Config.Database.MySQL.IsolationLevel))
+		m.DataClient, err = data.Open(cfg.Database.DataStore, cfg.Database.DataTablePrefix,
+			cfg.Database.StorageOptions(cfg.Database.DataStore)...)
 		if err != nil {
 			log.Logger().Fatal("failed to open data client", zap.Error(err))
 		}
+		defer m.DataClient.Close()
 		evaluator := master.NewOnlineEvaluator(
 			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
 			m.Config.Recommend.DataSource.ReadFeedbackTypes)
-		defer m.DataClient.Close()
 		reader := m.DataClient
 		var source *textSource
 		if textColumn != "" {
