@@ -39,23 +39,29 @@ may already be covered here.
 | #1437 | Moved seeded sampling to `math/rand/v2` PCG. Repeating a seed is deterministic within this version. Old seeds yield different samples and can change training results. The HNSW graph generator is unchanged. |
 | #1442 | Restored staticcheck defaults, updated gRPC dialing and removed the deprecated Zipkin exporter. Use `otlp` or `otlphttp`. Explicit GCS credential files are treated as service accounts. |
 | #1454 | Standardized cosine similarity across vector backends. Existing Euclidean collections keep their scoring convention. |
-| #1421 | **Adapted.** Set `RestServer.OnRequest` and `Master.OnSnapshot` before serving to opt into typed events. Callbacks run inline and should return quickly. Unobserved requests need no counting wrapper or goroutine. Unobserved dataset loads skip the deep-size walks. Kept `runTask` panic recovery. |
-| #1432, #1441 | **Adapted the refresh optimization.** Compare unchanged vectors cheaply in HNSW. Continue scanning and cleaning item and user collections every cycle. A separate `UpdateAt` checkpoint can skip late commits, removed embeddings, deletes and writes lost in a snapshot rollback. VideoHub uses feedback-based user similarity. |
-| #1443 | **Adapted.** Read stored item embeddings only on index misses. Batch feedback sources and share misses within a worker cycle. Keep the indexed path for user neighbors. |
-| #1451 | **Adapted.** Return 404 on a missing row and 400 for an invalid patch. Preserve the locked, top-level item label merge and ordinary PATCH replacement semantics. Avoid an unlocked read/modify/write for nested JSON. |
-| #1401 | **Adapted.** Normalize backend scores and test distance handling. Preserve negative squared Euclidean store scores and the positive candidate weights described below. Qdrant and Weaviate coalesce metric lookups, invalidate on local changes or query errors and refresh after one minute to observe external replacements. |
-| #1455 | **Benchmark only.** Compare cosine and production scoring on identical candidate samples. Keep Euclidean weights for serving and training inputs. |
-| #1398 | **Deferred.** The new tensor API and protobuf representation support storage-only FP16. The upstream AFM still computes in float32. The fork already stores item embeddings as FP16. No training or serving path uses the new conversion. |
-| #1445 | **Omitted.** These Windows publishing jobs belong to the upstream Docker Hub release workflow. VideoHub builds Linux AMD64 and ARM64 images from `gorse-images/Dockerfile`. |
+| #1421 `2145bd05` | **Adapted.** Set `RestServer.OnRequest` and `Master.OnSnapshot` before serving to opt into typed events. Callbacks run inline and should return quickly. Unobserved requests need no counting wrapper or goroutine. Unobserved dataset loads skip the deep-size walks. Kept `runTask` panic recovery. |
+| #1432 `a39ae501`, #1441 `275d7b43` | **Adapted the refresh optimization.** Compare unchanged vectors cheaply in HNSW. Continue scanning and cleaning item and user collections every cycle. A separate `UpdateAt` checkpoint can skip late commits, removed embeddings, deletes and writes lost in a snapshot rollback. VideoHub uses feedback-based user similarity. |
+| #1443 `160949ec` | **Adapted.** Read stored item embeddings only on index misses. Batch feedback sources and share misses within a worker cycle. Keep the indexed path for user neighbors. |
+| #1451 `c7edaec9` | **Adapted.** Return 404 on a missing row and 400 for an invalid patch. Preserve the locked, top-level item label merge and ordinary PATCH replacement semantics. Avoid an unlocked read/modify/write for nested JSON. |
+| #1401 `e0ae4aa8` | **Adapted.** Normalize backend scores and test distance handling. Preserve negative squared Euclidean store scores and the positive candidate weights described below. Qdrant and Weaviate coalesce metric lookups, invalidate on local changes or query errors and refresh after one minute to observe external replacements. |
+| #1455 `81e5cabc` | **Benchmark only.** Compare cosine and production scoring on identical candidate samples. Keep Euclidean weights for serving and training inputs. |
+| #1398 `199f79e6` | **Deferred.** The new tensor API and protobuf representation support storage-only FP16. The upstream AFM still computes in float32. The fork already stores item embeddings as FP16. No training or serving path uses the new conversion. |
+| #1445 `fc915641` | **Omitted.** These Windows publishing jobs belong to the upstream Docker Hub release workflow. VideoHub builds Linux AMD64 and ARM64 images from `gorse-images/Dockerfile`. |
 
-**Rollout.** Publish the fork commit before distributing the VideoHub submodule
-pin. Upgrade the master first, then the server and worker, then the VideoHub
-caller. The internal `ItemPatch` protobuf now carries `categories_set` so an empty
-array clears categories and an omitted field leaves them alone. Older masters
-cannot distinguish these requests. `HideItemAsync` relies on the new PATCH 404
-and sends only the hidden flag. No database migration, model conversion or
-HNSW snapshot conversion is required. VideoHub already uses the OTLP setting
-with tracing disabled.
+### Rollout
+
+1. Publish the fork commit before distributing the VideoHub submodule pin.
+   Build all three Linux images from the same revision.
+2. Upgrade the master first. The internal `ItemPatch.categories_set` field
+   distinguishes an empty category array from an omitted field. The new
+   `Meta.item_index_building` field tells workers when to defer offline ranking.
+3. Upgrade the server and worker. Check `/api/health/ready` on each node
+   and verify that the worker completes a recommendation pass after indexing.
+4. Upgrade the VideoHub caller. `HideItemAsync` sends only the hidden flag
+   and uses the PATCH 404 to identify a missing item.
+
+No database migration, model conversion or HNSW snapshot conversion is
+required. VideoHub already uses the OTLP setting with tracing disabled.
 
 ### Previous review through `24e22a8`
 
@@ -113,11 +119,14 @@ The following entry points also carry fork changes.
   embeddings, and coordinates persistence, visibility and vector publication.
 - `worker/pipeline.go` isolates failures per user, shares the embedding cache
   and falls back to unranked candidates when ranking fails.
-- `worker/worker.go` updates model ID gauges and pushes bounded progress reports.
+- `worker/worker.go` bounds progress reports and cancels offline work at shutdown.
+- `worker/metadata.go` pins settings, stores, worker membership and models for
+  each run. It updates model ID gauges only when replacing or clearing models.
 - `storage/vectors/proxy.go`: `toStatus`/`fromStatus` carry `storage.ErrNotFound`, `ErrAlreadyExists` and `ErrNotSupported` through gRPC for every method (only `DescribeCollection` did), so a not-yet-built collection means "no neighbors" on worker and server too.
 - `master/tasks.go`: every task step wrapped in `runTask`, item-to-item stats,
   malformed embedding count, cache document counts in `collectGarbage`, model id gauges.
-- `master/master.go`: model id gauges when meta is loaded at startup.
+- `master/master.go` publishes master settings and routes together, loads model
+  ID gauges at startup and owns the task schedule.
 - `model/ctr/fm.go`, `fm_xla.go`: skipped-embedding counters.
 - `logics/vector_writer.go`: `VectorWriterStats`.
 - `logics/item_to_item.go`: missing collection means "no neighbors"; no error log per item without labels or an embedding.
@@ -126,7 +135,8 @@ The following entry points also carry fork changes.
 - `config/config.go`: `hnsw://` accepted by the `vector_store` validator.
 - `logics/vector_writer.go` (`Clean`) and `master/tasks.go` (collaborative filtering index): call `Optimize` once the collection is written.
 - `storage/vectors/xvec.go`: `xvec.NewCollectionOptions()` instead of the zero options (mmap), query results without vectors.
-- `server/server.go`, `worker/worker.go`: `storage.IsEmbeddedVectorStore` decides whether the vector store is reached through the master (it was a check for the `xvec://` prefix).
+- `internal/cluster/stores.go` routes embedded stores through the master and
+  releases old clients once all requests, runs and downloads finish.
 
 ## Configuration
 
@@ -146,6 +156,32 @@ max_query_n = 0
 Environment overrides: `GORSE_VIDEOHUB_INCREMENTAL_ITEM_TO_ITEM`,
 `GORSE_VIDEOHUB_LABEL_PATCH`, `GORSE_VIDEOHUB_EMBEDDING_DIMENSIONS`,
 `GORSE_VIDEOHUB_MAX_QUERY_N`.
+
+### Startup, reload and shutdown
+
+An explicit `-c` path must be readable. Omit the flag to use defaults and
+environment variables. The master validates the stored dashboard override
+as a complete recommendation section before applying it. An invalid override
+at startup logs an error and leaves the file settings intact. Correct or
+reset that override in the dashboard before the next file reload.
+
+Each request or task uses one configuration for its lifetime. A failed
+reload keeps the previous configuration. A successful edit schedules a
+fresh master cycle, including changes to the training interval. Restart
+the master to change databases, blob storage, listeners, TLS,
+`master.meta_timeout`, OIDC, OpenAI or tracing. These settings initialize
+resources at startup. Changing them in a live edit rejects the whole edit.
+
+The standalone server responds with 503 until it has a valid configuration
+from the master. `GET /api/health/live` stays available during registration.
+Workers wait for their membership to appear in the master's response.
+Changing stores clears the current worker models and discards old downloads
+even if a model ID is reused.
+
+`SIGTERM` and `SIGINT` both request graceful shutdown. Allow time for active
+requests and the master snapshot to finish. VideoHub Compose gives the
+master one minute before Docker forces a stop. A forced stop can lose vector
+updates since the last snapshot. The next full scan repairs those gaps.
 
 ## 1. AFM/CTR tensor panics
 
@@ -237,6 +273,31 @@ deleted items and drops vectors when a label no longer has an embedding.
 Removing an embedding can leave its previous vector in the index until that
 scan. Sparse recommenders depend on dataset-wide IDF weights and remain
 master-only.
+
+### First offline recommendation pass
+
+When incremental indexing is enabled and the ranker uses an embedding
+recommender, the master advertises `item_index_building` until its first
+refresh attempt finishes. The worker can download models while it waits.
+Without this barrier a partial index can populate the recommendation cache
+with a weak match that survives later refreshes. Online queries remain
+available. A canceled cycle waits for its replacement. A failed initial
+attempt releases the worker so it can still use other candidate sources.
+A settings-only reload shares the in-progress build. Changing the item-to-item
+definitions cancels the old cycle and schedules a new one. If a new model is
+pending when the index becomes ready, the worker lets the download finish
+first. A failed download still wakes the worker with the available models.
+
+### Interrupted refreshes
+
+A failed data cursor aborts the dataset load. A canceled reader releases its
+cursor even if the consumer has stopped reading. SQL readers decode labels
+and categories while the driver still owns the current row.
+
+Each master index processes bounded batches. A failed write leaves later
+batches and other indexes free to finish. The failed index skips deletion
+and reports an error. The next complete cycle retries the missing vectors
+and removes stale entries.
 
 ### Reading neighbors
 
