@@ -434,16 +434,7 @@ func (w *Worker) Serve() {
 		}
 
 		// recommendation
-		w.Recommend(context.Background(), workingUsers, func(completed, throughput int) {
-			log.Logger().Info("ranking recommendation",
-				zap.Int("n_complete_users", completed),
-				zap.Int("throughput", throughput))
-			w.pushProgress()
-		})
-		// VideoHub fork: the callback above only fires from a 10 s ticker, so a
-		// cycle that finished (or one that never took 10 s) was never reported
-		// and the dashboard kept showing the last snapshot as "Running".
-		w.pushProgress()
+		w.Recommend(context.Background(), workingUsers, w.reportProgress)
 	}
 
 	for {
@@ -460,10 +451,12 @@ func (w *Worker) Serve() {
 	}
 }
 
-// pushProgress reports the tracer's spans to the master. It runs on the
-// recommendation loop, so the RPC is bounded by the cluster meta timeout
-// instead of being allowed to stall the next cycle.
-func (w *Worker) pushProgress() {
+// reportProgress runs on each tick and once after the final span ends. Bound
+// the RPC independently so cancellation still allows the last report to flush.
+func (w *Worker) reportProgress(completed, throughput int) {
+	log.Logger().Info("ranking recommendation",
+		zap.Int("n_complete_users", completed),
+		zap.Int("throughput", throughput))
 	if w.masterClient == nil {
 		return
 	}

@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c-bata/goptuna"
@@ -47,6 +48,7 @@ import (
 	"github.com/gorse-io/gorse/storage/vectors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -698,6 +700,38 @@ func (m *mockMaster) Start(t *testing.T) {
 
 func (m *mockMaster) Stop() {
 	m.grpcServer.Stop()
+}
+
+type stalledProgressMaster struct {
+	protocol.MasterClient
+	reports []*protocol.PushProgressRequest
+}
+
+func (m *stalledProgressMaster) PushProgress(ctx context.Context, req *protocol.PushProgressRequest, _ ...grpc.CallOption) (*protocol.PushProgressResponse, error) {
+	m.reports = append(m.reports, req)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestFinalProgressTimeoutAfterCancellation(t *testing.T) {
+	log.SetTestLogger(t)
+	synctest.Test(t, func(t *testing.T) {
+		master := &stalledProgressMaster{}
+		w := &Worker{
+			Pipeline:     Pipeline{Config: config.GetDefaultConfig(), Tracer: monitor.NewTracer(t.Name()), Jobs: 1},
+			masterClient: master,
+		}
+		w.Config.Master.MetaTimeout = 3 * time.Second
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		start := time.Now()
+		w.Recommend(ctx, nil, w.reportProgress)
+		assert.Equal(t, w.Config.Master.MetaTimeout, time.Since(start))
+		require.Len(t, master.reports, 1)
+		progress := monitor.DecodeProgress(master.reports[0])
+		require.Len(t, progress, 1)
+		assert.Equal(t, monitor.StatusComplete, progress[0].Status)
+	})
 }
 
 func TestWorker_Sync(t *testing.T) {
