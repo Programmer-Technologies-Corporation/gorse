@@ -227,6 +227,13 @@ func TestDataset_Split(t *testing.T) {
 	assert.Equal(t, numUsers, test2.CountUsers())
 	assert.Equal(t, numItems, test2.CountItems())
 	assert.Equal(t, 2, test2.CountFeedback())
+	// Both the sampled users and the held-out item for each user are seeded.
+	for _, testUsers := range []int{0, 2} {
+		trainA, testA := dataset.SplitCF(testUsers, 42)
+		trainB, testB := dataset.SplitCF(testUsers, 42)
+		assert.Equal(t, trainA.GetUserFeedback(), trainB.GetUserFeedback())
+		assert.Equal(t, testA.GetUserFeedback(), testB.GetUserFeedback())
+	}
 }
 
 func TestDataset_SplitLatest(t *testing.T) {
