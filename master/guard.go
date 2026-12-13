@@ -81,7 +81,7 @@ var (
 		Namespace: "gorse",
 		Subsystem: "master",
 		Name:      "item_to_item_invalid_vectors",
-		Help:      "Items dropped by the last item-to-item job because their vector dimension did not match the collection.",
+		Help:      "Items dropped by the last item-to-item job for non-finite values or a dimension mismatch.",
 	}, []string{"recommender"})
 	ItemToItemLastUpdateTimestampVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "gorse",

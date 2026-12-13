@@ -75,6 +75,7 @@ type VectorWriter struct {
 	dimension        *int
 	collectionExists bool
 	buffer           []vectors.Vector
+	writeErr         error
 	// VideoHub fork: writer statistics for observability.
 	added   int
 	skipped int
@@ -155,8 +156,14 @@ func (w *VectorWriter) Add(vector vectors.Vector) error {
 func (w *VectorWriter) Clean() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
 	if err := w.flushLocked(); err != nil {
 		return err
+	}
+	if w.writeErr != nil {
+		return w.writeErr
 	}
 	if err := w.client.DeleteVectors(w.ctx, w.collection, w.timestamp); err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return errors.WithStack(err)
@@ -206,10 +213,19 @@ func (w *VectorWriter) ensureCollectionLocked() error {
 	return nil
 }
 
-func (w *VectorWriter) flushLocked() error {
+func (w *VectorWriter) flushLocked() (err error) {
 	if len(w.buffer) == 0 {
 		return nil
 	}
+	// Each batch gets one attempt. Retrying a failed batch on every Add
+	// grows the request without bound. Continue independent batches, but
+	// never reconcile deletions after an incomplete refresh.
+	defer func() {
+		w.buffer = w.buffer[:0]
+		if err != nil && w.writeErr == nil {
+			w.writeErr = err
+		}
+	}()
 	if !w.sparse {
 		if w.dimension == nil {
 			counts := make(map[int]int)
@@ -240,6 +256,9 @@ func (w *VectorWriter) flushLocked() error {
 			vectorsWithExpectedDimension = append(vectorsWithExpectedDimension, vector)
 		}
 		w.buffer = vectorsWithExpectedDimension
+		if len(w.buffer) == 0 {
+			return nil
+		}
 	}
 	if err := w.ensureCollectionLocked(); err != nil {
 		return err
@@ -247,7 +266,6 @@ func (w *VectorWriter) flushLocked() error {
 	if err := w.client.AddVectors(w.ctx, w.collection, w.buffer); err != nil {
 		return errors.WithStack(err)
 	}
-	w.buffer = w.buffer[:0]
 	return nil
 }
 
