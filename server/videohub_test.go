@@ -15,6 +15,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -73,6 +74,41 @@ func (suite *ServerTestSuite) TestIncrementalItemToItemOnInsert() {
 	_, err = suite.VectorClient.DescribeCollection(ctx, vectors.ItemToItemCollection("label_neighbors"))
 	suite.Error(err)
 	suite.Empty(suite.neighborIds("/api/item-to-item/label_neighbors/source"))
+}
+
+type visibilityWrites struct {
+	cache.Database
+	ids []string
+}
+
+func (c *visibilityWrites) UpdateScores(ctx context.Context, collections []string, subset *string, id string, patch cache.ScorePatch) error {
+	c.ids = append(c.ids, id)
+	return c.Database.UpdateScores(ctx, collections, subset, id, patch)
+}
+
+func (suite *ServerTestSuite) TestBulkItemVisibilityFollowsPersistence() {
+	suite.enableIncrementalItemToItem()
+	suite.Config.VideoHub.EmbeddingDimensions = 2
+	originalDB, originalCache := suite.DataClient, suite.CacheClient
+	defer func() { suite.DataClient, suite.CacheClient = originalDB, originalCache }()
+	visibility := &visibilityWrites{Database: originalCache}
+	suite.CacheClient = visibility
+	valid := Item{ItemId: "existing", IsHidden: true, Labels: map[string]any{"embedding": []float64{1, 0}}}
+	bad := Item{ItemId: "bad", Labels: map[string]any{"embedding": []float64{1}}}
+	post := func(items []Item, status int) {
+		apitest.New().Handler(suite.handler).Post("/api/items").Header("X-API-Key", apiKey).
+			JSON(items).Expect(suite.T()).Status(status).End()
+	}
+	post([]Item{valid, bad}, http.StatusBadRequest)
+	suite.Empty(visibility.ids)
+	suite.DataClient = data.NoDatabase{}
+	post([]Item{valid}, http.StatusInternalServerError)
+	suite.Empty(visibility.ids)
+	suite.DataClient = &projectionRecorder{Database: originalDB, afterWrite: func() {
+		suite.Empty(visibility.ids, "cache visibility changed before the data write returned")
+	}}
+	post([]Item{valid}, http.StatusOK)
+	suite.Equal([]string{"existing"}, visibility.ids)
 }
 
 func (suite *ServerTestSuite) TestIncrementalItemToItemDisabled() {
