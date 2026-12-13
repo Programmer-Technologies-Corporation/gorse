@@ -26,7 +26,6 @@ package server
 
 import (
 	"context"
-	"hash/fnv"
 	"net/http"
 	"strconv"
 	"sync"
@@ -80,14 +79,58 @@ var (
 	})
 )
 
-// itemLocks serialize read-merge-write label patches per item. A fixed set of
-// stripes bounds memory regardless of the number of items.
-var itemLocks [256]sync.Mutex
+// itemWrites serializes overlapping item mutations through cache and index
+// publication on this server. Reserve all IDs together so opposite input
+// orders cannot deadlock and a large batch never locks unrelated IDs.
+type itemWrites struct {
+	mu     sync.Mutex
+	active map[string]chan struct{}
+}
 
-func itemLock(itemId string) *sync.Mutex {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(itemId))
-	return &itemLocks[h.Sum32()%uint32(len(itemLocks))]
+func (w *itemWrites) acquire(ctx context.Context, ids ...string) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		w.mu.Lock()
+		var busy chan struct{}
+		for _, id := range ids {
+			if busy = w.active[id]; busy != nil {
+				break
+			}
+		}
+		if busy != nil {
+			w.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-busy:
+				continue
+			}
+		}
+		if w.active == nil {
+			w.active = make(map[string]chan struct{})
+		}
+		done := make(chan struct{})
+		for _, id := range ids {
+			w.active[id] = done
+		}
+		w.mu.Unlock()
+		return func() {
+			w.mu.Lock()
+			for _, id := range ids {
+				delete(w.active, id)
+			}
+			close(done)
+			w.mu.Unlock()
+		}, nil
+	}
+}
+
+// A disconnect can no longer undo a committed data write. Bound the time
+// spent making the corresponding changes visible to other readers.
+func committedItemContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 }
 
 func (s *RestServer) vectorConfig() vectors.VectorConfig {
@@ -264,9 +307,12 @@ func (s *RestServer) patchItemLabels(request *restful.Request, response *restful
 		return
 	}
 
-	lock := itemLock(itemId)
-	lock.Lock()
-	defer lock.Unlock()
+	release, err := s.itemWrites.acquire(ctx, itemId)
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	defer release()
 
 	item, err := s.DataClient.GetItem(ctx, itemId)
 	if err != nil {
@@ -336,17 +382,14 @@ func (s *RestServer) patchItemLabels(request *restful.Request, response *restful
 		}
 		return
 	}
-	if handled {
-		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancelRefresh()
-		ctx = refreshCtx
-	}
+	ctx, cancelRefresh := committedItemContext(ctx)
+	defer cancelRefresh()
+	s.indexItemVectors(ctx, []data.Item{item})
 	if err = s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyItemTime, itemId), time.Now())); err != nil {
 		LabelPatchTotal.WithLabelValues("error").Inc()
 		InternalServerError(response, err)
 		return
 	}
-	s.indexItemVectors(ctx, []data.Item{item})
 	LabelPatchTotal.WithLabelValues("ok").Inc()
 	Ok(response, Success{RowAffected: 1})
 }
