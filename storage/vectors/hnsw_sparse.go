@@ -35,15 +35,15 @@ type sparseScratch struct {
 	epoch   uint32
 	touched []int32
 	results distHeap
-	out     []heapItem
 }
 
 type sparseIndex struct {
 	// Slot i owns indices[starts[i]:starts[i+1]] and the matching values.
-	starts   []uint64
-	indices  []uint32
-	values   []float32
-	postings map[uint32][]sparsePosting
+	starts       []uint64
+	indices      []uint32
+	values       []float32
+	postings     map[uint32][]sparsePosting
+	postingBytes int64
 
 	scratch sync.Pool
 }
@@ -72,10 +72,17 @@ func (x *sparseIndex) add(indices []uint32, values []float32) int32 {
 	x.indices = append(x.indices, indices...)
 	x.values = append(x.values, values...)
 	x.starts = append(x.starts, uint64(len(x.indices)))
-	for i, index := range indices {
-		x.postings[index] = append(x.postings[index], sparsePosting{slot: slot, value: values[i]})
-	}
+	x.addPostings(slot, indices, values)
 	return slot
+}
+
+func (x *sparseIndex) addPostings(slot int32, indices []uint32, values []float32) {
+	for i, index := range indices {
+		old := x.postings[index]
+		next := append(old, sparsePosting{slot: slot, value: values[i]})
+		x.postings[index] = next
+		x.postingBytes += int64(cap(next)-cap(old)) * 8
+	}
 }
 
 // search returns the k accepted slots with the largest positive inner product,
@@ -128,8 +135,5 @@ func (x *sparseIndex) search(indices []uint32, values []float32, k int, accept s
 
 func (x *sparseIndex) bytes() int64 {
 	size := int64(len(x.starts))*8 + int64(len(x.indices))*4 + int64(len(x.values))*4
-	for _, postings := range x.postings {
-		size += int64(cap(postings))*8 + 48
-	}
-	return size
+	return size + x.postingBytes + int64(len(x.postings))*48
 }

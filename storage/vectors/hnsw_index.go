@@ -154,13 +154,14 @@ type denseIndex struct {
 	// Slot-indexed slabs. A slot is never rewritten once its vector is stored;
 	// a changed vector gets a new slot and the old one becomes a tombstone that
 	// keeps routing searches until the next compaction.
-	vec16  []uint16
-	vec32  []float32
-	norms  []float32 // Euclidean: |v|^2, Cosine: 1/|v|, Dot: sqrt(phi^2 - |v|^2)
-	levels []uint8
-	links0 []int32
-	count0 []uint16
-	upper  [][]int32 // level l >= 1 lives at [(l-1)*(M+1)]: count, then M links
+	vec16      []uint16
+	vec32      []float32
+	norms      []float32 // Euclidean: |v|^2, Cosine: 1/|v|, Dot: sqrt(phi^2 - |v|^2)
+	levels     []uint8
+	links0     []int32
+	count0     []uint16
+	upper      [][]int32 // level l >= 1 lives at [(l-1)*(M+1)]: count, then M links
+	upperBytes int64     // sum of upper layer link storage across all slots
 
 	entry    int32
 	maxLevel int
@@ -358,6 +359,7 @@ func (x *denseIndex) link(slot int32, accept slotAcceptor) {
 	x.levels[slot] = uint8(level)
 	if level > 0 {
 		x.upper[slot] = make([]int32, level*(x.params.M+1))
+		x.upperBytes += int64(len(x.upper[slot])) * 4
 	}
 	if x.entry < 0 {
 		x.entry, x.maxLevel = slot, level
@@ -568,8 +570,5 @@ func (x *denseIndex) scan(s *searchScratch, q []float32, k int, accept slotAccep
 func (x *denseIndex) bytes() int64 {
 	size := int64(len(x.vec16))*2 + int64(len(x.vec32))*4 + int64(len(x.norms))*4 +
 		int64(len(x.levels)) + int64(len(x.links0))*4 + int64(len(x.count0))*2 + int64(len(x.upper))*24
-	for _, links := range x.upper {
-		size += int64(len(links)) * 4
-	}
-	return size
+	return size + x.upperBytes
 }

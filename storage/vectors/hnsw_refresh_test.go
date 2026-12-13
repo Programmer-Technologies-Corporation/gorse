@@ -2,6 +2,7 @@ package vectors
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -9,6 +10,41 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHNSWRefreshAccounting(t *testing.T) {
+	for _, kind := range []string{"fp16", "fp32", "sparse"} {
+		t.Run(kind, func(t *testing.T) {
+			check := func(c *hnswCollection) {
+				t.Helper()
+				var ids, links, postings int64
+				for _, id := range c.meta.ids {
+					ids += int64(len(id))
+				}
+				require.Equal(t, ids, c.meta.idBytes)
+				if c.dense != nil {
+					for _, block := range c.dense.upper {
+						links += int64(len(block)) * 4
+					}
+					require.Equal(t, links, c.dense.upperBytes)
+				} else {
+					for _, list := range c.sparse.postings {
+						postings += int64(cap(list)) * 8
+					}
+					require.Equal(t, postings, c.sparse.postingBytes)
+				}
+			}
+			c := compressionFixture(t, kind)
+			check(c)
+			require.NoError(t, c.snapshot())
+			loaded, err := loadHNSWSnapshot(filepath.Join(c.dir, hnswSnapshotFile), c.name, c.dir, c.opts)
+			require.NoError(t, err)
+			check(loaded)
+			loaded.compact(nil)
+			require.Zero(t, loaded.tombstones())
+			check(loaded)
+		})
+	}
+}
 
 func TestHNSWRefreshPreservesResultsAndGauges(t *testing.T) {
 	for _, sparse := range []bool{false, true} {
@@ -77,6 +113,17 @@ func TestHNSWRefreshPreservesResultsAndGauges(t *testing.T) {
 			stored, err := db.GetVectors(ctx, name, []string{"a", "b"})
 			require.NoError(t, err)
 			require.Equal(t, batch, stored)
+			checkGauges()
+
+			// Repeated categories are interned once. A changed order must
+			// remain observable, even when the embedding is identical.
+			batch[0].Categories = []string{"game", "live", "game"}
+			require.NoError(t, db.AddVectors(ctx, name, batch[:1]))
+			batch[0].Categories = []string{"live", "game"}
+			require.NoError(t, db.AddVectors(ctx, name, batch[:1]))
+			stored, err = db.GetVectors(ctx, name, []string{"a"})
+			require.NoError(t, err)
+			require.Equal(t, batch[:1], stored)
 			checkGauges()
 
 			// A mixed batch must still publish gauges after a real replacement.
