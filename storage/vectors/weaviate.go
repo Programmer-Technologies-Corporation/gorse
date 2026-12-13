@@ -63,7 +63,8 @@ func init() {
 }
 
 type Weaviate struct {
-	client *weaviate.Client
+	client    *weaviate.Client
+	distances collectionDistances
 }
 
 func (db *Weaviate) Init() error {
@@ -173,6 +174,7 @@ func (db *Weaviate) AddCollection(ctx context.Context, name string, dimensions i
 		VectorIndexConfig: vectorIndexConfig,
 	}
 	err := db.client.Schema().ClassCreator().WithClass(class).Do(ctx)
+	db.distances.Delete(class.Class)
 	return errors.WithStack(err)
 }
 
@@ -227,6 +229,7 @@ func weaviateVectorConfig(vectorIndexConfig map[string]any) (VectorConfig, error
 }
 
 func (db *Weaviate) DeleteCollection(ctx context.Context, name string) error {
+	defer db.distances.Delete(capitalize(name))
 	exists, err := db.client.Schema().ClassExistenceChecker().WithClassName(capitalize(name)).Do(ctx)
 	if err != nil {
 		return errors.WithStack(err)
@@ -396,7 +399,7 @@ func (db *Weaviate) QueryVectors(ctx context.Context, collection string, q Vecto
 		{Name: weaviatePayloadHiddenKey},
 		{Name: "_additional", Fields: []graphql.Field{{Name: "distance"}}},
 	}
-	info, err := db.DescribeCollection(ctx, collection)
+	metric, err := db.distances.get(ctx, db, capitalize(collection))
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +450,7 @@ func (db *Weaviate) QueryVectors(ctx context.Context, collection string, q Vecto
 		additional := m["_additional"].(map[string]any)
 		distance := additional["distance"].(float64)
 		score := -distance // Weaviate reports squared L2 or negative dot product.
-		if info.Distance == Cosine {
+		if metric == Cosine {
 			score = 1 - distance
 		}
 		results = append(results, ScoredVector{

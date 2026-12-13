@@ -357,6 +357,25 @@ func (suite *vectorsTestSuite) TestDot() {
 	suite.Greater(results[0].Score, results[1].Score)
 }
 
+func (suite *vectorsTestSuite) TestEuclidean() {
+	ctx := suite.T().Context()
+	const name = "test_euclidean"
+	suite.Require().NoError(suite.AddCollection(ctx, name, defaultVectorSize, Euclidean, VectorConfig{}))
+	suite.Require().NoError(suite.AddVectors(ctx, name, []Vector{
+		{Id: "same", Values: []float32{0, 0, 0, 0}},
+		{Id: "near", Values: []float32{0.5, 0, 0, 0}},
+		{Id: "unit", Values: []float32{1, 0, 0, 0}},
+		{Id: "far", Values: []float32{2, 0, 0, 0}},
+	}))
+	results, err := suite.QueryVectors(ctx, name, Vector{Values: []float32{0, 0, 0, 0}}, nil, 4)
+	suite.Require().NoError(err)
+	suite.Require().Len(results, 4)
+	for i, id := range []string{"same", "near", "unit", "far"} {
+		suite.Equal(id, results[i].Id)
+		suite.InDelta([]float32{0, -0.25, -1, -4}[i], results[i].Score, 1e-5)
+	}
+}
+
 func (suite *vectorsTestSuite) TestDeleteVectors() {
 	ctx := suite.T().Context()
 	err := suite.Database.AddCollection(ctx, "test", defaultVectorSize, Cosine, VectorConfig{})

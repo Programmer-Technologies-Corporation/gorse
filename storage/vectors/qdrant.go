@@ -62,7 +62,8 @@ func init() {
 }
 
 type Qdrant struct {
-	client *qdrant.Client
+	client    *qdrant.Client
+	distances collectionDistances
 }
 
 func (db *Qdrant) Init() error {
@@ -171,6 +172,7 @@ func (db *Qdrant) createCollection(ctx context.Context, name string, request *qd
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	db.distances.Delete(name)
 
 	_, err = db.client.CreateFieldIndex(ctx, &qdrant.CreateFieldIndexCollection{
 		CollectionName: name,
@@ -296,7 +298,9 @@ func qdrantVectorConfig(config *qdrant.QuantizationConfig) (VectorConfig, error)
 }
 
 func (db *Qdrant) DeleteCollection(ctx context.Context, name string) error {
-	return db.client.DeleteCollection(ctx, name)
+	err := db.client.DeleteCollection(ctx, name)
+	db.distances.Delete(name)
+	return err
 }
 
 func (db *Qdrant) CountVectors(ctx context.Context, collection string) (int64, error) {
@@ -389,6 +393,10 @@ func (db *Qdrant) QueryVectors(ctx context.Context, collection string, q Vector,
 	if topK <= 0 {
 		return []ScoredVector{}, nil
 	}
+	distance, err := db.distances.get(ctx, db, collection)
+	if err != nil {
+		return nil, err
+	}
 	request := &qdrant.QueryPoints{
 		CollectionName: collection,
 		Limit:          new(uint64(topK)),
@@ -416,6 +424,11 @@ func (db *Qdrant) QueryVectors(ctx context.Context, collection string, q Vector,
 	results := make([]ScoredVector, 0, len(response))
 	for _, scored := range response {
 		vector := qdrantVector(scored.GetVectors())
+		score := scored.GetScore()
+		if distance == Euclidean {
+			// Qdrant returns the positive, unsquared Euclidean distance.
+			score = -score * score
+		}
 		results = append(results, ScoredVector{
 			Vector: Vector{
 				Id:         qdrantId(scored.GetPayload()),
@@ -424,7 +437,7 @@ func (db *Qdrant) QueryVectors(ctx context.Context, collection string, q Vector,
 				IsHidden:   qdrantHidden(scored.GetPayload()),
 				Categories: qdrantCategories(scored.GetPayload()),
 			},
-			Score: scored.GetScore(),
+			Score: score,
 		})
 	}
 	return results, nil
