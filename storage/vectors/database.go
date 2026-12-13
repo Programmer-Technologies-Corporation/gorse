@@ -36,20 +36,30 @@ const (
 	Dot
 )
 
-// Remote search responses omit the metric. Cache just the distance needed
-// to interpret scores, leaving explicit schema reads authoritative.
+// Remote search responses omit the metric. Bound the lifetime of a cached
+// distance because another process may recreate the collection.
+const collectionDistanceTTL = time.Minute
+
+type cachedDistance struct {
+	distance Distance
+	expires  time.Time
+}
+
 type collectionDistances struct {
-	parallel.Map[Distance]
+	parallel.Map[cachedDistance]
 }
 
 func (distances *collectionDistances) get(ctx context.Context, db Database, name string) (Distance, error) {
-	return distances.LoadOrStore(ctx, name, func(ctx context.Context) (Distance, error) {
+	cached, err := distances.LoadOrRefresh(ctx, name, func(v cachedDistance) bool {
+		return time.Now().Before(v.expires)
+	}, func(ctx context.Context) (cachedDistance, error) {
 		info, err := db.DescribeCollection(ctx, name)
 		if err != nil {
-			return 0, err
+			return cachedDistance{}, err
 		}
-		return info.Distance, nil
+		return cachedDistance{distance: info.Distance, expires: time.Now().Add(collectionDistanceTTL)}, nil
 	})
+	return cached.distance, err
 }
 
 // QuantizationType represents a vector quantization type.

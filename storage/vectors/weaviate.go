@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +38,7 @@ const (
 	weaviatePayloadCategoriesKey = "categories"
 	weaviatePayloadHiddenKey     = "hidden"
 	weaviatePayloadTimestampKey  = "timestamp"
+	weaviateDimensionPrefix      = "gorse.dimensions="
 )
 
 func init() {
@@ -139,8 +141,19 @@ func (db *Weaviate) DescribeCollection(ctx context.Context, name string) (*Colle
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	// Weaviate infers dimensions from the first write and omits them from
+	// schema reads. Preserve the declared size so other processes can safely
+	// validate incremental writes and reuse the collection on the next scan.
+	var dimensions int
+	if value, ok := strings.CutPrefix(class.Description, weaviateDimensionPrefix); ok {
+		dimensions, err = strconv.Atoi(value)
+		if err != nil || dimensions < 0 {
+			return nil, errors.Errorf("invalid dimension for Weaviate collection %s", name)
+		}
+	}
 	return &CollectionInfo{
 		Name:         name,
+		Dimension:    dimensions,
 		Distance:     distance,
 		VectorConfig: config,
 	}, nil
@@ -168,8 +181,9 @@ func (db *Weaviate) AddCollection(ctx context.Context, name string, dimensions i
 	}
 
 	class := &models.Class{
-		Class:      capitalize(name),
-		Vectorizer: "none",
+		Class:       capitalize(name),
+		Description: weaviateDimensionPrefix + strconv.Itoa(dimensions),
+		Vectorizer:  "none",
 		Properties: []*models.Property{
 			{
 				Name:     "originalId",
@@ -320,6 +334,30 @@ func (db *Weaviate) AddVectors(ctx context.Context, collection string, vectors [
 	return errors.WithStack(err)
 }
 
+func (db *Weaviate) getObjects(ctx context.Context, collection string, builder *graphql.GetBuilder) ([]any, error) {
+	// With no classes left Weaviate can reject the entire GraphQL request,
+	// while a missing class in a nonempty database is a GraphQL error.
+	name := capitalize(collection)
+	result, err := builder.Do(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			db.distances.Delete(name)
+		}
+		return nil, errors.WithStack(err)
+	}
+	if len(result.Errors) > 0 {
+		db.distances.Delete(name)
+		return nil, errors.New(result.Errors[0].Message)
+	}
+	data, _ := result.Data["Get"].(map[string]any)
+	items, ok := data[name].([]any)
+	if !ok {
+		db.distances.Delete(name)
+		return nil, errors.Errorf("failed to parse vectors for collection %s", collection)
+	}
+	return items, nil
+}
+
 func (db *Weaviate) GetVectors(ctx context.Context, collection string, ids []string) ([]Vector, error) {
 	if len(ids) == 0 {
 		return []Vector{}, nil
@@ -335,28 +373,17 @@ func (db *Weaviate) GetVectors(ctx context.Context, collection string, ids []str
 		{Name: weaviatePayloadTimestampKey},
 		{Name: "_additional", Fields: []graphql.Field{{Name: "vector"}}},
 	}
-	result, err := db.client.GraphQL().Get().
+	builder := db.client.GraphQL().Get().
 		WithClassName(capitalize(collection)).
 		WithFields(fields...).
 		WithWhere(filters.Where().
 			WithPath([]string{"id"}).
 			WithOperator(filters.ContainsAny).
 			WithValueString(objectIDs...)).
-		WithLimit(len(ids)).
-		Do(ctx)
+		WithLimit(len(ids))
+	items, err := db.getObjects(ctx, collection, builder)
 	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	if len(result.Errors) > 0 {
-		return nil, errors.New(result.Errors[0].Message)
-	}
-	data, ok := result.Data["Get"].(map[string]any)
-	if !ok {
-		return nil, errors.Errorf("failed to parse vectors for collection %s", collection)
-	}
-	items, ok := data[capitalize(collection)].([]any)
-	if !ok {
-		return nil, errors.Errorf("failed to parse vectors for collection %s", collection)
+		return nil, err
 	}
 	vectors := make([]Vector, 0, len(items))
 	for _, item := range items {
@@ -444,19 +471,10 @@ func (db *Weaviate) QueryVectors(ctx context.Context, collection string, q Vecto
 			WithOperator(filters.And).
 			WithOperands([]*filters.WhereBuilder{where, categoriesWhere})
 	}
-	builder = builder.WithWhere(where)
-
-	result, err := builder.Do(ctx)
+	items, err := db.getObjects(ctx, collection, builder.WithWhere(where))
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
-
-	if len(result.Errors) > 0 {
-		return nil, errors.New(result.Errors[0].Message)
-	}
-
-	data := result.Data["Get"].(map[string]any)
-	items := data[capitalize(collection)].([]any)
 	results := make([]ScoredVector, 0, len(items))
 	for _, item := range items {
 		m := item.(map[string]any)

@@ -37,6 +37,12 @@ type mapEntry[T any] struct {
 // LoadOrStore returns the cached value for key or loads it using load.
 // The first caller supplies the load context; each waiter can cancel its own wait.
 func (c *Map[T]) LoadOrStore(ctx context.Context, key string, store func(context.Context) (T, error)) (T, error) {
+	return c.LoadOrRefresh(ctx, key, nil, store)
+}
+
+// LoadOrRefresh coalesces refreshes for an expired entry just like initial
+// loads. A nil valid function accepts any cached value.
+func (c *Map[T]) LoadOrRefresh(ctx context.Context, key string, valid func(T) bool, store func(context.Context) (T, error)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -46,12 +52,12 @@ func (c *Map[T]) LoadOrStore(ctx context.Context, key string, store func(context
 		raw, _ = c.entries.LoadOrStore(key, new(mapEntry[T]))
 	}
 	entry := raw.(*mapEntry[T])
-	if v := entry.value.Load(); v != nil {
+	if v := entry.value.Load(); v != nil && (valid == nil || valid(*v)) {
 		return *v, nil
 	}
 	result := entry.flight.DoChan(key, func() (any, error) {
 		// Another flight may have finished between the fast path and DoChan.
-		if v := entry.value.Load(); v != nil {
+		if v := entry.value.Load(); v != nil && (valid == nil || valid(*v)) {
 			return v, nil
 		}
 		v, err := store(ctx)
