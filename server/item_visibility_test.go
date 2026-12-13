@@ -175,10 +175,14 @@ func (staleVisibilityVectors) GetVectors(context.Context, string, []string) ([]v
 	return []vectors.Vector{{Id: "anchor", Values: []float32{1, 0}}}, nil
 }
 
-func (staleVisibilityVectors) QueryVectors(context.Context, string, vectors.Vector, []string, int) ([]vectors.ScoredVector, error) {
+func (staleVisibilityVectors) QueryVectors(_ context.Context, collection string, _ vectors.Vector, _ []string, _ int) ([]vectors.ScoredVector, error) {
 	var result []vectors.ScoredVector
 	for i, id := range []string{"hidden", "missing", "wrong-category", "one", "two", "three"} {
-		result = append(result, vectors.ScoredVector{Vector: vectors.Vector{Id: id, Categories: []string{"wanted"}}, Score: float32(0.6 - float64(i)*.1)})
+		score := 1 / float32(i+1) // sparse dot product
+		if collection == vectors.ItemToItemCollection("neighbors") {
+			score = -float32(i) // negative squared Euclidean distance
+		}
+		result = append(result, vectors.ScoredVector{Vector: vectors.Vector{Id: id, Categories: []string{"wanted"}}, Score: score})
 	}
 	return result, nil
 }
@@ -210,6 +214,9 @@ func (suite *ServerTestSuite) TestItemToItemFreshVisibilityAndPagination() {
 					return err
 				}
 				suite.Equal([]string{"two"}, cache.ConvertDocumentsToValues(scores))
+				if suite.Len(scores, 1) {
+					suite.InDelta(0.2, scores[0].Score, 1e-6)
+				}
 				return nil
 			}).End()
 	}
