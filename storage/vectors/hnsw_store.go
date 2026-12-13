@@ -909,10 +909,20 @@ func (c *hnswCollection) upsert(ctx context.Context, vectors []Vector) error {
 		normalized = append(normalized, sparseValues{indices, values})
 	}
 
-	var inserted, replaced, unchanged, updated int
+	var inserted, replaced, unchanged, updated, stale int
 	defer func() {
+		// A canceled batch may have committed a prefix of its writes.
+		record := func(outcome string, count int) {
+			if count > 0 {
+				hnswUpsertsTotal.WithLabelValues(c.name, outcome).Add(float64(count))
+			}
+		}
+		record("inserted", inserted)
+		record("replaced", replaced)
+		record("unchanged", unchanged)
+		record("metadata", updated)
+		record("stale", stale)
 		// Timestamp-only refreshes change neither counts nor estimated memory.
-		// Publish partial mutations too if cancellation interrupts a batch.
 		if inserted+replaced+updated > 0 {
 			c.publishGauges()
 		}
@@ -938,6 +948,14 @@ func (c *hnswCollection) upsert(ctx context.Context, vectors []Vector) error {
 		}
 		timestamp := vector.Timestamp.UnixMilli()
 		slot, exists := c.meta.slots[vector.Id]
+		// A master batch is stamped at the start of the dataset scan. An
+		// incremental write may already have published a newer version of
+		// this item while the scan was running, including new visibility.
+		if exists && timestamp < c.meta.timestamps[slot] {
+			stale++
+			c.mu.Unlock()
+			continue
+		}
 		var set int32
 		same := false
 		if exists {
@@ -985,10 +1003,6 @@ func (c *hnswCollection) upsert(ctx context.Context, vectors []Vector) error {
 		c.lastWrite = time.Now()
 		c.mu.Unlock()
 	}
-	hnswUpsertsTotal.WithLabelValues(c.name, "inserted").Add(float64(inserted))
-	hnswUpsertsTotal.WithLabelValues(c.name, "replaced").Add(float64(replaced))
-	hnswUpsertsTotal.WithLabelValues(c.name, "unchanged").Add(float64(unchanged))
-	hnswUpsertsTotal.WithLabelValues(c.name, "metadata").Add(float64(updated))
 	return nil
 }
 

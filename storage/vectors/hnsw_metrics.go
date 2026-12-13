@@ -36,7 +36,7 @@ var (
 	}, []string{"collection"})
 	hnswUpsertsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "gorse", Subsystem: "vector_index", Name: "upserts_total",
-		Help: "Upserted vectors by outcome: inserted, replaced (vector changed), metadata (only hidden/categories changed), unchanged.",
+		Help: "Vector writes by outcome: inserted, replaced, metadata, unchanged, or stale (ignored older timestamp).",
 	}, []string{"collection", "outcome"})
 	hnswDeletesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "gorse", Subsystem: "vector_index", Name: "deletes_total",

@@ -134,6 +134,21 @@ func TestHNSWRefreshPreservesResultsAndGauges(t *testing.T) {
 			require.NoError(t, db.AddVectors(ctx, name, batch[:1]))
 			checkGauges()
 
+			// Reject older metadata as well as older embeddings, without
+			// rewinding the timestamp used by the next cleanup.
+			stale := metricValue(hnswUpsertsTotal.WithLabelValues(name, "stale"))
+			older := batch[0]
+			older.IsHidden = false
+			older.Timestamp = now
+			older.Categories = []string{"stale"}
+			require.NoError(t, db.AddVectors(ctx, name, []Vector{older}))
+			require.NoError(t, db.DeleteVectors(ctx, name, refreshed))
+			stored, err = db.GetVectors(ctx, name, []string{"a"})
+			require.NoError(t, err)
+			require.Equal(t, batch[:1], stored)
+			require.Equal(t, stale+1, metricValue(hnswUpsertsTotal.WithLabelValues(name, "stale")))
+			checkGauges()
+
 			// Cancellation after one committed insertion must not leave stale
 			// gauges, including when subsequent traffic only refreshes timestamps.
 			partial := batch[0]
@@ -141,7 +156,9 @@ func TestHNSWRefreshPreservesResultsAndGauges(t *testing.T) {
 			cancelCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			interrupted := &cancelOnSecondPoll{Context: cancelCtx, cancel: cancel}
+			inserted := metricValue(hnswUpsertsTotal.WithLabelValues(name, "inserted"))
 			require.ErrorIs(t, db.AddVectors(interrupted, name, []Vector{partial, batch[1]}), context.Canceled)
+			require.Equal(t, inserted+1, metricValue(hnswUpsertsTotal.WithLabelValues(name, "inserted")))
 			checkGauges()
 			partial.Timestamp = refreshed.Add(time.Millisecond)
 			require.NoError(t, db.AddVectors(ctx, name, []Vector{partial}))
