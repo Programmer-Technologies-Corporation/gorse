@@ -16,6 +16,7 @@ package master
 
 import (
 	"context"
+	stderrors "errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -885,13 +886,16 @@ func (m *Master) updateItemToItem(parent context.Context, dataset *dataset.Datas
 	}); err != nil {
 		return errors.WithStack(err)
 	}
+	var failures []error
 	for i, recommender := range itemToItemRecommenders {
+		name := m.Config.Recommend.ItemToItem[i].Name
 		if err := recommender.Clean(); err != nil {
-			return errors.WithStack(err)
+			failures = append(failures, errors.Wrapf(err, "refresh item-to-item %q", name))
+			continue
 		}
-		m.publishItemToItemStats(ctx, m.Config.Recommend.ItemToItem[i].Name, recommender)
+		m.publishItemToItemStats(ctx, name, recommender)
 	}
-	return nil
+	return stderrors.Join(failures...)
 }
 
 func (m *Master) updateUserToUser(parent context.Context, dataset *dataset.Dataset) error {
@@ -934,12 +938,13 @@ func (m *Master) updateUserToUser(parent context.Context, dataset *dataset.Datas
 	}); err != nil {
 		return errors.WithStack(err)
 	}
-	for _, recommender := range userToUserRecommenders {
+	var failures []error
+	for i, recommender := range userToUserRecommenders {
 		if err := recommender.Clean(); err != nil {
-			return errors.WithStack(err)
+			failures = append(failures, errors.Wrapf(err, "refresh user-to-user %q", m.Config.Recommend.UserToUser[i].Name))
 		}
 	}
-	return nil
+	return stderrors.Join(failures...)
 }
 
 func (m *Master) trainCollaborativeFiltering(parent context.Context, trainSet, testSet dataset.CFSplit) error {

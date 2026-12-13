@@ -4,6 +4,8 @@
 package master
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,6 +21,48 @@ import (
 	"github.com/gorse-io/gorse/storage/vectors"
 	"github.com/stretchr/testify/require"
 )
+
+type unavailableIndex struct {
+	vectors.Database
+}
+
+func (s unavailableIndex) AddVectors(ctx context.Context, name string, batch []vectors.Vector) error {
+	if name == vectors.ItemToItemCollection("offline") || name == vectors.UserToUserCollection("offline") {
+		return errors.New("store unavailable")
+	}
+	return s.Database.AddVectors(ctx, name, batch)
+}
+
+func TestFailedIndexDoesNotBlockHealthyRefresh(t *testing.T) {
+	log.SetTestLogger(t)
+	db, err := vectors.Open(storage.HNSWPrefix+t.TempDir(), "")
+	require.NoError(t, err)
+	require.NoError(t, db.Init())
+	defer db.Close()
+	m := &Master{masterState: &masterState{tracer: monitor.NewTracer(t.Name())}}
+	m.Config = config.GetDefaultConfig()
+	m.VectorClient = unavailableIndex{db}
+	m.Config.Recommend.ItemToItem = []config.ItemToItemConfig{
+		{Name: "offline", Type: "embedding", Column: "item.Labels.embedding"},
+		{Name: "healthy", Type: "embedding", Column: "item.Labels.embedding"},
+	}
+	m.Config.Recommend.UserToUser = []config.UserToUserConfig{
+		{Name: "offline", Type: "embedding", Column: "user.Labels.embedding"},
+		{Name: "healthy", Type: "embedding", Column: "user.Labels.embedding"},
+	}
+	ctx := t.Context()
+	d := dataset.NewDataset(time.Now(), 1, 1)
+	labels := map[string]any{"embedding": []float32{1, 0}}
+	d.AddItem(data.Item{ItemId: "video", Labels: labels})
+	d.AddUser(data.User{UserId: "viewer", Labels: labels})
+	require.ErrorContains(t, m.updateItemToItem(ctx, d), "offline")
+	require.ErrorContains(t, m.updateUserToUser(ctx, d), "offline")
+	for _, collection := range []string{vectors.ItemToItemCollection("healthy"), vectors.UserToUserCollection("healthy")} {
+		count, err := db.CountVectors(ctx, collection)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), count)
+	}
+}
 
 func TestMasterRepairsRolledBackItemEmbeddings(t *testing.T) {
 	log.SetTestLogger(t)

@@ -199,6 +199,46 @@ func TestIncrementalWriteBatches(t *testing.T) {
 	require.Equal(t, int64(len(items)), count)
 }
 
+func TestRefreshFailureKeepsBatchesBoundedAndSkipsDeletion(t *testing.T) {
+	ctx := t.Context()
+	store := &incrementalStore{Database: openHNSWStore(t)}
+	defer store.Close()
+	const name = "refresh"
+	now := time.Now().Truncate(time.Millisecond)
+	require.NoError(t, store.AddCollection(ctx, name, 2, vectors.Euclidean, vectors.VectorConfig{}))
+	require.NoError(t, store.Database.AddVectors(ctx, name, []vectors.Vector{
+		{Id: "old", Values: []float32{0, 1}, Timestamp: now.Add(-time.Hour)},
+	}))
+	refresh := func(stamp time.Time) error {
+		writer := newSimilarityVectorWriter(ctx, store, name, vectors.Euclidean, vectors.VectorConfig{}, stamp, 2, false)
+		for i := range 7 {
+			err := writer.Add(vectors.Vector{Id: fmt.Sprint(i), Values: []float32{1, 0}, Timestamp: stamp})
+			if stamp.Equal(now) && i == 3 {
+				require.ErrorContains(t, err, "unavailable")
+			} else {
+				require.NoError(t, err)
+			}
+		}
+		return writer.Clean()
+	}
+	// The second batch fails. Later batches should still be indexed,
+	// but a partial refresh must never remove old vectors.
+	require.ErrorContains(t, refresh(now), "unavailable")
+	require.Equal(t, []int{2, 2, 2, 1}, store.writes)
+	got, err := store.GetVectors(ctx, name, []string{"old", "2", "6"})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, "old", got[0].Id)
+	require.Equal(t, "6", got[1].Id)
+
+	require.NoError(t, refresh(now.Add(time.Minute)))
+	got, err = store.GetVectors(ctx, name, []string{"old", "2", "6"})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, "2", got[0].Id)
+	require.Equal(t, "6", got[1].Id)
+}
+
 func TestEmbeddingNeighborWeights(t *testing.T) {
 	ctx := t.Context()
 	_, db := newIncrementalFixture(t)
