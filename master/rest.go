@@ -279,7 +279,7 @@ func (m *Master) newHandler() http.Handler {
 	container.Handle("/api/dump", http.HandlerFunc(m.dump))
 	container.Handle("/api/restore", http.HandlerFunc(m.restore))
 	container.Handle("/api/chat/completions", http.HandlerFunc(m.chatCompletions))
-	m.RestServer.RegisterRoutes(container)
+	m.RegisterRoutes(container)
 	return container
 }
 
