@@ -295,6 +295,30 @@ func TestDataset_SplitLatest(t *testing.T) {
 	}
 }
 
+func TestSplitLatestHoldsOutAllSignalsForTheTarget(t *testing.T) {
+	d := NewDataset(time.Time{}, 1, 4)
+	d.AddUser(data.User{UserId: "u"})
+	for _, id := range []string{"a", "b", "c", "target"} {
+		d.AddItem(data.Item{ItemId: id})
+	}
+	for i, id := range []string{"a", "b", "c", "c", "target", "target"} {
+		d.AddFeedback("u", id, time.Unix(int64(i), 0))
+	}
+	train, test := d.SplitLatest(2)
+	assert.Equal(t, []int32{3}, test.GetUserFeedback()[0])
+	assert.Equal(t, []int32{2, 1}, train.GetUserFeedback()[0])
+	assert.Empty(t, train.GetItemFeedback()[3])
+	assert.Equal(t, []int32{0}, train.GetItemFeedback()[2])
+	assert.Equal(t, 2, train.CountFeedback())
+	assert.Equal(t, 6, d.CountFeedback())
+
+	// For equal timestamps, choose by item ID regardless of delivery order.
+	d.AddFeedback("u", "b", time.Unix(5, 0))
+	train, test = d.SplitLatest(1)
+	assert.Equal(t, []int32{1}, test.GetUserFeedback()[0])
+	assert.Equal(t, []int32{3}, train.GetUserFeedback()[0])
+}
+
 func TestDataset_LoadMovieLens1M(t *testing.T) {
 	train, test, err := LoadDataFromBuiltIn("ml-1m")
 	assert.NoError(t, err)

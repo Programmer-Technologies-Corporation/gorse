@@ -327,7 +327,8 @@ func (d *Dataset) SplitCF(numTestUsers int, seed int64) (CFSplit, CFSplit) {
 	return trainSet, testSet
 }
 
-// SplitLatest splits dataset by moving the most recent feedback of all users into the test set to avoid leakage.
+// SplitLatest holds out each user's most recently touched item. Other signals
+// on that item must not leak into the history or use up the shot budget.
 func (d *Dataset) SplitLatest(shots int) (CFSplit, CFSplit) {
 	trainSet, testSet := new(Dataset), new(Dataset)
 	trainSet.users, testSet.users = d.users, d.users
@@ -343,17 +344,31 @@ func (d *Dataset) SplitLatest(shots int) (CFSplit, CFSplit) {
 		}
 		idxs := lo.Range(len(d.userFeedback[userIndex]))
 		sort.Slice(idxs, func(i, j int) bool {
-			return d.timestamps[userIndex][idxs[i]].After(d.timestamps[userIndex][idxs[j]])
+			a, b := idxs[i], idxs[j]
+			if t := d.timestamps[userIndex][a].Compare(d.timestamps[userIndex][b]); t != 0 {
+				return t > 0
+			}
+			// Parallel feedback readers can deliver equal timestamps in either order.
+			return d.items[d.userFeedback[userIndex][a]].ItemId < d.items[d.userFeedback[userIndex][b]].ItemId
 		})
+		target := d.userFeedback[userIndex][idxs[0]]
 		testSet.timestamps[userIndex] = append(testSet.timestamps[userIndex], d.timestamps[userIndex][idxs[0]])
-		testSet.itemFeedback[d.userFeedback[userIndex][idxs[0]]] = append(testSet.itemFeedback[d.userFeedback[userIndex][idxs[0]]], userIndex)
-		testSet.userFeedback[userIndex] = append(testSet.userFeedback[userIndex], d.userFeedback[userIndex][idxs[0]])
+		testSet.itemFeedback[target] = append(testSet.itemFeedback[target], userIndex)
+		testSet.userFeedback[userIndex] = append(testSet.userFeedback[userIndex], target)
 		testSet.numFeedback.Add(1)
-		for i := 1; i < len(d.userFeedback[userIndex]) && i <= shots; i++ {
-			itemIndex := d.userFeedback[userIndex][idxs[i]]
+		seen := map[int32]bool{target: true}
+		for _, i := range idxs[1:] {
+			if len(trainSet.userFeedback[userIndex]) >= shots {
+				break
+			}
+			itemIndex := d.userFeedback[userIndex][i]
+			if seen[itemIndex] {
+				continue
+			}
+			seen[itemIndex] = true
 			trainSet.userFeedback[userIndex] = append(trainSet.userFeedback[userIndex], itemIndex)
 			trainSet.itemFeedback[itemIndex] = append(trainSet.itemFeedback[itemIndex], userIndex)
-			trainSet.timestamps[userIndex] = append(trainSet.timestamps[userIndex], d.timestamps[userIndex][idxs[i]])
+			trainSet.timestamps[userIndex] = append(trainSet.timestamps[userIndex], d.timestamps[userIndex][i])
 			trainSet.numFeedback.Add(1)
 		}
 	}
