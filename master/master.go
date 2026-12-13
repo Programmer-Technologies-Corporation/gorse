@@ -134,7 +134,6 @@ type masterState struct {
 	OnSnapshot func(DatasetSnapshot)
 
 	// events
-	ticker              *time.Ticker
 	scheduled           chan struct{}
 	cancelMu            sync.Mutex
 	cancel              context.CancelFunc
@@ -168,7 +167,6 @@ func NewMaster(cfg *config.Config, cacheFolder string, standalone bool, configPa
 	parallel.InitChatCompletionLimiters(cfg.OpenAI.ChatCompletionRPM, cfg.OpenAI.ChatCompletionTPM)
 	parallel.InitEmbeddingLimiters(cfg.OpenAI.EmbeddingRPM, cfg.OpenAI.EmbeddingTPM)
 
-	duration := min(cfg.Recommend.Collaborative.FitPeriod, cfg.Recommend.Ranker.FitPeriod)
 	m := &Master{
 		masterState: &masterState{
 			cachePath:         cacheFolder,
@@ -176,7 +174,6 @@ func NewMaster(cfg *config.Config, cacheFolder string, standalone bool, configPa
 			standalone:        standalone,
 			tracer:            monitor.NewTracer("master"),
 			openAIClient:      openai.NewClientWithConfig(clientConfig),
-			ticker:            time.NewTicker(duration),
 			scheduled:         make(chan struct{}, 1),
 			stopped:           make(chan struct{}),
 			backgroundContext: backgroundContext,
@@ -244,6 +241,24 @@ func (m *Master) publishConfig(cfg *config.Config) {
 	m.active.Store(next)
 }
 
+// The master creates these resources once. Advertising different settings
+// would send servers and workers to stores the master is not using.
+func validateReload(current, next *config.Config) error {
+	a, b := current.Master, next.Master
+	switch {
+	case current.Database != next.Database || current.Blob != next.Blob:
+		return errors.New("database and blob store changes require a master restart")
+	case a.MetaTimeout != b.MetaTimeout:
+		return errors.New("changing the node registration timeout requires a master restart")
+	case a.Host != b.Host || a.Port != b.Port || a.HttpHost != b.HttpHost || a.HttpPort != b.HttpPort ||
+		a.SSLMode != b.SSLMode || a.SSLCA != b.SSLCA || a.SSLCert != b.SSLCert || a.SSLKey != b.SSLKey:
+		return errors.New("listener and TLS changes require a master restart")
+	case current.OIDC != next.OIDC || current.OpenAI != next.OpenAI || current.Tracing != next.Tracing:
+		return errors.New("OIDC, OpenAI and tracing changes require a master restart")
+	}
+	return nil
+}
+
 func (m *Master) reloadConfigFromFile() error {
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
@@ -254,6 +269,11 @@ func (m *Master) reloadConfigFromFile() error {
 	if err = m.applyRecommendOverride(newConfig); err != nil {
 		return errors.WithStack(err)
 	}
+	if live := m.active.Load(); live != nil {
+		if err = validateReload(live.Config, newConfig); err != nil {
+			return err
+		}
+	}
 	m.publishConfig(newConfig)
 
 	select {
@@ -263,17 +283,13 @@ func (m *Master) reloadConfigFromFile() error {
 	return nil
 }
 
-func (m *Master) watchConfigFile(ctx context.Context) {
+func (m *Master) watchConfigFile(ctx context.Context, initial os.FileInfo) {
 	if m.configPath == "" {
 		return
 	}
 	absPath, err := filepath.Abs(m.configPath)
 	if err != nil {
 		log.Logger().Error("failed to resolve config path", zap.String("path", m.configPath), zap.Error(err))
-		return
-	}
-	if _, err = os.Stat(absPath); err != nil {
-		log.Logger().Warn("skip watching config file", zap.String("path", absPath), zap.Error(err))
 		return
 	}
 	watcher, err := fsnotify.NewWatcher()
@@ -288,14 +304,17 @@ func (m *Master) watchConfigFile(ctx context.Context) {
 	}
 	log.Logger().Info("watch config file", zap.String("path", absPath))
 
-	var timer *time.Timer
-	var timerC <-chan time.Time
+	timer := time.NewTimer(configReloadDebounce)
+	defer timer.Stop()
+	// Register before checking for edits made during database or OIDC startup.
+	// A later edit will be queued by the watcher even if this check misses it.
+	if now, err := os.Stat(absPath); err == nil && initial != nil &&
+		os.SameFile(initial, now) && initial.Size() == now.Size() && initial.ModTime().Equal(now.ModTime()) {
+		timer.Stop()
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
 			return
 		case event, ok := <-watcher.Events:
 			if !ok {
@@ -306,26 +325,14 @@ func (m *Master) watchConfigFile(ctx context.Context) {
 				continue
 			}
 			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Chmod) != 0 {
-				if timer == nil {
-					timer = time.NewTimer(configReloadDebounce)
-				} else {
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(configReloadDebounce)
-				}
-				timerC = timer.C
+				timer.Reset(configReloadDebounce)
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
 				return
 			}
 			log.Logger().Error("failed to watch config file", zap.Error(err))
-		case <-timerC:
-			timerC = nil
+		case <-timer.C:
 			if err = m.reloadConfigFromFile(); err != nil {
 				log.Logger().Error("failed to reload config file", zap.String("path", absPath), zap.Error(err))
 			} else {
@@ -343,6 +350,10 @@ func (m *Master) Serve() {
 	defer close(m.stopped)
 	if m.backgroundContext.Err() != nil {
 		return
+	}
+	var initialConfig os.FileInfo
+	if m.configPath != "" {
+		initialConfig, _ = os.Stat(m.configPath)
 	}
 	// connect blob store
 	var err error
@@ -470,7 +481,7 @@ func (m *Master) Serve() {
 			log.Logger().Fatal("failed to start http server", zap.Error(err))
 		}
 	})
-	m.backgroundWaitGroup.Go(func() { m.watchConfigFile(m.backgroundContext) })
+	m.backgroundWaitGroup.Go(func() { m.watchConfigFile(m.backgroundContext, initialConfig) })
 	m.backgroundWaitGroup.Go(m.RunTasksLoop)
 
 	<-m.backgroundContext.Done()
@@ -534,7 +545,6 @@ func (m *Master) newRPCServer() (*grpc.Server, net.Listener) {
 
 func (m *Master) Shutdown() {
 	m.backgroundCancel()
-	m.ticker.Stop()
 	if m.started.Load() {
 		<-m.stopped
 	}
@@ -553,8 +563,15 @@ func (m *Master) reschedule() {
 	}
 }
 
+func (m *Master) taskPeriod() time.Duration {
+	return min(m.Config.Recommend.Collaborative.FitPeriod, m.Config.Recommend.Ranker.FitPeriod)
+}
+
 func (m *Master) RunTasksLoop() {
 	defer util.CheckPanic()
+	period := m.current().taskPeriod()
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
 	select {
 	case m.scheduled <- struct{}{}:
 	default:
@@ -563,19 +580,24 @@ func (m *Master) RunTasksLoop() {
 		select {
 		case <-m.backgroundContext.Done():
 			return
-		case <-m.ticker.C:
+		case <-ticker.C:
 		case <-m.scheduled:
 		}
 
 		if m.backgroundContext.Err() != nil {
 			return
 		}
+		current := m.current()
+		if next := current.taskPeriod(); next != period {
+			period = next
+			ticker.Reset(period)
+		}
 		// download dataset
 		ctx, cancel := context.WithCancel(m.backgroundContext)
 		m.cancelMu.Lock()
 		m.cancel = cancel
 		m.cancelMu.Unlock()
-		err := m.current().runLoadDatasetTask(ctx)
+		err := current.runLoadDatasetTask(ctx)
 		cancel()
 		if m.backgroundContext.Err() != nil {
 			return

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -58,6 +59,64 @@ func TestMasterShutdownDuringStartup(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("shutdown did not join startup and both listeners")
 	}
+}
+
+func TestConfigChangesDuringStartup(t *testing.T) {
+	log.SetTestLogger(t)
+	m := newMockMasterRPC(t)
+	defer m.metaStore.Close()
+	m.configPath = filepath.Join(t.TempDir(), "config.toml")
+	m.scheduled = make(chan struct{}, 1)
+	write := func(value string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(m.configPath, []byte(value), 0600))
+	}
+	write("[server]\ndefault_n = 10\n")
+	initial, err := os.Stat(m.configPath)
+	require.NoError(t, err)
+	m.Config, err = config.LoadConfig(m.configPath)
+	require.NoError(t, err)
+	m.WebService = new(restful.WebService)
+	m.handler = m.newHandler()
+	m.active.Store(&m.Master)
+	// No file event will arrive for the change that precedes registration.
+	write("[server]\ndefault_n = 321\n[recommend.ranker]\nfit_period = \"17m\"\n")
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() { m.watchConfigFile(ctx, initial) })
+	select {
+	case <-m.scheduled:
+	case <-time.After(5 * time.Second):
+		t.Error("startup edit did not schedule a refresh")
+	}
+	cancel()
+	wg.Wait()
+	active := m.current()
+	require.Equal(t, 321, active.Config.Server.DefaultN)
+	require.Equal(t, 17*time.Minute, active.taskPeriod())
+
+	// Do not publish a partial configuration, even if the server setting
+	// would be valid on its own. Keep secrets out of the diagnostic.
+	for _, section := range []string{
+		"[database.mysql]\nmax_idle_conns = 42",
+		"[blob.s3]\nsecret_access_key = 'test-credential'\n[blob]\nuri = 'other'",
+		"[master]\nmeta_timeout = '92s'",
+		"[master]\nssl_mode = true",
+		"[oidc]\nenable = true",
+		"[tracing]\nenable_tracing = true",
+		"[openai]\nembedding_rpm = 999",
+	} {
+		write("[server]\ndefault_n = 4\n" + section + "\n")
+		err = m.reloadConfigFromFile()
+		require.ErrorContains(t, err, "master restart")
+		require.NotContains(t, err.Error(), "test-credential")
+		require.Same(t, active, m.current())
+		require.Empty(t, m.scheduled)
+	}
+	require.NoError(t, os.Remove(m.configPath))
+	require.Error(t, m.reloadConfigFromFile())
+	require.Same(t, active, m.current(), "a missing file must not publish defaults")
+	require.Empty(t, m.scheduled)
 }
 
 func TestStoredOverrideIsValidatedBeforePublication(t *testing.T) {

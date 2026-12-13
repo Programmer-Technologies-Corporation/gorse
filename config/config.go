@@ -838,7 +838,8 @@ var bindings = []configBinding{
 	{"quota.max_categories_size", "GORSE_QUOTA_MAX_CATEGORIES_SIZE"},
 }
 
-// LoadConfig loads configuration from toml file.
+// LoadConfig applies defaults and environment overrides. An explicitly named
+// file is required so a missing mount cannot silently reset stores or API keys.
 func LoadConfig(path string) (*Config, error) {
 	viper.Reset()
 	viper.SetOptions(configViperOptions...)
@@ -853,21 +854,10 @@ func LoadConfig(path string) (*Config, error) {
 		}
 	}
 
-	// load config file if provided
 	if path != "" {
-		// check if file exist
-		if _, err := os.Stat(path); err != nil {
-			if os.IsNotExist(err) {
-				log.Logger().Warn("config file not found, use default config", zap.String("path", path))
-			} else {
-				return nil, errors.WithStack(err)
-			}
-		} else {
-			// load config file
-			viper.SetConfigFile(path)
-			if err := viper.ReadInConfig(); err != nil {
-				return nil, errors.WithStack(err)
-			}
+		viper.SetConfigFile(path)
+		if err := viper.ReadInConfig(); err != nil {
+			return nil, errors.WithStack(err)
 		}
 	} else {
 		log.Logger().Info("no config file provided, use defaults and environment variables")
