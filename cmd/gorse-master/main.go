@@ -15,12 +15,11 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"os/signal"
 
 	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/master"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -48,18 +47,7 @@ var masterCommand = &cobra.Command{
 		}
 		cachePath, _ := cmd.PersistentFlags().GetString("cache-path")
 		m := master.NewMaster(conf, cachePath, false, configPath)
-		// Stop master
-		done := make(chan struct{})
-		go func() {
-			sigint := make(chan os.Signal, 1)
-			signal.Notify(sigint, os.Interrupt)
-			<-sigint
-			m.Shutdown()
-			close(done)
-		}()
-		// Start master
-		m.Serve()
-		<-done
+		cluster.Serve(m)
 		log.Logger().Info("stop gorse master successfully")
 	},
 }

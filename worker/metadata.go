@@ -37,7 +37,7 @@ import (
 func (w *Worker) Sync() {
 	log.Logger().Info("start meta sync", zap.Duration("meta_timeout", w.Config.Master.MetaTimeout))
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), w.Config.Master.MetaTimeout)
+		ctx, cancel := context.WithTimeout(w.ctx, w.Config.Master.MetaTimeout)
 		meta, err := w.masterClient.GetMeta(ctx, &protocol.NodeInfo{
 			NodeType:      protocol.NodeType_Worker,
 			Uuid:          w.workerName,
@@ -45,6 +45,9 @@ func (w *Worker) Sync() {
 			Hostname:      lo.Must(os.Hostname()),
 		})
 		cancel()
+		if w.ctx.Err() != nil {
+			return
+		}
 		if err == nil {
 			err = w.applyMeta(meta)
 		}
@@ -56,7 +59,7 @@ func (w *Worker) Sync() {
 		}
 		select {
 		case <-time.After(w.Config.Master.MetaTimeout):
-		case <-w.done:
+		case <-w.ctx.Done():
 			return
 		}
 	}
@@ -154,9 +157,12 @@ func (w *Worker) startRun() *recommendationRun {
 func (w *Worker) Pull() {
 	for {
 		select {
-		case <-w.done:
+		case <-w.ctx.Done():
 			return
 		case <-w.syncedChan:
+		}
+		if w.ctx.Err() != nil {
+			return
 		}
 		if w.pullModels() {
 			w.scheduleRecommendation()

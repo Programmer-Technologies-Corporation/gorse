@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -28,6 +27,7 @@ import (
 	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/master"
 	"github.com/gorse-io/gorse/storage/data"
 	"github.com/klauspost/cpuid/v2"
@@ -92,18 +92,7 @@ var oneCommand = &cobra.Command{
 			setup(m, playground)
 		}
 
-		// Stop master
-		done := make(chan struct{})
-		go func() {
-			sigint := make(chan os.Signal, 1)
-			signal.Notify(sigint, os.Interrupt)
-			<-sigint
-			m.Shutdown()
-			close(done)
-		}()
-		// Start master
-		m.Serve()
-		<-done
+		cluster.Serve(m)
 		log.Logger().Info("stop gorse-in-one successfully")
 	},
 }

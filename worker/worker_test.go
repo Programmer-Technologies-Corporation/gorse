@@ -131,11 +131,11 @@ func (suite *WorkerTestSuite) TestPullUsers() {
 	// create nodes
 	nodes := []string{"a", "b", "c"}
 
-	users, err := suite.pullUsers(nodes, "b")
+	users, err := suite.pullUsers(ctx, nodes, "b")
 	suite.NoError(err)
 	suite.Equal([]data.User{{UserId: "1"}, {UserId: "3"}, {UserId: "6"}}, users)
 
-	_, err = suite.pullUsers(nodes, "d")
+	_, err = suite.pullUsers(ctx, nodes, "d")
 	suite.Error(err)
 }
 
@@ -817,17 +817,10 @@ func TestWorker_Sync(t *testing.T) {
 	address := <-master.addr
 	conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	assert.NoError(t, err)
-	serv := &Worker{
-		Pipeline: Pipeline{
-			Config:      config.GetDefaultConfig(),
-			CacheClient: new(cache.NoDatabase),
-			DataClient:  new(data.NoDatabase),
-		},
-		testMode:     true,
-		masterClient: protocol.NewMasterClient(conn),
-		syncedChan:   make(chan struct{}, 1),
-		ticker:       time.NewTicker(time.Minute),
-	}
+	serv := NewWorker("", 0, "", 0, 1, "", nil, time.Minute)
+	defer serv.Shutdown()
+	serv.testMode = true
+	serv.masterClient = protocol.NewMasterClient(conn)
 
 	serv.Sync()
 	assert.Equal(t, master.dataFilePath, serv.Config.Database.DataStore)

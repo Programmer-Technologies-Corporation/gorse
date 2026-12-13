@@ -16,6 +16,7 @@ package worker
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 	"github.com/gorse-io/gorse/logics"
 	"github.com/gorse-io/gorse/protocol"
 	"github.com/gorse-io/gorse/storage/blob"
+	"github.com/gorse-io/gorse/storage/data"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +39,46 @@ func newReloadWorker(t *testing.T) *Worker {
 	w := NewWorker("", 0, "", 0, 1, "", nil, time.Minute)
 	t.Cleanup(func() { w.Shutdown(); w.stores.Release() })
 	return w
+}
+
+type waitingUserStream struct {
+	data.Database
+	entered chan struct{}
+}
+
+func (s *waitingUserStream) GetUserStream(ctx context.Context, _ int) (chan []data.User, chan error) {
+	users, errs := make(chan []data.User), make(chan error, 1)
+	go func() {
+		close(s.entered)
+		<-ctx.Done()
+		errs <- ctx.Err()
+		close(errs)
+		close(users)
+	}()
+	return users, errs
+}
+
+func TestWorkerShutdownCancelsUserScan(t *testing.T) {
+	w := newReloadWorker(t)
+	require.NoError(t, w.applyMeta(&protocol.Meta{Me: "a", Workers: []string{"a"}, Config: marshal(t, config.GetDefaultConfig())}))
+	db := &waitingUserStream{entered: make(chan struct{})}
+	w.DataClient = db
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.run()
+	}()
+	select {
+	case <-db.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not start reading users")
+	}
+	w.Shutdown()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker shutdown left the user scan blocked")
+	}
 }
 
 func TestWorkerWaitsForInitialEmbeddingIndex(t *testing.T) {
