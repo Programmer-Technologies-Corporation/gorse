@@ -16,13 +16,12 @@ package main
 import (
 	"fmt"
 	_ "net/http/pprof"
-	"os"
-	"os/signal"
 	"time"
 
 	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/util"
+	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/worker"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -68,13 +67,7 @@ var workerCommand = &cobra.Command{
 		}
 		interval, _ := cmd.PersistentFlags().GetDuration("interval")
 		w := worker.NewWorker(masterHost, masterPort, httpHost, httpPort, workingJobs, cachePath, tlsConfig, interval)
-		go func() {
-			sigint := make(chan os.Signal, 1)
-			signal.Notify(sigint, os.Interrupt)
-			<-sigint
-			w.Shutdown()
-		}()
-		w.Serve()
+		cluster.Serve(w)
 		log.Logger().Info("stop gorse worker successfully")
 	},
 }

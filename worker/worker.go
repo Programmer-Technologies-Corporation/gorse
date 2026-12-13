@@ -90,8 +90,8 @@ type Worker struct {
 	ticker        *time.Ticker
 	syncedChan    chan struct{} // meta synced events
 	recommendChan chan struct{} // model or index ready
-	done          chan struct{}
-	shutdown      sync.Once
+	ctx           context.Context
+	cancel        context.CancelFunc
 	syncWait      sync.WaitGroup
 	httpServer    *http.Server
 }
@@ -107,6 +107,7 @@ func NewWorker(
 	tlsConfig *util.TLSConfig,
 	interval time.Duration,
 ) *Worker {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Worker{
 		Pipeline: Pipeline{
 			Config:       config.GetDefaultConfig(),
@@ -128,15 +129,14 @@ func NewWorker(
 		ticker:        time.NewTicker(interval),
 		syncedChan:    make(chan struct{}, 1),
 		recommendChan: make(chan struct{}, 1),
-		done:          make(chan struct{}),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 }
 
 func (w *Worker) Shutdown() {
-	w.shutdown.Do(func() {
-		close(w.done)
-		w.ticker.Stop()
-	})
+	w.cancel()
+	w.ticker.Stop()
 }
 
 func (w *Worker) close() {
@@ -172,6 +172,9 @@ func writeError(w http.ResponseWriter, error string, code int) {
 
 // Serve as a worker node.
 func (w *Worker) Serve() {
+	if w.ctx.Err() != nil {
+		return
+	}
 	var err error
 	if w.workerName, err = w.WorkerName(); err != nil {
 		log.Logger().Fatal("failed to get worker name", zap.Error(err))
@@ -214,7 +217,7 @@ func (w *Worker) Serve() {
 
 	for {
 		select {
-		case <-w.done:
+		case <-w.ctx.Done():
 			return
 		case tick := <-w.ticker.C:
 			if time.Since(tick) <= w.tickDuration {
@@ -232,13 +235,16 @@ func (w *Worker) run() {
 		return
 	}
 	defer job.stores.Release()
-	workingUsers, err := job.pullUsers(job.peers, job.me)
+	workingUsers, err := job.pullUsers(w.ctx, job.peers, job.me)
+	if w.ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		log.Logger().Error("failed to split users", zap.Error(err),
 			zap.String("me", job.me), zap.Strings("workers", job.peers))
 		return
 	}
-	job.Recommend(context.Background(), workingUsers, w.reportProgress)
+	job.Recommend(w.ctx, workingUsers, w.reportProgress)
 }
 
 // reportProgress runs on each tick and once after the final span ends. Bound
@@ -273,8 +279,7 @@ func (w *Worker) WorkerName() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func (w *Pipeline) pullUsers(peers []string, me string) ([]data.User, error) {
-	ctx := context.Background()
+func (w *Pipeline) pullUsers(ctx context.Context, peers []string, me string) ([]data.User, error) {
 	// locate me
 	if !lo.Contains(peers, me) {
 		return nil, errors.New("current node isn't in worker nodes")

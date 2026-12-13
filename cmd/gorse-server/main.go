@@ -15,12 +15,11 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"os/signal"
 
 	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/util"
+	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/server"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -67,19 +66,7 @@ var serverCommand = &cobra.Command{
 		}
 		s := server.NewServer(masterHost, masterPort, httpHost, httpPort, cachePath, tlsConfig)
 
-		// stop server
-		done := make(chan struct{})
-		go func() {
-			sigint := make(chan os.Signal, 1)
-			signal.Notify(sigint, os.Interrupt)
-			<-sigint
-			s.Shutdown()
-			close(done)
-		}()
-
-		// start server
-		s.Serve()
-		<-done
+		cluster.Serve(s)
 		log.Logger().Info("stop gorse server successfully")
 	},
 }
