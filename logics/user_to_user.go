@@ -48,6 +48,9 @@ type UserToUser interface {
 }
 
 func QueryUserToUser(ctx context.Context, vectorClient vectors.Database, userToUserConfig config.UserToUserConfig, userId string, n int) ([]cache.Score, error) {
+	if n <= 0 {
+		return nil, nil
+	}
 	collection := vectors.UserToUserCollection(userToUserConfig.Name)
 	queries, err := vectorClient.GetVectors(ctx, collection, []string{userId})
 	if err != nil {
@@ -60,22 +63,14 @@ func QueryUserToUser(ctx context.Context, vectorClient vectors.Database, userToU
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	distance := vectors.Dot
-	if userToUserConfig.Type == "embedding" {
-		distance = vectors.Euclidean
-	}
-	scoreScale := 1.0
-	if userToUserConfig.Type == "auto" {
-		scoreScale = .5
-	}
 	scores := make([]cache.Score, 0, min(n, len(neighbors)))
 	for _, neighbor := range neighbors {
-		if neighbor.Id == userId || distance == vectors.Dot && neighbor.Score <= 0 {
+		if neighbor.Id == userId {
 			continue
 		}
-		score := float64(neighbor.Score) * scoreScale
-		if distance == vectors.Euclidean {
-			score = 1 / (1 - score)
+		score := similarityScore(userToUserConfig.Type, neighbor.Score)
+		if score <= 0 {
+			continue
 		}
 		scores = append(scores, cache.Score{Id: neighbor.Id, Score: score})
 		if len(scores) == n {

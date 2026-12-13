@@ -126,9 +126,13 @@ func TestHNSWRefreshPreservesResultsAndGauges(t *testing.T) {
 			require.Equal(t, batch[:1], stored)
 			checkGauges()
 
-			// A mixed batch must still publish gauges after a real replacement.
+			// A master rerun at the same scan timestamp must still replace
+			// changed values and publish gauges after a mixed batch.
 			batch[1].Values = []float32{3, 1}
 			require.NoError(t, db.AddVectors(ctx, name, batch))
+			stored, err = db.GetVectors(ctx, name, []string{"b"})
+			require.NoError(t, err)
+			require.Equal(t, batch[1:], stored)
 			checkGauges()
 			batch[0].IsHidden = true
 			require.NoError(t, db.AddVectors(ctx, name, batch[:1]))

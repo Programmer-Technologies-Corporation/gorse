@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -145,6 +146,71 @@ func TestIndexItemVector(t *testing.T) {
 	count, err := vectorClient.CountVectors(ctx, vectors.ItemToItemCollection("neighbors"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
+}
+
+func TestEmbeddingNeighborWeights(t *testing.T) {
+	ctx := t.Context()
+	_, db := newIncrementalFixture(t)
+	store := openHNSWStore(t)
+	defer store.Close()
+	cfg := config.ItemToItemConfig{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}
+	collection := vectors.ItemToItemCollection(cfg.Name)
+	now := time.Now()
+	seed := data.Item{ItemId: "seed", Labels: map[string]any{"embedding": []float32{1, 0}}}
+	require.NoError(t, db.BatchInsertItems(ctx, []data.Item{seed}))
+	require.NoError(t, store.AddCollection(ctx, collection, 2, vectors.Euclidean, vectors.VectorConfig{}))
+	require.NoError(t, store.AddVectors(ctx, collection, []vectors.Vector{
+		{Id: "same", Values: []float32{1, 0}, Timestamp: now},
+		{Id: "orthogonal", Values: []float32{0, 1}, Timestamp: now},
+		{Id: "opposite", Values: []float32{-1, 0}, Timestamp: now},
+	}))
+	fallback, used, err := QueryItemToItemWithFallback(ctx, store, db, cfg, seed.ItemId, nil, 3, true)
+	require.NoError(t, err)
+	require.True(t, used)
+	require.Len(t, fallback, 3)
+	for i, id := range []string{"same", "orthogonal", "opposite"} {
+		require.Equal(t, id, fallback[i].Id)
+		require.Equal(t, []float64{1, 1.0 / 3, 1.0 / 5}[i], fallback[i].Score)
+	}
+	indexed, err := IndexItemVector(ctx, store, cfg, vectors.VectorConfig{}, &seed, now)
+	require.NoError(t, err)
+	require.True(t, indexed)
+	scores, used, err := QueryItemToItemWithFallback(ctx, store, nil, cfg, seed.ItemId, nil, 3, true)
+	require.NoError(t, err)
+	require.False(t, used)
+	require.Equal(t, fallback, scores)
+	for _, raw := range []float32{1, float32(math.NaN()), float32(math.Inf(-1)), float32(math.Inf(1))} {
+		require.Zero(t, similarityScore("embedding", raw))
+	}
+}
+
+func TestEmbeddingMetricRebuiltOnlyByMaster(t *testing.T) {
+	ctx := t.Context()
+	store := openHNSWStore(t)
+	defer store.Close()
+	cfg := config.ItemToItemConfig{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}
+	collection := vectors.ItemToItemCollection(cfg.Name)
+	now := time.Now()
+	require.NoError(t, store.AddCollection(ctx, collection, 2, vectors.Cosine, vectors.VectorConfig{}))
+	require.NoError(t, store.AddVectors(ctx, collection, []vectors.Vector{{Id: "original", Values: []float32{1, 0}, Timestamp: now}}))
+	seed := data.Item{ItemId: "seed", Labels: map[string]any{"embedding": []float32{1, 0}}}
+	indexed, err := IndexItemVector(ctx, store, cfg, vectors.VectorConfig{}, &seed, now)
+	require.ErrorContains(t, err, "Euclidean")
+	require.False(t, indexed)
+	original, err := store.GetVectors(ctx, collection, []string{"original"})
+	require.NoError(t, err)
+	require.Len(t, original, 1)
+	writer, err := NewItemToItem(cfg, now, &ItemToItemOptions{Context: ctx, VectorClient: store})
+	require.NoError(t, err)
+	require.NoError(t, writer.Add(&seed, nil))
+	require.NoError(t, writer.Clean())
+	info, err := store.DescribeCollection(ctx, collection)
+	require.NoError(t, err)
+	require.Equal(t, vectors.Euclidean, info.Distance)
+	stored, err := store.GetVectors(ctx, collection, []string{"original", "seed"})
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.Equal(t, "seed", stored[0].Id)
 }
 
 func TestQueryItemToItemWithFallback(t *testing.T) {

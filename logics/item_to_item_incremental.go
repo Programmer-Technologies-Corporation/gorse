@@ -128,7 +128,10 @@ func IndexItemVector(
 }
 
 func ensureDenseCollection(ctx context.Context, client vectors.Database, collection string, dimension int, vectorConfig vectors.VectorConfig) error {
-	checkDimension := func(info *vectors.CollectionInfo) error {
+	checkCollection := func(info *vectors.CollectionInfo) error {
+		if info.Distance != vectors.Euclidean {
+			return errors.Errorf("collection %s must use Euclidean distance for embedding neighbors", collection)
+		}
 		if info.Dimension != dimension {
 			return errors.Wrapf(ErrEmbeddingDimensionMismatch,
 				"collection %s expects %d dimensions, got %d", collection, info.Dimension, dimension)
@@ -137,7 +140,7 @@ func ensureDenseCollection(ctx context.Context, client vectors.Database, collect
 	}
 	info, err := client.DescribeCollection(ctx, collection)
 	if err == nil {
-		return checkDimension(info)
+		return checkCollection(info)
 	}
 	if !errors.Is(err, storage.ErrNotFound) {
 		return errors.WithStack(err)
@@ -145,7 +148,7 @@ func ensureDenseCollection(ctx context.Context, client vectors.Database, collect
 	if err = client.AddCollection(ctx, collection, dimension, vectors.Euclidean, vectorConfig); err != nil {
 		// A concurrent writer may have created the collection first.
 		if info, describeErr := client.DescribeCollection(ctx, collection); describeErr == nil {
-			return checkDimension(info)
+			return checkCollection(info)
 		}
 		return errors.WithStack(err)
 	}

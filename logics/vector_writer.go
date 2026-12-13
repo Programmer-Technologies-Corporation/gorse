@@ -35,6 +35,27 @@ const (
 	maxSparseVectorNNZ               = 1024
 )
 
+// Dense stores return negative squared Euclidean distance. Keep the same
+// positive weight for item and user candidates, including unindexed sources.
+// Ignore invalid scores before they can corrupt a sum or a top-k heap.
+func similarityScore(kind string, raw float32) float64 {
+	score := float64(raw)
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		return 0
+	}
+	switch kind {
+	case "embedding":
+		if score > 0 {
+			return 0
+		}
+		return 1 / (1 - score)
+	case "auto":
+		return score * .5
+	default:
+		return score
+	}
+}
+
 // VectorWriter owns collection validation and batched vector writes
 // for item-to-item and user-to-user recommenders.
 type VectorWriter struct {
