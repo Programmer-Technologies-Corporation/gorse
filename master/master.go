@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,7 +85,8 @@ type Master struct {
 	protocol.UnimplementedMasterServer
 	server.RestServer
 	*masterState
-	handler http.Handler
+	handler                http.Handler
+	initialItemRefreshDone atomic.Bool
 }
 
 // A reload replaces the routes and config together. Models, clients, task
@@ -234,6 +236,9 @@ func (m *Master) publishConfig(cfg *config.Config) {
 	}
 	next := &Master{RestServer: live.RestServer, masterState: m.masterState}
 	next.Config = cfg
+	if slices.Equal(live.Config.Recommend.ItemToItem, cfg.Recommend.ItemToItem) {
+		next.initialItemRefreshDone.Store(live.initialItemRefreshDone.Load())
+	}
 	next.WebService = new(restful.WebService)
 	next.handler = next.newHandler()
 	m.active.Store(next)

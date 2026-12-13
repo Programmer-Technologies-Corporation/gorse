@@ -69,6 +69,8 @@ message Meta {
   string me = 5;
   repeated string servers = 6;
   repeated string workers = 7;
+  // Defer offline ranking while the master initializes a required embedding index.
+  bool item_index_building = 8;
 }
 
 message Fragment { bytes data = 1; }

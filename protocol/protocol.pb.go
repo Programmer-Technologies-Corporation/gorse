@@ -361,8 +361,10 @@ type Meta struct {
 	Me                            string                 `protobuf:"bytes,5,opt,name=me,proto3" json:"me,omitempty"`
 	Servers                       []string               `protobuf:"bytes,6,rep,name=servers,proto3" json:"servers,omitempty"`
 	Workers                       []string               `protobuf:"bytes,7,rep,name=workers,proto3" json:"workers,omitempty"`
-	unknownFields                 protoimpl.UnknownFields
-	sizeCache                     protoimpl.SizeCache
+	// Defer offline ranking while the master initializes a required embedding index.
+	ItemIndexBuilding bool `protobuf:"varint,8,opt,name=item_index_building,json=itemIndexBuilding,proto3" json:"item_index_building,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Meta) Reset() {
@@ -435,6 +437,13 @@ func (x *Meta) GetWorkers() []string {
 		return x.Workers
 	}
 	return nil
+}
+
+func (x *Meta) GetItemIndexBuilding() bool {
+	if x != nil {
+		return x.ItemIndexBuilding
+	}
+	return false
 }
 
 type Fragment struct {
@@ -1174,14 +1183,15 @@ const file_protocol_proto_rawDesc = "" +
 	"\ttimestamp\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12\x18\n" +
 	"\acomment\x18\a \x01(\tR\acomment\x124\n" +
 	"\aupdated\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\aupdated\x12\x16\n" +
-	"\x06labels\x18\t \x01(\fR\x06labels\"\xe9\x01\n" +
+	"\x06labels\x18\t \x01(\fR\x06labels\"\x99\x02\n" +
 	"\x04Meta\x12\x16\n" +
 	"\x06config\x18\x01 \x01(\tR\x06config\x12G\n" +
 	" collaborative_filtering_model_id\x18\x03 \x01(\x03R\x1dcollaborativeFilteringModelId\x12<\n" +
 	"\x1bclick_through_rate_model_id\x18\x04 \x01(\x03R\x17clickThroughRateModelId\x12\x0e\n" +
 	"\x02me\x18\x05 \x01(\tR\x02me\x12\x18\n" +
 	"\aservers\x18\x06 \x03(\tR\aservers\x12\x18\n" +
-	"\aworkers\x18\a \x03(\tR\aworkers\"\x1e\n" +
+	"\aworkers\x18\a \x03(\tR\aworkers\x12.\n" +
+	"\x13item_index_building\x18\b \x01(\bR\x11itemIndexBuilding\"\x1e\n" +
 	"\bFragment\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\"\x92\x01\n" +
 	"\bNodeInfo\x12/\n" +
