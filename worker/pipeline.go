@@ -99,11 +99,15 @@ func (p *Pipeline) UpdateMatrixFactorization(
 	if _, err := p.VectorClient.DescribeCollection(ctx, vectors.CollaborativeFilteringCollection(id)); err != nil {
 		return errors.WithStack(err)
 	}
+	p.setMatrixFactorization(id, users)
+	return nil
+}
+
+func (p *Pipeline) setMatrixFactorization(id int64, users *logics.MatrixFactorizationUsers) {
 	p.MatrixFactorizationMutex.Lock()
 	p.MatrixFactorizationUsers = users
 	p.MatrixFactorizationId = id
 	p.MatrixFactorizationMutex.Unlock()
-	return nil
 }
 
 func (p *Pipeline) GetMatrixFactorizationId() int64 {

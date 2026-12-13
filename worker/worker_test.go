@@ -830,10 +830,10 @@ func TestWorker_Sync(t *testing.T) {
 	}
 
 	serv.Sync()
-	assert.Equal(t, master.dataFilePath, serv.dataPath)
-	assert.Equal(t, master.cacheFilePath, serv.cachePath)
-	assert.NoError(t, serv.DataClient.Close())
-	assert.NoError(t, serv.CacheClient.Close())
+	assert.Equal(t, master.dataFilePath, serv.Config.Database.DataStore)
+	assert.Equal(t, master.cacheFilePath, serv.Config.Database.CacheStore)
+	serv.stores.Release()
+	assert.NoError(t, conn.Close())
 	assert.Equal(t, int64(1), serv.latestClickThroughRateModelId)
 	assert.Equal(t, int64(2), serv.latestCollaborativeFilteringModelId)
 	assert.Zero(t, serv.clickThroughRateModelId)
