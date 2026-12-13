@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,7 +83,6 @@ type DatasetSnapshot struct {
 type Master struct {
 	protocol.UnimplementedMasterServer
 	server.RestServer
-	grpcServer *grpc.Server
 
 	tracer         *monitor.Monitor
 	remoteProgress sync.Map
@@ -126,7 +126,9 @@ type Master struct {
 	// events
 	ticker              *time.Ticker
 	scheduled           chan struct{}
+	cancelMu            sync.Mutex
 	cancel              context.CancelFunc
+	stopped             chan struct{}
 	backgroundContext   context.Context
 	backgroundCancel    context.CancelFunc
 	backgroundWaitGroup sync.WaitGroup
@@ -174,7 +176,7 @@ func NewMaster(cfg *config.Config, cacheFolder string, standalone bool, configPa
 		},
 		ticker:            time.NewTicker(duration),
 		scheduled:         make(chan struct{}, 1),
-		cancel:            func() {},
+		stopped:           make(chan struct{}),
 		backgroundContext: backgroundContext,
 		backgroundCancel:  backgroundCancel,
 	}
@@ -292,6 +294,7 @@ func (m *Master) watchConfigFile(ctx context.Context) {
 
 // Serve starts the master node.
 func (m *Master) Serve() {
+	defer close(m.stopped)
 	// connect blob store
 	var err error
 	if !strings.Contains(m.Config.Blob.URI, "://") {
@@ -379,53 +382,8 @@ func (m *Master) Serve() {
 		}
 	}
 
-	m.backgroundWaitGroup.Go(func() {
-		m.watchConfigFile(m.backgroundContext)
-	})
-	m.backgroundWaitGroup.Go(func() {
-		m.RunTasksLoop()
-	})
-
-	// start rpc server
-	go func() {
-		log.Logger().Info("start rpc server",
-			zap.String("host", m.Config.Master.Host),
-			zap.Int("port", m.Config.Master.Port),
-			zap.Bool("ssl_mode", m.Config.Master.SSLMode),
-			zap.String("ssl_ca", m.Config.Master.SSLCA),
-			zap.String("ssl_cert", m.Config.Master.SSLCert),
-			zap.String("ssl_key", m.Config.Master.SSLKey))
-		opts := []grpc.ServerOption{grpc.MaxSendMsgSize(math.MaxInt)}
-		if m.Config.Master.SSLMode {
-			c, err := util.NewServerCreds(&util.TLSConfig{
-				SSLCA:   m.Config.Master.SSLCA,
-				SSLCert: m.Config.Master.SSLCert,
-				SSLKey:  m.Config.Master.SSLKey,
-			})
-			if err != nil {
-				log.Logger().Fatal("failed to load server TLS", zap.Error(err))
-			}
-			opts = append(opts, grpc.Creds(c))
-		}
-		lis, err := net.Listen("tcp", fmt.Sprintf("%s:%d", m.Config.Master.Host, m.Config.Master.Port))
-		if err != nil {
-			log.Logger().Fatal("failed to listen", zap.Error(err))
-		}
-		m.grpcServer = grpc.NewServer(opts...)
-		protocol.RegisterMasterServer(m.grpcServer, m)
-		protocol.RegisterCacheStoreServer(m.grpcServer, cache.NewProxyServer(m.CacheClient))
-		protocol.RegisterDataStoreServer(m.grpcServer, data.NewProxyServer(m.DataClient))
-		protocol.RegisterVectorStoreServer(m.grpcServer, vectors.NewProxyServer(m.VectorClient))
-		if m.blobServer != nil {
-			protocol.RegisterBlobStoreServer(m.grpcServer, m.blobServer)
-		}
-		if err = m.grpcServer.Serve(lis); err != nil {
-			log.Logger().Fatal("failed to start rpc server", zap.Error(err))
-		}
-	}()
-
 	if m.Config.OIDC.Enable {
-		provider, err := oidc.NewProvider(context.Background(), m.Config.OIDC.Issuer)
+		provider, err := oidc.NewProvider(m.backgroundContext, m.Config.OIDC.Issuer)
 		if err != nil {
 			log.Logger().Error("failed to create oidc provider", zap.Error(err))
 		} else {
@@ -442,20 +400,31 @@ func (m *Master) Serve() {
 		}
 	}
 
-	// start http server
-	m.StartHttpServer()
-}
+	// Finish initializing both servers before starting listeners or the
+	// config watcher. Serve owns shutdown, including early interrupts.
+	httpServer := m.newHTTPServer()
+	rpcServer, lis := m.newRPCServer()
+	m.backgroundWaitGroup.Go(func() {
+		if err := rpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			log.Logger().Fatal("failed to start rpc server", zap.Error(err))
+		}
+	})
+	m.backgroundWaitGroup.Go(func() {
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Logger().Fatal("failed to start http server", zap.Error(err))
+		}
+	})
+	m.backgroundWaitGroup.Go(func() { m.watchConfigFile(m.backgroundContext) })
+	m.backgroundWaitGroup.Go(m.RunTasksLoop)
 
-func (m *Master) Shutdown() {
-	// stop http server
-	err := m.HttpServer.Shutdown(context.TODO())
-	if err != nil {
+	<-m.backgroundContext.Done()
+	if err := httpServer.Shutdown(context.Background()); err != nil {
 		log.Logger().Error("failed to shutdown http server", zap.Error(err))
 	}
-	// stop grpc server
-	m.grpcServer.GracefulStop()
-	// stop background tasks before closing databases
-	m.backgroundCancel()
+	rpcServer.GracefulStop()
+	if m.tokenCache != nil {
+		m.tokenCache.Stop()
+	}
 	m.ticker.Stop()
 	m.backgroundWaitGroup.Wait()
 	// close databases
@@ -473,6 +442,59 @@ func (m *Master) Shutdown() {
 	}
 }
 
+func (m *Master) newRPCServer() (*grpc.Server, net.Listener) {
+	log.Logger().Info("start rpc server",
+		zap.String("host", m.Config.Master.Host),
+		zap.Int("port", m.Config.Master.Port),
+		zap.Bool("ssl_mode", m.Config.Master.SSLMode),
+		zap.String("ssl_ca", m.Config.Master.SSLCA),
+		zap.String("ssl_cert", m.Config.Master.SSLCert),
+		zap.String("ssl_key", m.Config.Master.SSLKey))
+	opts := []grpc.ServerOption{grpc.MaxSendMsgSize(math.MaxInt)}
+	if m.Config.Master.SSLMode {
+		c, err := util.NewServerCreds(&util.TLSConfig{
+			SSLCA:   m.Config.Master.SSLCA,
+			SSLCert: m.Config.Master.SSLCert,
+			SSLKey:  m.Config.Master.SSLKey,
+		})
+		if err != nil {
+			log.Logger().Fatal("failed to load server TLS", zap.Error(err))
+		}
+		opts = append(opts, grpc.Creds(c))
+	}
+	lis, err := net.Listen("tcp", fmt.Sprintf("%s:%d", m.Config.Master.Host, m.Config.Master.Port))
+	if err != nil {
+		log.Logger().Fatal("failed to listen", zap.Error(err))
+	}
+	rpcServer := grpc.NewServer(opts...)
+	protocol.RegisterMasterServer(rpcServer, m)
+	protocol.RegisterCacheStoreServer(rpcServer, cache.NewProxyServer(m.CacheClient))
+	protocol.RegisterDataStoreServer(rpcServer, data.NewProxyServer(m.DataClient))
+	protocol.RegisterVectorStoreServer(rpcServer, vectors.NewProxyServer(m.VectorClient))
+	if m.blobServer != nil {
+		protocol.RegisterBlobStoreServer(rpcServer, m.blobServer)
+	}
+	return rpcServer, lis
+}
+
+func (m *Master) Shutdown() {
+	m.backgroundCancel()
+	<-m.stopped
+}
+
+// Imports and dashboard changes replace pending work with one fresh cycle.
+func (m *Master) reschedule() {
+	m.cancelMu.Lock()
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.cancelMu.Unlock()
+	select {
+	case m.scheduled <- struct{}{}:
+	default:
+	}
+}
+
 func (m *Master) RunTasksLoop() {
 	defer util.CheckPanic()
 	select {
@@ -487,11 +509,16 @@ func (m *Master) RunTasksLoop() {
 		case <-m.scheduled:
 		}
 
+		if m.backgroundContext.Err() != nil {
+			return
+		}
 		// download dataset
-		var ctx context.Context
-		ctx, m.cancel = context.WithCancel(m.backgroundContext)
+		ctx, cancel := context.WithCancel(m.backgroundContext)
+		m.cancelMu.Lock()
+		m.cancel = cancel
+		m.cancelMu.Unlock()
 		err := m.runLoadDatasetTask(ctx)
-		m.cancel()
+		cancel()
 		if m.backgroundContext.Err() != nil {
 			return
 		}
