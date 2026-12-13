@@ -1144,7 +1144,8 @@ func (s *RestServer) sessionRecommend(request *restful.Request, response *restfu
 	// collect candidates
 	candidates := make(map[string]float64)
 	usedFeedbackCount := 0
-	for similarItems, err := range logics.QueryFeedbackNeighbors(ctx, s.VectorClient, s.DataClient, itemToItemConfig, userFeedback, nil, s.Config.Recommend.CacheSize, s.Config.VideoHub.IncrementalItemToItem) {
+	fallback := logics.NewEmbeddingFallback(s.DataClient, s.Config.VideoHub)
+	for similarItems, err := range logics.QueryFeedbackNeighbors(ctx, s.VectorClient, itemToItemConfig, userFeedback, nil, s.Config.Recommend.CacheSize, fallback) {
 		if err != nil {
 			BadRequest(response, err)
 			return

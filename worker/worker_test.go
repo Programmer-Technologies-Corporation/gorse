@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -306,6 +307,82 @@ func (suite *WorkerTestSuite) TestRecommendItemToItem() {
 		{Id: "28", Score: 3, Categories: []string{"*"}, Timestamp: recommendTime},
 		{Id: "26", Score: 1, Categories: []string{"*"}, Timestamp: recommendTime},
 	}, recommends)
+}
+
+type countedSourceReads struct {
+	data.Database
+	mu    sync.Mutex
+	reads map[string]int
+}
+
+func (s *countedSourceReads) BatchGetItems(ctx context.Context, ids []string, opts data.GetOptions) ([]data.Item, error) {
+	s.mu.Lock()
+	for _, id := range ids {
+		s.reads[id]++
+	}
+	s.mu.Unlock()
+	return s.Database.BatchGetItems(ctx, ids, opts)
+}
+
+func (suite *WorkerTestSuite) TestSharedEmbeddingFallback() {
+	t := suite.T()
+	ctx := t.Context()
+	cfg := suite.Config
+	cfg.VideoHub = config.VideoHubConfig{IncrementalItemToItem: true, EmbeddingDimensions: 2}
+	cfg.Recommend.Ranker.Recommenders = []string{"item-to-item/related"}
+	cfg.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}}
+	cfg.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{{FeedbackType: "like"}}
+	store, err := vectors.Open(fmt.Sprintf("hnsw://%s/vectors", t.TempDir()), "")
+	require.NoError(t, err)
+	require.NoError(t, store.Init())
+	defer store.Close()
+	name := vectors.ItemToItemCollection("related")
+	require.NoError(t, store.AddCollection(ctx, name, 2, vectors.Euclidean, vectors.VectorConfig{}))
+	require.NoError(t, store.AddVectors(ctx, name, []vectors.Vector{
+		{Id: "candidate", Values: []float32{1, 0}},
+		{Id: "indexed", Values: []float32{0, 1}},
+	}))
+	db := &countedSourceReads{Database: suite.DataClient, reads: make(map[string]int)}
+	require.NoError(t, db.BatchInsertItems(ctx, []data.Item{
+		{ItemId: "candidate"}, {ItemId: "indexed"}, {ItemId: "pending"},
+		{ItemId: "bad", Labels: map[string]any{"embedding": []float32{1}}},
+		{ItemId: "new", Labels: map[string]any{"embedding": []float32{1, 0}}},
+	}))
+	users := make([]data.User, 32)
+	var feedback []data.Feedback
+	for i := range users {
+		users[i].UserId = strconv.Itoa(i)
+		for _, id := range []string{"indexed", "new", "bad", "pending"} {
+			feedback = append(feedback, data.Feedback{FeedbackKey: data.FeedbackKey{
+				UserId: users[i].UserId, ItemId: id, FeedbackType: "like",
+			}})
+		}
+	}
+	require.NoError(t, db.BatchInsertFeedback(ctx, feedback, true, false, false))
+	pipeline := Pipeline{
+		Config: cfg, Jobs: 8, Tracer: suite.Tracer, DataClient: db,
+		CacheClient: suite.CacheClient, VectorClient: store,
+	}
+	for run := 1; run <= 2; run++ {
+		if run == 2 {
+			require.NoError(t, suite.CacheClient.Purge())
+			require.NoError(t, db.BatchInsertItems(ctx, []data.Item{
+				{ItemId: "pending", Labels: map[string]any{"embedding": []float32{1, 0}}},
+			}))
+		}
+		pipeline.Recommend(ctx, users, nil)
+		require.Zero(t, db.reads["indexed"])
+		for _, id := range []string{"new", "bad", "pending"} {
+			require.Equal(t, run, db.reads[id], id)
+		}
+		for _, user := range users {
+			results, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, user.UserId, nil, 0, 3)
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, "candidate", results[0].Id)
+			require.InDelta(t, float64(run)+1.0/3, results[0].Score, 1e-6)
+		}
+	}
 }
 
 func (suite *WorkerTestSuite) TestRecommendUserToUser() {
