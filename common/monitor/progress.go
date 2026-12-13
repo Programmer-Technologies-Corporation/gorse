@@ -76,6 +76,7 @@ func (t *Monitor) List() []Progress {
 }
 
 type Span struct {
+	mu       sync.Mutex
 	name     string
 	status   Status
 	total    int
@@ -87,10 +88,14 @@ type Span struct {
 }
 
 func (s *Span) Add(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.count = min(s.count+n, s.total)
 }
 
 func (s *Span) End() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.status == StatusRunning {
 		s.status = StatusComplete
 		s.count = s.total
@@ -99,29 +104,41 @@ func (s *Span) End() {
 }
 
 func (s *Span) Fail(err error) {
+	message := err.Error()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.status = StatusFailed
-	s.err = err.Error()
+	s.err = message
 }
 
 func (s *Span) Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.count
 }
 
 func (s *Span) Progress() Progress {
 	// find running children
 	var children []Progress
+	var childError string
 	s.children.Range(func(key, value any) bool {
 		child := value.(*Span)
 		progress := child.Progress()
 		if progress.Status == StatusRunning {
 			children = append(children, progress)
 		}
-		if s.err == "" && progress.Error != "" {
-			s.err = progress.Error
-			s.status = StatusFailed
+		if childError == "" {
+			childError = progress.Error
 		}
 		return true
 	})
+	// Never hold a parent's lock while collecting progress from its children.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err == "" && childError != "" {
+		s.err = childError
+		s.status = StatusFailed
+	}
 	// leaf node
 	if len(children) == 0 {
 		return Progress{
