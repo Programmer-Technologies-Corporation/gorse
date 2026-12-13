@@ -27,3 +27,14 @@ func TestInitChatCompletionLimiters(t *testing.T) {
 	assert.Equal(t, time.Duration(0), ChatCompletionTokensLimiter.Take(2))
 	assert.InDelta(t, 2*time.Second, ChatCompletionTokensLimiter.Take(5), float64(time.Millisecond))
 }
+
+func TestSmallPerMinuteLimits(t *testing.T) {
+	InitEmbeddingLimiters(30, 15)
+	assert.Zero(t, EmbeddingRequestsLimiter.Take(1))
+	assert.InDelta(t, 2*time.Second, EmbeddingRequestsLimiter.Take(1), float64(50*time.Millisecond))
+	assert.InDelta(t, 4*time.Second, EmbeddingTokensLimiter.Take(2), float64(50*time.Millisecond))
+	InitEmbeddingLimiters(0, 0)
+	assert.Zero(t, EmbeddingRequestsLimiter.Take(100))
+	assert.Zero(t, EmbeddingTokensLimiter.Take(100))
+	assert.Zero(t, EmbeddingBackoff)
+}
