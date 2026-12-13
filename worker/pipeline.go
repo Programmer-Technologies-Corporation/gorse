@@ -129,34 +129,35 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 		zap.Int("n_jobs", p.Jobs),
 		zap.Int("cache_size", p.Config.Recommend.CacheSize))
 
-	// progress tracker
-	completed := make(chan struct{}, 1000)
+	// A slow progress RPC must never prevent user jobs from finishing.
+	var completed atomic.Int64
+	done := make(chan struct{})
 	var wg sync.WaitGroup
 	_, span := p.Tracer.Start(ctx, "Generate recommendation", len(users))
-
+	ticker := time.NewTicker(10 * time.Second)
 	wg.Go(func() {
-		defer util.CheckPanic()
-		completedCount, previousCount := 0, 0
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
+		previousCount := 0
+		report := func(final bool) {
+			defer util.CheckPanic()
+			count := int(completed.Load())
+			throughput := count - previousCount
+			previousCount = count
+			if final {
+				span.End()
+			} else {
+				span.Add(throughput)
+			}
+			if progress != nil {
+				progress(count, throughput)
+			}
+		}
 		for {
 			select {
-			case _, ok := <-completed:
-				if !ok {
-					span.End()
-					if progress != nil {
-						progress(completedCount, completedCount-previousCount)
-					}
-					return
-				}
-				completedCount++
+			case <-done:
+				report(true)
+				return
 			case <-ticker.C:
-				throughput := completedCount - previousCount
-				span.Add(throughput)
-				if progress != nil {
-					progress(completedCount, completedCount-previousCount)
-				}
-				previousCount = completedCount
+				report(false)
 			}
 		}
 	})
@@ -174,9 +175,7 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 
 	defer MemoryInuseBytesVec.WithLabelValues("user_feedback_cache").Set(0)
 	if err := parallel.Detachable(ctx, len(users), p.Jobs, p.Config.OpenAI.ChatCompletionRPM, func(pCtx *parallel.Context, jobId int) {
-		defer func() {
-			completed <- struct{}{}
-		}()
+		defer completed.Inc()
 		user := users[jobId]
 		userId := user.UserId
 		defer recoverUserJob(userId)
@@ -319,7 +318,8 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 	}); err != nil {
 		log.Logger().Error("recommendation was cancelled", zap.Error(err))
 	}
-	close(completed)
+	ticker.Stop()
+	close(done)
 	wg.Wait()
 	log.Logger().Info("complete ranking recommendation",
 		zap.String("used_time", time.Since(startTime).String()))
