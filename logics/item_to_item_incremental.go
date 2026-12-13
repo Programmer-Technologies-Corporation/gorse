@@ -192,7 +192,7 @@ func QueryItemToItemWithFallback(ctx context.Context, client vectors.Database, d
 // QueryFeedbackNeighbors yields neighbors in feedback order. Bound the amount
 // of data read ahead for session requests that stop at the context limit.
 // Multiple positive signals on an item still contribute independently.
-func QueryFeedbackNeighbors(ctx context.Context, client vectors.Database, dataClient data.Database, cfg config.ItemToItemConfig, feedback []data.Feedback, categories []string, n int, fallback bool) iter.Seq2[[]cache.Score, error] {
+func QueryFeedbackNeighbors(ctx context.Context, client vectors.Database, cfg config.ItemToItemConfig, feedback []data.Feedback, categories []string, n int, fallback EmbeddingFallback) iter.Seq2[[]cache.Score, error] {
 	return func(yield func([]cache.Score, error) bool) {
 		for batch := range slices.Chunk(feedback, 64) {
 			if err := ctx.Err(); err != nil {
@@ -220,8 +220,8 @@ func QueryFeedbackNeighbors(ctx context.Context, client vectors.Database, dataCl
 				queries[v.Id] = v
 			}
 			var stored map[string][]uint16
-			if fallback && cfg.Type == "embedding" && len(queries) < len(ids) {
-				stored = missingItemEmbeddings(ctx, dataClient, cfg, ids, queries)
+			if fallback.client != nil && cfg.Type == "embedding" && len(queries) < len(ids) {
+				stored = fallback.missing(ctx, cfg, ids, queries)
 			}
 			repeated := make(map[string][]cache.Score)
 			for _, f := range batch {
@@ -260,14 +260,105 @@ func QueryFeedbackNeighbors(ctx context.Context, client vectors.Database, dataCl
 	}
 }
 
-func missingItemEmbeddings(ctx context.Context, client data.Database, cfg config.ItemToItemConfig, ids []string, indexed map[string]vectors.Vector) map[string][]uint16 {
+// EmbeddingFallback only loads sources missing from the index. Online requests
+// read directly. A worker shares one cache across the users of a single run.
+type EmbeddingFallback struct {
+	client     data.Database
+	dimensions int
+	Cache      *EmbeddingCache
+}
+
+func NewEmbeddingFallback(client data.Database, cfg config.VideoHubConfig) EmbeddingFallback {
+	if !cfg.IncrementalItemToItem {
+		return EmbeddingFallback{}
+	}
+	return EmbeddingFallback{client: client, dimensions: cfg.EmbeddingDimensions}
+}
+
+// EmbeddingCache retains just the FP16 embedding or a negative lookup, never
+// the item's other labels. Its zero value is ready to use for one worker run.
+type EmbeddingCache struct {
+	mu      sync.Mutex
+	entries map[embeddingKey]*embeddingBatch
+}
+
+type embeddingKey struct {
+	column, id string
+}
+
+type embeddingBatch struct {
+	ready  chan struct{}
+	values map[string][]uint16
+}
+
+func (f EmbeddingFallback) missing(ctx context.Context, cfg config.ItemToItemConfig, ids []string, indexed map[string]vectors.Vector) map[string][]uint16 {
 	missing := make([]string, 0, len(ids)-len(indexed))
 	for _, id := range ids {
 		if _, found := indexed[id]; !found {
 			missing = append(missing, id)
 		}
 	}
-	items, err := client.BatchGetItems(ctx, missing, data.GetOptions{})
+	if f.Cache == nil {
+		return f.load(ctx, cfg, missing)
+	}
+
+	// Reserve the whole batch at once. Fetch our rows before waiting for
+	// overlapping loads. Never hold the cache lock during a database call.
+	c := f.Cache
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[embeddingKey]*embeddingBatch)
+	}
+	pending := make([]*embeddingBatch, len(missing))
+	var batch *embeddingBatch
+	var owned []string
+	for i, id := range missing {
+		key := embeddingKey{cfg.Column, id}
+		if c.entries[key] == nil {
+			if batch == nil {
+				batch = &embeddingBatch{ready: make(chan struct{})}
+				owned = make([]string, 0, len(missing))
+			}
+			c.entries[key] = batch
+			owned = append(owned, id)
+		}
+		pending[i] = c.entries[key]
+	}
+	c.mu.Unlock()
+	if batch != nil {
+		f.fill(ctx, cfg, batch, owned)
+	}
+
+	result := make(map[string][]uint16, len(pending))
+	for i, id := range missing {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-pending[i].ready:
+			result[id] = pending[i].values[id]
+		}
+	}
+	return result
+}
+
+func (f EmbeddingFallback) fill(ctx context.Context, cfg config.ItemToItemConfig, batch *embeddingBatch, ids []string) {
+	defer func() {
+		// Release waiters even when a worker recovers a panic. Only a
+		// successful query can establish that a missing row is absent.
+		if batch.values == nil {
+			f.Cache.mu.Lock()
+			for _, id := range ids {
+				delete(f.Cache.entries, embeddingKey{cfg.Column, id})
+			}
+			f.Cache.mu.Unlock()
+		}
+		close(batch.ready)
+	}()
+	batch.values = f.load(ctx, cfg, ids)
+}
+
+func (f EmbeddingFallback) load(ctx context.Context, cfg config.ItemToItemConfig, missing []string) map[string][]uint16 {
+	items, err := f.client.BatchGetItems(ctx, missing, data.GetOptions{})
 	if err != nil {
 		log.Logger().Warn("failed to load missing item embeddings", zap.String("recommender", cfg.Name), zap.Error(err))
 		return nil
@@ -275,9 +366,15 @@ func missingItemEmbeddings(ctx context.Context, client data.Database, cfg config
 	embeddings := make(map[string][]uint16, len(items))
 	for i := range items {
 		embedding, present, err := ItemEmbedding(cfg, &items[i])
-		if err != nil {
+		switch {
+		case err != nil:
 			log.Logger().Warn("invalid stored embedding", zap.String("item_id", items[i].ItemId), zap.Error(err))
-		} else if present {
+		case !present:
+			continue
+		case f.dimensions > 0 && len(embedding) != f.dimensions:
+			log.Logger().Warn("invalid stored embedding size", zap.String("item_id", items[i].ItemId),
+				zap.Int("dimensions", len(embedding)), zap.Int("expected", f.dimensions))
+		default:
 			embeddings[items[i].ItemId] = embedding
 		}
 	}

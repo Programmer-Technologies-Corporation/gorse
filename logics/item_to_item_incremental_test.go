@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorse-io/gorse/common/expression"
@@ -303,6 +304,78 @@ func (s *countedItemReads) BatchGetItems(ctx context.Context, ids []string, opts
 	return s.Database.BatchGetItems(ctx, ids, opts)
 }
 
+type fallbackFixture struct {
+	data.Database
+	read func([]string) ([]data.Item, error)
+}
+
+func (f fallbackFixture) BatchGetItems(_ context.Context, ids []string, _ data.GetOptions) ([]data.Item, error) {
+	return f.read(ids)
+}
+
+func TestEmbeddingCacheOverlappingBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var reads [][]string
+		client := fallbackFixture{read: func(ids []string) ([]data.Item, error) {
+			reads = append(reads, ids)
+			if ids[0] == "a" {
+				<-release
+			}
+			return []data.Item{{ItemId: ids[0], Labels: map[string]any{
+				"embedding": []float32{1, 0}, "other": []float32{0, 1},
+			}}}, nil
+		}}
+		f := NewEmbeddingFallback(client, config.VideoHubConfig{IncrementalItemToItem: true, EmbeddingDimensions: 2})
+		f.Cache = &EmbeddingCache{}
+		cfg := config.ItemToItemConfig{Type: "embedding", Column: "item.Labels.embedding"}
+		results := make(chan map[string][]uint16, 2)
+		go func() { results <- f.missing(t.Context(), cfg, []string{"a", "absent"}, nil) }()
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { results <- f.missing(ctx, cfg, []string{"a", "b"}, nil) }()
+		synctest.Wait()
+		require.Equal(t, [][]string{{"a", "absent"}, {"b"}}, reads)
+		cancel()
+		require.Nil(t, <-results)
+		close(release)
+		require.NotNil(t, (<-results)["a"])
+		values := f.missing(t.Context(), cfg, []string{"a", "absent", "b"}, nil)
+		require.Equal(t, values["a"], values["b"])
+		require.Nil(t, values["absent"])
+		require.Len(t, reads, 2)
+		cfg.Column = "item.Labels.other"
+		other := f.missing(t.Context(), cfg, []string{"b"}, nil)
+		require.Equal(t, floats.FromFloat32([]float32{0, 1}), other["b"])
+		require.Len(t, reads, 3)
+	})
+}
+
+func TestEmbeddingCacheRetriesFailedLoads(t *testing.T) {
+	attempt := 0
+	client := fallbackFixture{read: func(ids []string) ([]data.Item, error) {
+		attempt++
+		switch attempt {
+		case 1:
+			panic("test fault")
+		case 2:
+			return nil, errors.New("unavailable")
+		default:
+			return []data.Item{{ItemId: ids[0], Labels: map[string]any{"embedding": []float32{1, 0}}}}, nil
+		}
+	}}
+	f := NewEmbeddingFallback(client, config.VideoHubConfig{IncrementalItemToItem: true})
+	f.Cache = &EmbeddingCache{}
+	cfg := config.ItemToItemConfig{Type: "embedding", Column: "item.Labels.embedding"}
+	read := func() []uint16 { return f.missing(t.Context(), cfg, []string{"a"}, nil)["a"] }
+	require.Panics(t, func() { read() })
+	require.Nil(t, read())
+	require.NotNil(t, read())
+	require.NotNil(t, read())
+	require.Equal(t, 3, attempt)
+}
+
 type countedVectorReads struct {
 	vectors.Database
 	reads, searches int
@@ -325,6 +398,7 @@ func TestFeedbackEmbeddingFallback(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	cfg := config.GetDefaultConfig()
 	cfg.VideoHub.IncrementalItemToItem = true
+	cfg.VideoHub.EmbeddingDimensions = 2
 	cfg.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{{FeedbackType: "like"}, {FeedbackType: "save"}}
 	source := config.ItemToItemConfig{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}
 	cfg.Recommend.ItemToItem = []config.ItemToItemConfig{source}
@@ -363,7 +437,7 @@ func TestFeedbackEmbeddingFallback(t *testing.T) {
 	require.Len(t, items.batches, 1)
 	require.ElementsMatch(t, []string{"new", "bad", "plain"}, items.batches[0])
 	require.Equal(t, 1, index.reads)
-	require.Equal(t, 3, index.searches, "one search per distinct source with an embedding")
+	require.Equal(t, 2, index.searches, "one search per distinct source with an embedding")
 
 	items.err = errors.New("unavailable")
 	recommend(0.5) // a failed fallback must not lose an indexed candidate
@@ -372,7 +446,8 @@ func TestFeedbackEmbeddingFallback(t *testing.T) {
 	require.Len(t, items.batches, 2, "disabled fallback cannot read item labels")
 
 	// Indexed vectors need no data reads, even when filters yield nothing.
-	for scores, err := range QueryFeedbackNeighbors(ctx, index, items, source, feedback[:1], []string{"absent"}, 2, true) {
+	cfg.VideoHub.IncrementalItemToItem = true
+	for scores, err := range QueryFeedbackNeighbors(ctx, index, source, feedback[:1], []string{"absent"}, 2, NewEmbeddingFallback(items, cfg.VideoHub)) {
 		require.NoError(t, err)
 		require.Empty(t, scores)
 	}
@@ -394,7 +469,7 @@ func TestFeedbackNeighborsRespectCancellationAndEarlyStop(t *testing.T) {
 	for i := range feedback {
 		feedback[i].ItemId = "seed"
 	}
-	for _, err := range QueryFeedbackNeighbors(t.Context(), index, nil, cfg, feedback, nil, 1, true) {
+	for _, err := range QueryFeedbackNeighbors(t.Context(), index, cfg, feedback, nil, 1, EmbeddingFallback{}) {
 		require.NoError(t, err)
 		break
 	}
@@ -402,7 +477,7 @@ func TestFeedbackNeighborsRespectCancellationAndEarlyStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var result error
-	for _, err := range QueryFeedbackNeighbors(ctx, index, nil, cfg, feedback, nil, 1, true) {
+	for _, err := range QueryFeedbackNeighbors(ctx, index, cfg, feedback, nil, 1, EmbeddingFallback{}) {
 		result = err
 	}
 	require.ErrorIs(t, result, context.Canceled)

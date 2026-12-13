@@ -124,6 +124,7 @@ func (p *Pipeline) GetMatrixFactorization() (*logics.MatrixFactorizationUsers, i
 func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress func(completed, throughput int)) {
 	startRecommendTime := time.Now()
 	itemCache := NewItemCache(p.DataClient)
+	var embeddings logics.EmbeddingCache
 	log.Logger().Info("ranking recommendation",
 		zap.Int("n_working_users", len(users)),
 		zap.Int("n_jobs", p.Jobs),
@@ -199,6 +200,8 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 			outcome = "skipped_cold_start"
 			return
 		}
+
+		recommender.EmbeddingFallback.Cache = &embeddings
 
 		// Update collaborative filtering recommendation.
 		if matrixFactorizationUsers, matrixFactorizationID := p.GetMatrixFactorization(); !strings.EqualFold(p.Config.Recommend.Collaborative.Type, "none") && matrixFactorizationUsers != nil {
@@ -682,13 +685,15 @@ func (c *ItemCache) GetSlice(ctx context.Context, itemIds []string) ([]*data.Ite
 			requests = append(requests, itemId)
 		}
 	}
-	response, err := c.Client.BatchGetItems(ctx, requests, data.GetOptions{})
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	for i := range response {
-		response[i].Labels = compressLabelsEmbeddings(c.Pool, response[i].Labels)
-		c.Data.Store(response[i].ItemId, &response[i])
+	if len(requests) > 0 {
+		response, err := c.Client.BatchGetItems(ctx, requests, data.GetOptions{})
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		for i := range response {
+			response[i].Labels = compressLabelsEmbeddings(c.Pool, response[i].Labels)
+			c.Data.Store(response[i].ItemId, &response[i])
+		}
 	}
 	items := make([]*data.Item, 0, len(itemIds))
 	for _, itemId := range itemIds {

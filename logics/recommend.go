@@ -43,11 +43,11 @@ const (
 )
 
 type Recommender struct {
-	config                config.RecommendConfig
-	cacheClient           cache.Database
-	dataClient            data.Database
-	vectorClient          vectors.Database
-	itemEmbeddingFallback bool
+	config            config.RecommendConfig
+	cacheClient       cache.Database
+	dataClient        data.Database
+	vectorClient      vectors.Database
+	EmbeddingFallback EmbeddingFallback
 
 	online       bool
 	coldstart    bool
@@ -84,17 +84,17 @@ func NewRecommender(ctx context.Context, cfg *config.Config, cacheClient cache.D
 		}
 	}
 	return &Recommender{
-		config:                recommend,
-		cacheClient:           cacheClient,
-		dataClient:            dataClient,
-		vectorClient:          vectorClient,
-		itemEmbeddingFallback: cfg.VideoHub.IncrementalItemToItem,
-		userId:                userId,
-		userFeedback:          userFeedback,
-		online:                online,
-		coldstart:             coldstart,
-		categories:            categories,
-		excludeSet:            excludeSet,
+		config:            recommend,
+		cacheClient:       cacheClient,
+		dataClient:        dataClient,
+		vectorClient:      vectorClient,
+		EmbeddingFallback: NewEmbeddingFallback(dataClient, cfg.VideoHub),
+		userId:            userId,
+		userFeedback:      userFeedback,
+		online:            online,
+		coldstart:         coldstart,
+		categories:        categories,
+		excludeSet:        excludeSet,
 	}, nil
 }
 
@@ -265,7 +265,7 @@ func (r *Recommender) recommendItemToItem(name string) RecommenderFunc {
 		}
 		scores := make(map[string]float64)
 		categories := make(map[string][]string)
-		for neighbors, err := range QueryFeedbackNeighbors(ctx, r.vectorClient, r.dataClient, *itemToItemConfig, userFeedback, r.categories, r.config.CacheSize, r.itemEmbeddingFallback) {
+		for neighbors, err := range QueryFeedbackNeighbors(ctx, r.vectorClient, *itemToItemConfig, userFeedback, r.categories, r.config.CacheSize, r.EmbeddingFallback) {
 			if err != nil {
 				return nil, "", errors.WithStack(err)
 			}
