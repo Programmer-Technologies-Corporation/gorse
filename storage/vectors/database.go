@@ -22,6 +22,7 @@ import (
 	"unsafe"
 
 	"github.com/gorse-io/gorse/common/floats"
+	"github.com/gorse-io/gorse/common/parallel"
 	"github.com/gorse-io/gorse/storage"
 	"github.com/pkg/errors"
 )
@@ -33,6 +34,22 @@ const (
 	Euclidean
 	Dot
 )
+
+// Remote search responses omit the metric. Cache just the distance needed
+// to interpret scores, leaving explicit schema reads authoritative.
+type collectionDistances struct {
+	parallel.Map[Distance]
+}
+
+func (distances *collectionDistances) get(ctx context.Context, db Database, name string) (Distance, error) {
+	return distances.LoadOrStore(ctx, name, func(ctx context.Context) (Distance, error) {
+		info, err := db.DescribeCollection(ctx, name)
+		if err != nil {
+			return 0, err
+		}
+		return info.Distance, nil
+	})
+}
 
 // QuantizationType represents a vector quantization type.
 type QuantizationType string
