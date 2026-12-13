@@ -27,24 +27,16 @@ import (
 	"sync"
 
 	mapset "github.com/deckarep/golang-set/v2"
-	"github.com/expr-lang/expr"
-	"github.com/expr-lang/expr/vm"
-	"github.com/gorse-io/gorse/common/floats"
-	"github.com/gorse-io/gorse/common/heap"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/parallel"
 	"github.com/gorse-io/gorse/config"
-	"github.com/gorse-io/gorse/dataset"
 	"github.com/gorse-io/gorse/logics"
 	"github.com/gorse-io/gorse/master"
-	"github.com/gorse-io/gorse/model/cf"
 	"github.com/gorse-io/gorse/model/ctr"
 	"github.com/gorse-io/gorse/storage"
 	"github.com/gorse-io/gorse/storage/data"
 	"github.com/olekukonko/tablewriter"
 	"github.com/samber/lo"
-	"github.com/sashabaranov/go-openai"
-	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -319,156 +311,9 @@ func EvaluateReranker(cfg *config.Config, train, test *ctr.Dataset, items []data
 	scores.Store(cfg.Recommend.Ranker.RerankerAPI.Model, score)
 }
 
-func EvaluateEmbedding(cfg *config.Config, train, test dataset.CFSplit, embeddingExpr, textExpr string, topK, jobs int, scores *sync.Map) {
-	// Compile expression
-	var embeddingProgram, textProgram *vm.Program
-	var err error
-	if embeddingExpr != "" {
-		embeddingProgram, err = expr.Compile(embeddingExpr, expr.Env(map[string]any{
-			"item": data.Item{},
-		}))
-		if err != nil {
-			log.Logger().Fatal("failed to compile embedding expression", zap.Error(err))
-		}
-	} else if textExpr != "" {
-		textProgram, err = expr.Compile(textExpr, expr.Env(map[string]any{
-			"item": data.Item{},
-		}))
-		if err != nil {
-			log.Logger().Fatal("failed to compile text expression", zap.Error(err))
-		}
-	} else {
-		log.Logger().Fatal("one of embedding-column or text-column is required")
-	}
-
-	// Extract embeddings
-	var dimensions atomic.Int64
-	embeddings := make([][]float32, test.CountItems())
-	if textExpr != "" {
-		clientConfig := openai.DefaultConfig(cfg.OpenAI.AuthToken)
-		clientConfig.BaseURL = cfg.OpenAI.BaseURL
-		client := openai.NewClientWithConfig(clientConfig)
-		// Generate embeddings
-		bar := progressbar.Default(int64(test.CountItems()))
-		lo.Must0(parallel.For(context.Background(), test.CountItems(), jobs, func(i int) {
-			_ = bar.Add(1)
-			item := &test.GetItems()[i]
-			result, err := expr.Run(textProgram, map[string]any{
-				"item": *item,
-			})
-			if err != nil {
-				return
-			}
-			text, ok := result.(string)
-			if !ok {
-				return
-			}
-
-			// Generate embedding
-			resp, err := client.CreateEmbeddings(context.Background(), openai.EmbeddingRequest{
-				Input:      text,
-				Model:      openai.EmbeddingModel(cfg.OpenAI.EmbeddingModel),
-				Dimensions: cfg.OpenAI.EmbeddingDimensions,
-			})
-			if err != nil {
-				log.Logger().Error("failed to create embeddings", zap.String("item_id", item.ItemId), zap.Error(err))
-				return
-			}
-			embeddings[i] = resp.Data[0].Embedding
-			if dimensions.Load() == 0 {
-				dimensions.Store(int64(len(resp.Data[0].Embedding)))
-			}
-		}))
-	} else {
-		lo.Must0(parallel.For(context.Background(), test.CountItems(), jobs, func(i int) {
-			item := test.GetItems()[i]
-			result, err := expr.Run(embeddingProgram, map[string]any{
-				"item": item,
-			})
-			if err == nil {
-				if e, ok := result.([]float32); ok {
-					embeddings[i] = e
-					if dim := dimensions.Swap(int64(len(e))); dim == 0 {
-						dimensions.Store(int64(len(e)))
-					} else if dim != int64(len(e)) {
-						log.Logger().Fatal("inconsistent embedding dimensions",
-							zap.Int64("expected", dim),
-							zap.Int64("got", int64(len(e))))
-					}
-				}
-			}
-		}))
-	}
-
-	var (
-		ndcg      atomic.Float32
-		precision atomic.Float32
-		recall    atomic.Float32
-		count     atomic.Float32
-	)
-	negatives := test.SampleUserNegatives(train, 99)
-	lo.Must0(parallel.For(context.Background(), test.CountUsers(), jobs, func(userIdx int) {
-		targetSet := mapset.NewSet(test.GetUserFeedback()[userIdx]...)
-		negativeSample := negatives[userIdx]
-		if len(test.GetUserFeedback()[userIdx]) == 0 {
-			return
-		}
-
-		candidates := make([]int32, 0, targetSet.Cardinality()+len(negativeSample))
-		candidates = append(candidates, test.GetUserFeedback()[userIdx]...)
-		candidates = append(candidates, negativeSample...)
-
-		feedback := train.GetUserFeedback()[userIdx]
-		if len(feedback) == 0 {
-			return
-		}
-
-		h := heap.NewTopKFilter[int32, float32](topK)
-		for _, candidateIdx := range candidates {
-			candidateEmbedding := embeddings[candidateIdx]
-			if candidateEmbedding == nil {
-				continue
-			}
-			var totalDistance float32
-			var validShots int
-			for _, shotIdx := range feedback {
-				shotEmbedding := embeddings[shotIdx]
-				if shotEmbedding == nil {
-					continue
-				}
-				totalDistance -= floats.Euclidean(candidateEmbedding, shotEmbedding)
-				validShots++
-			}
-			if validShots > 0 {
-				h.Push(candidateIdx, totalDistance)
-			}
-		}
-
-		if h.Len() == 0 {
-			return
-		}
-
-		rankList := h.PopAllValues()
-		ndcg.Add(cf.NDCG(targetSet, rankList))
-		precision.Add(cf.Precision(targetSet, rankList))
-		recall.Add(cf.Recall(targetSet, rankList))
-		count.Add(1)
-	}))
-
-	var score cf.Score
-	if count.Load() > 0 {
-		score = cf.Score{
-			NDCG:      ndcg.Load() / count.Load(),
-			Precision: precision.Load() / count.Load(),
-			Recall:    recall.Load() / count.Load(),
-		}
-	}
-	scores.Store(fmt.Sprintf("%s (%d)", cfg.OpenAI.EmbeddingModel, dimensions.Load()), score)
-}
-
 var benchEmbeddingCmd = &cobra.Command{
 	Use:   "embedding",
-	Short: "Benchmark embedding models for item-to-item",
+	Short: "Compare Euclidean weights and cosine on the same item embeddings and samples",
 	Run: func(cmd *cobra.Command, args []string) {
 		// Load configuration
 		configPath, _ := cmd.Flags().GetString("config")
@@ -479,8 +324,10 @@ var benchEmbeddingCmd = &cobra.Command{
 		shots, _ := cmd.Flags().GetInt("shots")
 		embeddingColumn, _ := cmd.Flags().GetString("embedding-column")
 		textColumn, _ := cmd.Flags().GetString("text-column")
-		if embeddingColumn == "" && textColumn == "" {
-			log.Logger().Fatal("one of embedding-column or text-column is required")
+		topK, _ := cmd.Flags().GetInt("top")
+		jobs, _ := cmd.Flags().GetInt("jobs")
+		if err := validateEmbeddingArgs(embeddingColumn, textColumn, shots, topK, jobs); err != nil {
+			log.Logger().Fatal("invalid embedding arguments", zap.Error(err))
 		}
 
 		// Load dataset
@@ -509,13 +356,11 @@ var benchEmbeddingCmd = &cobra.Command{
 		if cmd.Flags().Changed("embedding-model") {
 			cfg.OpenAI.EmbeddingModel = cmd.Flag("embedding-model").Value.String()
 		}
-		dimensions, _ := cmd.Flags().GetInt("embedding-dimensions")
-		cfg.OpenAI.EmbeddingDimensions = dimensions
+		if cmd.Flags().Changed("embedding-dimensions") {
+			cfg.OpenAI.EmbeddingDimensions, _ = cmd.Flags().GetInt("embedding-dimensions")
+		}
 
-		// Split dataset
-		var scores sync.Map
 		train, test := dataset.SplitLatest(shots)
-		test.SampleUserNegatives(dataset, 99)
 
 		table := tablewriter.NewWriter(os.Stdout)
 		table.Header([]string{"", "#users", "#items", "#interactions"})
@@ -526,28 +371,26 @@ var benchEmbeddingCmd = &cobra.Command{
 		}))
 		lo.Must0(table.Render())
 
-		topK, _ := cmd.Flags().GetInt("top")
-		jobs, _ := cmd.Flags().GetInt("jobs")
-		EvaluateEmbedding(cfg, train, test, embeddingColumn, textColumn, topK, jobs, &scores)
-		data := [][]string{{
-			"Embedding Model",
-			fmt.Sprintf("NDCG@%d", topK),
-			fmt.Sprintf("Precision@%d", topK),
-			fmt.Sprintf("Recall@%d", topK),
-		}}
-		scores.Range(func(key, value any) bool {
-			score := value.(cf.Score)
-			data = append(data, []string{
-				key.(string),
-				fmt.Sprintf("%.4f", score.NDCG),
-				fmt.Sprintf("%.4f", score.Precision),
-				fmt.Sprintf("%.4f", score.Recall),
-			})
-			return true
-		})
+		embeddings, err := loadEmbeddings(cmd.Context(), m.DataClient, cfg.OpenAI, test, embeddingColumn, textColumn, jobs)
+		if err != nil {
+			log.Logger().Fatal("failed to load embeddings", zap.Error(err))
+		}
+		// Exclude all previously seen items, even when --shots truncates the history.
+		scores, users, err := compareEmbeddings(cmd.Context(), embeddings.items, train, test, test.SampleUserNegatives(dataset, 99), topK, jobs)
+		if err != nil {
+			log.Logger().Fatal("failed to compare embeddings", zap.Error(err))
+		}
+		source := embeddingColumn
+		if textColumn != "" {
+			source = cfg.OpenAI.EmbeddingModel
+		}
+		fmt.Printf("%s (%d dimensions), %d/%d usable items, %d/%d evaluated users\n", source, embeddings.dim, embeddings.usable, test.CountItems(), users, test.CountUsers())
 		table = tablewriter.NewWriter(os.Stdout)
-		table.Header(data[0])
-		lo.Must0(table.Bulk(data[1:]))
+		table.Header([]string{"Score", fmt.Sprintf("NDCG@%d", topK), fmt.Sprintf("Precision@%d", topK), fmt.Sprintf("Recall@%d", topK)})
+		for i, label := range []string{"Euclidean 1/(1+d²)", "Cosine"} {
+			score := scores[i]
+			lo.Must0(table.Append([]string{label, fmt.Sprintf("%.4f", score.NDCG), fmt.Sprintf("%.4f", score.Precision), fmt.Sprintf("%.4f", score.Recall)}))
+		}
 		lo.Must0(table.Render())
 	},
 }
@@ -562,8 +405,8 @@ func init() {
 	benchEmbeddingCmd.PersistentFlags().IntP("shots", "s", math.MaxInt, "Number of shots for each user")
 	benchEmbeddingCmd.PersistentFlags().Int("embedding-dimensions", 0, "Embedding dimensions")
 	benchEmbeddingCmd.PersistentFlags().String("embedding-model", "", "Embedding model")
-	benchEmbeddingCmd.PersistentFlags().String("embedding-column", "", "Column name of embedding in item label")
-	benchEmbeddingCmd.PersistentFlags().String("text-column", "", "Column name of text in item label")
+	benchEmbeddingCmd.PersistentFlags().String("embedding-column", "", "Expression for an item embedding, e.g. item.Labels.embedding")
+	benchEmbeddingCmd.PersistentFlags().String("text-column", "", "Expression for text to embed, e.g. item.Labels.title")
 }
 
 func main() {

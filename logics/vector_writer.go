@@ -35,25 +35,28 @@ const (
 	maxSparseVectorNNZ               = 1024
 )
 
-// Dense stores return negative squared Euclidean distance. Keep the same
-// positive weight for item and user candidates, including unindexed sources.
-// Ignore invalid scores before they can corrupt a sum or a top-k heap.
+// EmbeddingWeight maps squared Euclidean distance to a candidate weight.
+// Invalid distances contribute nothing to a recommendation or benchmark.
+func EmbeddingWeight(squaredDistance float32) float64 {
+	if squaredDistance >= 0 {
+		return 1 / (1 + float64(squaredDistance))
+	}
+	return 0
+}
+
 func similarityScore(kind string, raw float32) float64 {
+	if kind == "embedding" {
+		// Dense stores return the negative squared distance.
+		return EmbeddingWeight(-raw)
+	}
 	score := float64(raw)
 	if math.IsNaN(score) || math.IsInf(score, 0) {
 		return 0
 	}
-	switch kind {
-	case "embedding":
-		if score > 0 {
-			return 0
-		}
-		return 1 / (1 - score)
-	case "auto":
+	if kind == "auto" {
 		return score * .5
-	default:
-		return score
 	}
+	return score
 }
 
 // VectorWriter owns collection validation and batched vector writes
