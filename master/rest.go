@@ -265,7 +265,7 @@ func (fs *SinglePageAppFileSystem) Open(name string) (http.File, error) {
 	return f, err
 }
 
-func (m *Master) newHTTPServer() *http.Server {
+func (m *Master) newHandler() http.Handler {
 	m.CreateWebService()
 	container := restful.NewContainer()
 	container.Handle("/", http.HandlerFunc(m.dashboard))
@@ -279,7 +279,8 @@ func (m *Master) newHTTPServer() *http.Server {
 	container.Handle("/api/dump", http.HandlerFunc(m.dump))
 	container.Handle("/api/restore", http.HandlerFunc(m.restore))
 	container.Handle("/api/chat/completions", http.HandlerFunc(m.chatCompletions))
-	return m.RestServer.NewHTTPServer(container)
+	m.RestServer.RegisterRoutes(container)
+	return container
 }
 
 var (
@@ -559,31 +560,31 @@ func (m *Master) postConfig(request *restful.Request, response *restful.Response
 		server.BadRequest(response, err)
 		return
 	}
-	m.ConfigMutex.RLock()
-	dashboardRedacted := m.Config.Master.DashboardRedacted
+	m.configMu.Lock()
+	current := m.current().Config
+	dashboardRedacted := current.Master.DashboardRedacted
 	if dashboardRedacted {
-		newConfig.RestoreRedactedSecrets(m.Config)
+		newConfig.RestoreRedactedSecrets(current)
 	}
-	configForValidation := *m.Config
-	m.ConfigMutex.RUnlock()
-	configForValidation.Recommend = newConfig.Recommend
-	if err = configForValidation.Validate(); err != nil {
+	next := *current
+	next.Recommend = newConfig.Recommend
+	if err = next.Validate(); err != nil {
+		m.configMu.Unlock()
 		server.BadRequest(response, err)
 		return
 	}
 	recommendConfigBytes, err := json.Marshal(newConfig.Recommend)
+	if err == nil {
+		err = m.metaStore.Put(meta.RECOMMEND_CONFIG, string(recommendConfigBytes))
+	}
+	if err == nil {
+		m.publishConfig(&next)
+	}
+	m.configMu.Unlock()
 	if err != nil {
 		server.InternalServerError(response, err)
 		return
 	}
-	if err = m.metaStore.Put(meta.RECOMMEND_CONFIG, string(recommendConfigBytes)); err != nil {
-		server.InternalServerError(response, err)
-		return
-	}
-	m.ConfigMutex.Lock()
-	m.Config.Recommend = newConfig.Recommend
-	m.ConfigMutex.Unlock()
-
 	m.reschedule()
 	if dashboardRedacted {
 		maskedConfig, err := newConfig.Redacted()
@@ -604,7 +605,6 @@ func (m *Master) postConfig(request *restful.Request, response *restful.Response
 
 func (m *Master) getConfig(_ *restful.Request, response *restful.Response) {
 	var configMap map[string]any
-	m.ConfigMutex.RLock()
 	conf := m.Config
 	var err error
 	if conf.Master.DashboardRedacted {
@@ -613,7 +613,6 @@ func (m *Master) getConfig(_ *restful.Request, response *restful.Response) {
 	if err == nil {
 		err = mapstructure.Decode(conf, &configMap)
 	}
-	m.ConfigMutex.RUnlock()
 	if err != nil {
 		server.InternalServerError(response, err)
 		return
@@ -622,19 +621,22 @@ func (m *Master) getConfig(_ *restful.Request, response *restful.Response) {
 }
 
 func (m *Master) deleteConfig(_request *restful.Request, response *restful.Response) {
-	if err := m.metaStore.Delete(meta.RECOMMEND_CONFIG); err != nil {
-		server.InternalServerError(response, err)
-		return
+	m.configMu.Lock()
+	cfg, err := config.LoadConfig(m.configPath)
+	if err == nil {
+		next := *m.current().Config
+		next.Recommend = cfg.Recommend
+		if err = next.Validate(); err == nil {
+			if err = m.metaStore.Delete(meta.RECOMMEND_CONFIG); err == nil {
+				m.publishConfig(&next)
+			}
+		}
 	}
-	newConfig, err := config.LoadConfig(m.configPath)
+	m.configMu.Unlock()
 	if err != nil {
 		server.InternalServerError(response, err)
 		return
 	}
-	m.ConfigMutex.Lock()
-	m.Config.Recommend = newConfig.Recommend
-	m.ConfigMutex.Unlock()
-
 	m.reschedule()
 	server.Ok(response, struct{}{})
 }

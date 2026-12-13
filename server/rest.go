@@ -105,16 +105,8 @@ func (r *countingReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// NewHTTPServer configures the REST API before the serving goroutines start.
-func (s *RestServer) NewHTTPServer(container *restful.Container) *http.Server {
-	s.registerRoutes(container)
-	return &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", s.HttpHost, s.HttpPort),
-		Handler: container,
-	}
-}
-
-func (s *RestServer) registerRoutes(container *restful.Container) {
+// RegisterRoutes binds REST handlers, documentation and CORS to this configuration.
+func (s *RestServer) RegisterRoutes(container *restful.Container) {
 	// register restful APIs
 	s.CreateWebService()
 	container.Add(s.WebService)

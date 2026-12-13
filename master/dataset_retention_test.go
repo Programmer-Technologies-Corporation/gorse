@@ -186,7 +186,7 @@ func (d *retentionStreamStore) GetFeedbackStream(ctx context.Context, _ int, opt
 func retentionLoader(t *testing.T, nonempty bool, n int) (*Master, []*logics.NonPersonalized) {
 	cfg := config.GetDefaultConfig()
 	cfg.Master.NumJobs = 1
-	m := &Master{Config: cfg}
+	m := &Master{Config: cfg, masterState: new(masterState)}
 	if !nonempty {
 		return m, nil
 	}

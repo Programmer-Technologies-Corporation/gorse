@@ -79,9 +79,11 @@ func newMockMasterRPC(t *testing.T) *mockMasterRPC {
 				CacheClient: cache.NoDatabase{},
 				DataClient:  data.NoDatabase{},
 			},
-			metaStore:                  metaStore,
-			collaborativeFilteringMeta: meta.Model[cf.Score]{ID: 123},
-			clickThroughRateMeta:       meta.Model[ctr.Score]{ID: 456},
+			masterState: &masterState{
+				metaStore:                  metaStore,
+				collaborativeFilteringMeta: meta.Model[cf.Score]{ID: 123},
+				clickThroughRateMeta:       meta.Model[ctr.Score]{ID: 456},
+			},
 		},
 		addr: make(chan string),
 	}

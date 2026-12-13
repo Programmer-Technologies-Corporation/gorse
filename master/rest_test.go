@@ -88,6 +88,7 @@ func (suite *MasterAPITestSuite) SetupSuite() {
 }
 
 func (suite *MasterAPITestSuite) SetupTest() {
+	suite.masterState = new(masterState)
 	log.SetTestLogger(suite.T())
 	// open database
 	var err error

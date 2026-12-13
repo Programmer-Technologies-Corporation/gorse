@@ -294,10 +294,8 @@ func (m *Master) runLoadDatasetTask(ctx context.Context) error {
 	if err = m.runTask("cache_stats", func() error { return m.collectCacheStats(ctx) }); err != nil {
 		log.Logger().Error("failed to collect cache statistics", zap.Error(err))
 	}
-	m.ConfigMutex.RLock()
 	collaborativeOptimizePeriod := m.Config.Recommend.Collaborative.OptimizePeriod
 	rankerOptimizePeriod := m.Config.Recommend.Ranker.OptimizePeriod
-	m.ConfigMutex.RUnlock()
 	if useCollaborativeFilteringTasks {
 		if err = m.runOptimizationTask(ctx, "optimize_collaborative_filtering", collaborativeOptimizePeriod,
 			&m.collaborativeFilteringLastOptimize, func() (bool, error) {
