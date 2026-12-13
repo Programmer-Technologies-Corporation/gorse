@@ -1065,6 +1065,7 @@ func (suite *ServerTestSuite) TestNonPersonalizedRecommend() {
 			err = suite.CacheClient.Set(ctx, cache.Time(cache.Key(operator.Collection+"_update_time", operator.Subset), lastModified))
 			assert.NoError(t, err)
 			// hidden item
+			assert.NoError(t, suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: documents[3].Id}}))
 			apitest.New().
 				Handler(suite.handler).
 				Patch("/api/item/"+strconv.Itoa(i)+"3").
@@ -1267,6 +1268,7 @@ func (suite *ServerTestSuite) TestDeleteFeedback() {
 func (suite *ServerTestSuite) TestGetRecommends() {
 	ctx := suite.T().Context()
 	// insert hidden items
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "0"}}))
 	err := suite.CacheClient.AddScores(ctx, cache.Recommend, "0", []cache.Score{{Id: "0", Score: 100, Categories: []string{""}}})
 	suite.NoError(err)
 	// hide item
@@ -1434,6 +1436,7 @@ func (suite *ServerTestSuite) TestGetRecommendsMultiCategories() {
 func (suite *ServerTestSuite) TestGetRecommendsReplacement() {
 	ctx := suite.T().Context()
 	suite.Config.Recommend.Replacement.EnableReplacement = true
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "0"}}))
 	// insert recommendation
 	err := suite.CacheClient.AddScores(ctx, cache.Recommend, "0", []cache.Score{
 		{Id: "0", Score: 100, Categories: []string{""}},
