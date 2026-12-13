@@ -15,18 +15,101 @@
 package vectors
 
 import (
+	"context"
 	"encoding/hex"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorse-io/gorse/common/floats"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/storage"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
 const defaultVectorSize = 4
+
+type changingCollection struct {
+	Database
+	reads   atomic.Int32
+	release chan struct{}
+}
+
+func (db *changingCollection) DescribeCollection(ctx context.Context, name string) (*CollectionInfo, error) {
+	if db.reads.Add(1) == 1 {
+		return &CollectionInfo{Name: name, Distance: Euclidean}, nil
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-db.release:
+		return &CollectionInfo{Name: name, Distance: Cosine}, nil
+	}
+}
+
+func TestCollectionDistanceRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := &changingCollection{release: make(chan struct{})}
+		var distances collectionDistances
+		for range 2 {
+			metric, err := distances.get(t.Context(), db, "items")
+			require.NoError(t, err)
+			require.Equal(t, Euclidean, metric)
+		}
+		require.Equal(t, int32(1), db.reads.Load())
+		time.Sleep(collectionDistanceTTL)
+		for range 10 {
+			go func() {
+				metric, err := distances.get(t.Context(), db, "items")
+				assert.NoError(t, err)
+				assert.Equal(t, Cosine, metric)
+			}()
+		}
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := distances.get(ctx, db, "items"); done <- err }()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		close(db.release)
+		synctest.Wait()
+		require.Equal(t, int32(2), db.reads.Load())
+	})
+}
+
+func (suite *vectorsTestSuite) testRemoteRecreation(uri string) {
+	t := suite.T()
+	ctx := t.Context()
+	reader, err := Open(uri, "gorse_")
+	require.NoError(t, err)
+	defer reader.Close()
+	const name = "recreated"
+	query := Vector{Values: []float32{1, 0}}
+	for _, metric := range []Distance{Euclidean, Cosine} {
+		require.NoError(t, suite.AddCollection(ctx, name, 2, metric, VectorConfig{}))
+		info, err := reader.DescribeCollection(ctx, name)
+		require.NoError(t, err)
+		require.Equal(t, 2, info.Dimension)
+		require.Equal(t, metric, info.Distance)
+		require.NoError(t, suite.AddVectors(ctx, name, []Vector{{Id: "neighbor", Values: []float32{0, 1}, Timestamp: time.Now()}}))
+		results, err := reader.QueryVectors(ctx, name, query, nil, 1)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		if metric == Euclidean {
+			require.InDelta(t, -2, results[0].Score, 1e-5)
+		} else {
+			require.InDelta(t, 0, results[0].Score, 1e-5)
+		}
+		require.NoError(t, suite.DeleteCollection(ctx, name))
+		_, err = reader.QueryVectors(ctx, name, query, nil, 1)
+		require.Error(t, err, "a failed search must invalidate the cached metric")
+	}
+}
 
 func TestInvalidVectorStoreURLsDoNotExposeCredentials(t *testing.T) {
 	for _, path := range []string{

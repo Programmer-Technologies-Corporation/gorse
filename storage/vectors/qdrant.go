@@ -394,6 +394,17 @@ func (db *Qdrant) AddVectors(ctx context.Context, collection string, vectors []V
 	return errors.WithStack(err)
 }
 
+func (db *Qdrant) vectorReadError(collection string, err error) error {
+	switch status.Code(err) {
+	case codes.NotFound:
+		db.distances.Delete(collection)
+		return fmt.Errorf("collection %s: %w", collection, storage.ErrNotFound)
+	case codes.InvalidArgument:
+		db.distances.Delete(collection)
+	}
+	return errors.WithStack(err)
+}
+
 func (db *Qdrant) GetVectors(ctx context.Context, collection string, ids []string) ([]Vector, error) {
 	if len(ids) == 0 {
 		return []Vector{}, nil
@@ -409,7 +420,7 @@ func (db *Qdrant) GetVectors(ctx context.Context, collection string, ids []strin
 		WithVectors:    qdrant.NewWithVectorsInclude(qdrantVectorName),
 	})
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, db.vectorReadError(collection, err)
 	}
 	vectors := make([]Vector, 0, len(points))
 	for _, point := range points {
@@ -470,7 +481,7 @@ func (db *Qdrant) QueryVectors(ctx context.Context, collection string, q Vector,
 	}
 	response, err := db.client.Query(ctx, request)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, db.vectorReadError(collection, err)
 	}
 	results := make([]ScoredVector, 0, len(response))
 	for _, scored := range response {
