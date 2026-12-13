@@ -1307,6 +1307,17 @@ func (s *RestServer) insertUser(request *restful.Request, response *restful.Resp
 	Ok(response, Success{RowAffected: 1})
 }
 
+func writePatchError(response *restful.Response, err error) {
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		PageNotFound(response, err)
+	case errors.Is(err, storage.ErrInvalidArgument):
+		BadRequest(response, err)
+	default:
+		InternalServerError(response, err)
+	}
+}
+
 func (s *RestServer) modifyUser(request *restful.Request, response *restful.Response) {
 	ctx := context.Background()
 	if request != nil && request.Request != nil {
@@ -1336,12 +1347,12 @@ func (s *RestServer) modifyUser(request *restful.Request, response *restful.Resp
 		}
 	}
 	if err := s.DataClient.ModifyUser(ctx, userId, patch); err != nil {
-		InternalServerError(response, err)
+		writePatchError(response, err)
 		return
 	}
 	// insert modify timestamp
 	if err := s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyUserTime, userId), time.Now())); err != nil {
-		return
+		log.ResponseLogger(response).Warn("failed to cache user modification time", zap.Error(err))
 	}
 	Ok(response, Success{RowAffected: 1})
 }
@@ -1714,6 +1725,13 @@ func (s *RestServer) modifyItem(request *restful.Request, response *restful.Resp
 			return
 		}
 	}
+	// Apply the patch before touching derived state. A missing item must not
+	// leave a cache update behind.
+	if err := s.DataClient.ModifyItem(ctx, itemId, patch); err != nil {
+		writePatchError(response, err)
+		return
+	}
+	s.reindexItem(ctx, itemId, patch)
 	// remove hidden item from cache
 	if patch.IsHidden != nil {
 		if err := s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, itemId, cache.ScorePatch{IsHidden: patch.IsHidden}); err != nil {
@@ -1728,15 +1746,9 @@ func (s *RestServer) modifyItem(request *restful.Request, response *restful.Resp
 			return
 		}
 	}
-	// modify item
-	if err := s.DataClient.ModifyItem(ctx, itemId, patch); err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	s.reindexItem(ctx, itemId, patch)
 	// insert modify timestamp
 	if err := s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyItemTime, itemId), time.Now())); err != nil {
-		return
+		log.ResponseLogger(response).Warn("failed to cache item modification time", zap.Error(err))
 	}
 	Ok(response, Success{RowAffected: 1})
 }

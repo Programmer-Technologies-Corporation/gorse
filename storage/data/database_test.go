@@ -176,6 +176,19 @@ func (suite *baseTestSuite) TestInit() {
 	suite.NoError(err)
 }
 
+func (suite *baseTestSuite) TestPatchMissingAndUnchanged() {
+	ctx := suite.T().Context()
+	user := UserPatch{Comment: new("same")}
+	item := ItemPatch{Comment: new("same")}
+	suite.ErrorIs(suite.ModifyUser(ctx, "missing", user), storage.ErrNotFound)
+	suite.ErrorIs(suite.ModifyItem(ctx, "missing", item), storage.ErrNotFound)
+	suite.Require().NoError(suite.BatchInsertUsers(ctx, []User{{UserId: "u", Comment: "same"}}))
+	suite.Require().NoError(suite.BatchInsertItems(ctx, []Item{{ItemId: "i", Comment: "same"}}))
+	suite.Require().NoError(suite.Optimize())
+	suite.NoError(suite.ModifyUser(ctx, "u", user))
+	suite.NoError(suite.ModifyItem(ctx, "i", item))
+}
+
 func (suite *baseTestSuite) TestUsers() {
 	ctx := suite.T().Context()
 	// Insert users

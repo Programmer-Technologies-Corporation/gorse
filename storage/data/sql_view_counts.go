@@ -353,8 +353,8 @@ func (d *SQLDatabase) modifyItemWithViewCount(ctx context.Context, itemId string
 		var row SQLItem
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id = ?", itemId).Take(&row).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			} // retain ModifyItem's absent-item semantics
+				return storage.ErrNotFound
+			}
 			return err
 		}
 		cold, count, err := splitItemViewCount(Item{ItemId: itemId, Labels: patch.Labels})

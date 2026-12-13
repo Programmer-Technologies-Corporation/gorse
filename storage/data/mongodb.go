@@ -399,7 +399,10 @@ func (db *MongoDB) ModifyItem(ctx context.Context, itemId string, patch ItemPatc
 	}
 	// execute
 	c := db.client.Database(db.dbName).Collection(db.ItemsTable())
-	_, err := c.UpdateOne(ctx, bson.M{"itemid": bson.M{"$eq": itemId}}, bson.M{"$set": update})
+	result, err := c.UpdateOne(ctx, bson.M{"itemid": bson.M{"$eq": itemId}}, bson.M{"$set": update})
+	if err == nil && result.MatchedCount == 0 {
+		return storage.ErrNotFound
+	}
 	return errors.WithStack(err)
 }
 
@@ -631,7 +634,10 @@ func (db *MongoDB) ModifyUser(ctx context.Context, userId string, patch UserPatc
 	}
 	// execute
 	c := db.client.Database(db.dbName).Collection(db.UsersTable())
-	_, err := c.UpdateOne(ctx, bson.M{"userid": bson.M{"$eq": userId}}, bson.M{"$set": update})
+	result, err := c.UpdateOne(ctx, bson.M{"userid": bson.M{"$eq": userId}}, bson.M{"$set": update})
+	if err == nil && result.MatchedCount == 0 {
+		return storage.ErrNotFound
+	}
 	return errors.WithStack(err)
 }
 

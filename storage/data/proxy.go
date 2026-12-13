@@ -28,6 +28,8 @@ import (
 	"github.com/gorse-io/gorse/storage"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -215,6 +217,28 @@ func (p *ProxyServer) SearchItems(ctx context.Context, in *protocol.SearchItemsR
 	return &protocol.SearchItemsResponse{Items: pbItems}, nil
 }
 
+func patchStatus(err error) error {
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, storage.ErrInvalidArgument):
+		return status.Error(codes.InvalidArgument, err.Error())
+	default:
+		return err
+	}
+}
+
+func patchError(err error) error {
+	switch status.Code(err) {
+	case codes.NotFound:
+		return storage.ErrNotFound
+	case codes.InvalidArgument:
+		return storage.ErrInvalidArgument
+	default:
+		return err
+	}
+}
+
 func (p *ProxyServer) ModifyItem(ctx context.Context, in *protocol.ModifyItemRequest) (*protocol.ModifyItemResponse, error) {
 	var labels any
 	if in.Patch.Labels != nil {
@@ -234,7 +258,7 @@ func (p *ProxyServer) ModifyItem(ctx context.Context, in *protocol.ModifyItemReq
 		Comment:    in.Patch.Comment,
 		Timestamp:  timestamp,
 	})
-	return &protocol.ModifyItemResponse{}, err
+	return &protocol.ModifyItemResponse{}, patchStatus(err)
 }
 
 func (p *ProxyServer) GetItems(ctx context.Context, in *protocol.GetItemsRequest) (*protocol.GetItemsResponse, error) {
@@ -336,7 +360,7 @@ func (p *ProxyServer) ModifyUser(ctx context.Context, in *protocol.ModifyUserReq
 		Labels:  labels,
 		Comment: in.Patch.Comment,
 	})
-	return &protocol.ModifyUserResponse{}, err
+	return &protocol.ModifyUserResponse{}, patchStatus(err)
 }
 
 func (p *ProxyServer) GetUsers(ctx context.Context, in *protocol.GetUsersRequest) (*protocol.GetUsersResponse, error) {
@@ -767,7 +791,7 @@ func (p ProxyClient) ModifyItem(ctx context.Context, itemId string, patch ItemPa
 			Timestamp:  timestamp,
 		},
 	})
-	return err
+	return patchError(err)
 }
 
 func (p ProxyClient) GetItems(ctx context.Context, cursor string, n int, beginTime *time.Time) (string, []Item, error) {
@@ -874,7 +898,7 @@ func (p ProxyClient) ModifyUser(ctx context.Context, userId string, patch UserPa
 			Comment: patch.Comment,
 		},
 	})
-	return err
+	return patchError(err)
 }
 
 func (p ProxyClient) GetUsers(ctx context.Context, cursor string, n int) (string, []User, error) {

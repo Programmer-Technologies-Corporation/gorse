@@ -135,6 +135,29 @@ func (suite *ServerTestSuite) TestSessionRecommendUsesMissingEmbeddings() {
 	session(nil)
 }
 
+func (suite *ServerTestSuite) TestPatchMissingAndFailedTimestampCache() {
+	ctx := suite.T().Context()
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "exists"}}))
+	suite.Require().NoError(suite.DataClient.BatchInsertUsers(ctx, []data.User{{UserId: "exists"}}))
+	original := suite.CacheClient
+	suite.CacheClient = cache.NoDatabase{}
+	defer func() { suite.CacheClient = original }()
+	for _, entity := range []string{"item", "user"} {
+		apitest.New().Handler(suite.handler).Patch("/api/"+entity+"/missing").Header("X-API-Key", apiKey).
+			JSON(map[string]any{"Comment": "absent", "IsHidden": true}).
+			Expect(suite.T()).Status(http.StatusNotFound).End()
+		apitest.New().Handler(suite.handler).Patch("/api/"+entity+"/exists").Header("X-API-Key", apiKey).
+			JSON(map[string]any{"Comment": "saved"}).
+			Expect(suite.T()).Status(http.StatusOK).Body(`{"RowAffected": 1}`).End()
+	}
+	item, err := suite.DataClient.GetItem(ctx, "exists")
+	suite.Require().NoError(err)
+	suite.Equal("saved", item.Comment)
+	user, err := suite.DataClient.GetUser(ctx, "exists")
+	suite.Require().NoError(err)
+	suite.Equal("saved", user.Comment)
+}
+
 func (suite *ServerTestSuite) TestModifyItemReindexes() {
 	suite.enableIncrementalItemToItem()
 	ctx := suite.T().Context()
