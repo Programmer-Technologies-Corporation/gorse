@@ -19,8 +19,33 @@ Upstream commits are cherry-picked instead, with `-x` so each one names the
 upstream commit it came from, on a topic branch that is merged into `videohub`
 with **Rebase and merge** (a squash would fold upstream's commits into one).
 
-Last upstream commit reviewed: `24e22a8` (build: keep Go build caches in Docker
-layers, #1413). The following compatible changes after the previous `bc8ca79`
+Last upstream commit reviewed: `4598cf33` (contiguous batch matrix products,
+#1450). Of the 25 commits after `24e22a8`, this sync includes eight:
+
+- `670c53fd` removes the unused in-memory ANN implementation. The production
+  `hnsw://` store lives separately in `storage/vectors`.
+- `844a4f9f` keeps the computation graph alive during backpropagation and
+  `4598cf33` schedules contiguous batches of matrix products. The latter uses
+  the fork's float32 slices so the persisted tensor format stays unchanged.
+- `26be08c9` rejects malformed LibFM rows and `ef05eb6f` fixes the ARM64
+  Euclidean assembly stack frame.
+- `f35840ee` drains worker progress and delivers the final callback before
+  returning, including on cancellation.
+- `67f67acf` and `1917102b` update QEMU installation and the Redis test fixture.
+  The fork has no upstream Actions lockfile.
+
+The embedding refresh changes depend on the previously deferred `UpdateAt`
+schema. Reading query vectors from data and changing distance conventions
+need separate evaluation against the fork's fallback and HNSW paths, which
+return negative squared Euclidean scores for embedding neighbors. In particular,
+switching to cosine can change neighbor order. The FP16 tensor representation,
+random generator change and JSON Merge Patch would change model encoding,
+seeded training or label update semantics. Other skipped changes concern
+unused vector backends, the Go client, logging, lint and Windows publishing.
+
+### Previous review through `24e22a8`
+
+The following compatible changes after the previous `bc8ca79`
 checkpoint are included, with their original commits recorded by `cherry-pick
 -x`: `fe13232` (batch AFM materialization), `dc18f93` (pipelined Redis score
 scans), `37ee00e` (direct feedback-item lookup), `882f428` (compact item

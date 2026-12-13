@@ -287,6 +287,36 @@ func BenchmarkMatMul64(b *testing.B) {
 	}
 }
 
+func TestBatchMatMulRanges(t *testing.T) {
+	// Use unequal dimensions so an incorrect leading dimension is visible.
+	matrix := func(rows, cols int, transpose bool) *Tensor {
+		if transpose {
+			rows, cols = cols, rows
+		}
+		values := make([]float32, 5*rows*cols)
+		for i := range values {
+			values[i] = float32(i + 1)
+		}
+		return NewTensor(values, 5, rows, cols)
+	}
+	for _, ta := range []bool{false, true} {
+		for _, tb := range []bool{false, true} {
+			a, b := matrix(2, 3, ta), matrix(3, 4, tb)
+			var want []float32
+			for i := range 5 {
+				x := NewTensor(a.data[i*6:(i+1)*6], a.shape[1:]...)
+				y := NewTensor(b.data[i*12:(i+1)*12], b.shape[1:]...)
+				want = append(want, x.matMul(y, ta, tb, 1).data...)
+			}
+			for _, jobs := range []int{0, 2, 8} {
+				got := a.batchMatMul(b, ta, tb, jobs)
+				assert.Equal(t, []int{5, 2, 4}, got.shape)
+				assert.Equal(t, want, got.data, "transpose=(%t,%t) jobs=%d", ta, tb, jobs)
+			}
+		}
+	}
+}
+
 func BenchmarkBatchMatMulLegacy64(b *testing.B) {
 	x := Rand(nil, 64, 64, 64)
 	y := Rand(nil, 64, 64, 64)
