@@ -36,6 +36,7 @@ func (s *MasterTestSuite) SetupSuite() {
 }
 
 func (s *MasterTestSuite) SetupTest() {
+	s.masterState = new(masterState)
 	log.SetTestLogger(s.T())
 	// open database
 	var err error

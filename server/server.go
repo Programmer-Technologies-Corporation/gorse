@@ -255,7 +255,7 @@ func (s *Server) applyConfig(raw string) error {
 	next.DataClient, next.CacheClient, next.VectorClient = stores.Data, stores.Cache, stores.Vectors
 	next.WebService = new(restful.WebService)
 	container := restful.NewContainer()
-	next.registerRoutes(container)
+	next.RegisterRoutes(container)
 
 	s.mu.Lock()
 	old := s.stores

@@ -26,7 +26,7 @@ func TestMasterRepairsRolledBackItemEmbeddings(t *testing.T) {
 	root := t.TempDir()
 	cfg := config.ItemToItemConfig{Name: "recovery", Type: "embedding", Column: "item.Labels.embedding"}
 	collection := vectors.ItemToItemCollection(cfg.Name)
-	m := &Master{tracer: monitor.NewTracer(t.Name())}
+	m := &Master{masterState: &masterState{tracer: monitor.NewTracer(t.Name())}}
 	m.Config = config.GetDefaultConfig()
 	m.Config.Master.NumJobs = 4
 	m.Config.Recommend.ItemToItem = []config.ItemToItemConfig{cfg}

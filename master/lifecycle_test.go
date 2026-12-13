@@ -17,12 +17,17 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/emicklei/go-restful/v3"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/protocol"
 	"github.com/gorse-io/gorse/storage/meta"
 	"github.com/stretchr/testify/require"
 )
@@ -73,4 +78,51 @@ func TestStoredOverrideIsValidatedBeforePublication(t *testing.T) {
 	require.NoError(t, m.metaStore.Put(meta.RECOMMEND_CONFIG, string(raw)))
 	require.NoError(t, m.applyRecommendOverride(cfg))
 	require.Equal(t, 211, cfg.Recommend.CacheSize)
+}
+
+func TestMasterConfigPublication(t *testing.T) {
+	log.SetTestLogger(t)
+	m := newMockMasterRPC(t)
+	defer m.metaStore.Close()
+	m.Config.Master.DashboardUserName = "operator"
+	m.Config.Server.APIKey = "first"
+	m.WebService = new(restful.WebService)
+	m.handler = m.newHandler()
+	m.active.Store(&m.Master)
+	previous := m.current()
+	get := func(node *Master, key string) int {
+		req := httptest.NewRequest(http.MethodGet, "/api/item/item/neighbors/", nil)
+		req.Header.Set("X-API-Key", key)
+		response := httptest.NewRecorder()
+		node.handler.ServeHTTP(response, req)
+		return response.Code
+	}
+	// An authorized request reaches the unconfigured recommender (404).
+	require.Equal(t, http.StatusNotFound, get(previous, "first"))
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 30 {
+			node := m.current()
+			if get(node, node.Config.Server.APIKey) != http.StatusNotFound {
+				t.Error("a request changed configuration during dispatch")
+			}
+		}
+	})
+	for _, key := range []string{"second", "third", "fourth"} {
+		next := *m.current().Config
+		next.Server.APIKey = key
+		m.configMu.Lock()
+		m.publishConfig(&next)
+		m.configMu.Unlock()
+	}
+	wg.Wait()
+	require.Equal(t, http.StatusNotFound, get(previous, "first"))
+	require.Equal(t, http.StatusUnauthorized, get(m.current(), "first"))
+	require.Equal(t, http.StatusNotFound, get(m.current(), "fourth"))
+	metadata, err := m.GetMeta(t.Context(), &protocol.NodeInfo{Uuid: "one", NodeType: protocol.NodeType_Server})
+	require.NoError(t, err)
+	var cfg config.Config
+	require.NoError(t, json.Unmarshal([]byte(metadata.Config), &cfg))
+	require.Equal(t, "fourth", cfg.Server.APIKey)
+	require.Same(t, previous.masterState, m.current().masterState)
 }

@@ -28,7 +28,7 @@ import (
 
 func TestOptimizationPeriodBoundary(t *testing.T) {
 	now := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
-	m := Master{optimizationNow: func() time.Time { return now }}
+	m := Master{masterState: &masterState{optimizationNow: func() time.Time { return now }}}
 	runs := 0
 	run := func() error {
 		return m.runOptimizationTask(context.Background(), "period_boundary", 6*time.Hour,
@@ -59,7 +59,7 @@ func TestOptimizationPeriodBoundary(t *testing.T) {
 func TestOptimizationPeriodsAreIndependent(t *testing.T) {
 	start := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
 	now := start
-	m := Master{optimizationNow: func() time.Time { return now }}
+	m := Master{masterState: &masterState{optimizationNow: func() time.Time { return now }}}
 	var collaborative, ranker []int
 	for hour := 0; hour <= 6; hour++ {
 		now = start.Add(time.Duration(hour) * time.Hour)
@@ -96,7 +96,7 @@ func TestOptimizationUnsuccessfulWorkDoesNotConsumePeriod(t *testing.T) {
 	for _, scenario := range []string{"empty", "error", "panic", "cancel_before", "cancel_during"} {
 		t.Run(scenario, func(t *testing.T) {
 			now := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
-			m := Master{optimizationNow: func() time.Time { return now }}
+			m := Master{masterState: &masterState{optimizationNow: func() time.Time { return now }}}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if scenario == "cancel_before" {
@@ -143,7 +143,7 @@ func TestOptimizationUnsuccessfulWorkDoesNotConsumePeriod(t *testing.T) {
 
 func TestOptimizationFailureDoesNotBlockOtherModel(t *testing.T) {
 	now := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
-	m := Master{optimizationNow: func() time.Time { return now }}
+	m := Master{masterState: &masterState{optimizationNow: func() time.Time { return now }}}
 	require.Error(t, m.runOptimizationTask(context.Background(), "period_failed_cf", time.Hour,
 		&m.collaborativeFilteringLastOptimize, func() (bool, error) { return false, errors.New("failed") }))
 	require.NoError(t, m.runOptimizationTask(context.Background(), "period_successful_ctr", time.Hour,

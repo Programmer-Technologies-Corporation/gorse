@@ -83,6 +83,15 @@ type DatasetSnapshot struct {
 type Master struct {
 	protocol.UnimplementedMasterServer
 	server.RestServer
+	*masterState
+	handler http.Handler
+}
+
+// A reload replaces the routes and config together. Models, clients, task
+// checkpoints and mutexes belong to the process and outlive each set of routes.
+type masterState struct {
+	configMu sync.Mutex // serialize persisted overrides and file reloads
+	active   atomic.Pointer[Master]
 
 	tracer         *monitor.Monitor
 	remoteProgress sync.Map
@@ -90,7 +99,6 @@ type Master struct {
 	configPath     string
 	standalone     bool
 	openAIClient   *openai.Client
-	ConfigMutex    sync.RWMutex
 
 	// cluster meta cache
 	metaStore  meta.Database
@@ -160,12 +168,18 @@ func NewMaster(cfg *config.Config, cacheFolder string, standalone bool, configPa
 
 	duration := min(cfg.Recommend.Collaborative.FitPeriod, cfg.Recommend.Ranker.FitPeriod)
 	m := &Master{
-		// create task monitor
-		cachePath:    cacheFolder,
-		configPath:   configPath,
-		standalone:   standalone,
-		tracer:       monitor.NewTracer("master"),
-		openAIClient: openai.NewClientWithConfig(clientConfig),
+		masterState: &masterState{
+			cachePath:         cacheFolder,
+			configPath:        configPath,
+			standalone:        standalone,
+			tracer:            monitor.NewTracer("master"),
+			openAIClient:      openai.NewClientWithConfig(clientConfig),
+			ticker:            time.NewTicker(duration),
+			scheduled:         make(chan struct{}, 1),
+			stopped:           make(chan struct{}),
+			backgroundContext: backgroundContext,
+			backgroundCancel:  backgroundCancel,
+		},
 		RestServer: server.RestServer{
 			Config:       cfg,
 			CacheClient:  cache.NoDatabase{},
@@ -175,11 +189,6 @@ func NewMaster(cfg *config.Config, cacheFolder string, standalone bool, configPa
 			HttpPort:     cfg.Master.HttpPort,
 			WebService:   new(restful.WebService),
 		},
-		ticker:            time.NewTicker(duration),
-		scheduled:         make(chan struct{}, 1),
-		stopped:           make(chan struct{}),
-		backgroundContext: backgroundContext,
-		backgroundCancel:  backgroundCancel,
 	}
 	return m
 }
@@ -207,7 +216,32 @@ func (m *Master) applyRecommendOverride(cfg *config.Config) error {
 	return nil
 }
 
+// current pins a single configuration for a request, a heartbeat or a task cycle.
+func (m *Master) current() *Master {
+	if live := m.active.Load(); live != nil {
+		return live
+	}
+	return m
+}
+
+// Call with configMu held. Reuse the REST item reservations across reloads.
+func (m *Master) publishConfig(cfg *config.Config) {
+	live := m.active.Load()
+	if live == nil {
+		// No HTTP listener has been started yet.
+		m.Config = cfg
+		return
+	}
+	next := &Master{RestServer: live.RestServer, masterState: m.masterState}
+	next.Config = cfg
+	next.WebService = new(restful.WebService)
+	next.handler = next.newHandler()
+	m.active.Store(next)
+}
+
 func (m *Master) reloadConfigFromFile() error {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
 	newConfig, err := config.LoadConfig(m.configPath)
 	if err != nil {
 		return errors.WithStack(err)
@@ -215,9 +249,7 @@ func (m *Master) reloadConfigFromFile() error {
 	if err = m.applyRecommendOverride(newConfig); err != nil {
 		return errors.WithStack(err)
 	}
-	m.ConfigMutex.Lock()
-	m.Config = newConfig
-	m.ConfigMutex.Unlock()
+	m.publishConfig(newConfig)
 
 	select {
 	case m.scheduled <- struct{}{}:
@@ -414,7 +446,14 @@ func (m *Master) Serve() {
 
 	// Finish initializing both servers before starting listeners or the
 	// config watcher. Serve owns shutdown, including early interrupts.
-	httpServer := m.newHTTPServer()
+	m.handler = m.newHandler()
+	m.active.Store(m)
+	httpServer := &http.Server{
+		Addr: fmt.Sprintf("%s:%d", m.HttpHost, m.HttpPort),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			m.current().handler.ServeHTTP(w, r)
+		}),
+	}
 	rpcServer, lis := m.newRPCServer()
 	m.backgroundWaitGroup.Go(func() {
 		if err := rpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -531,7 +570,7 @@ func (m *Master) RunTasksLoop() {
 		m.cancelMu.Lock()
 		m.cancel = cancel
 		m.cancelMu.Unlock()
-		err := m.runLoadDatasetTask(ctx)
+		err := m.current().runLoadDatasetTask(ctx)
 		cancel()
 		if m.backgroundContext.Err() != nil {
 			return
