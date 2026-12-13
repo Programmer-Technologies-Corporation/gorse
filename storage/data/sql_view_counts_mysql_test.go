@@ -133,6 +133,7 @@ func TestMySQLIdenticalItemProjectionAndLabelPatchArePersistentNoOps(t *testing.
 	ctx := context.Background()
 	_, modern, _, _ := countFixture(t)
 	require.NoError(t, modern.Init())
+	require.ErrorIs(t, modern.ModifyItem(ctx, "missing", data.ItemPatch{Labels: map[string]any{"label": "x"}}), storage.ErrNotFound)
 	item := data.Item{
 		ItemId: "stable", Categories: []string{"video"},
 		Timestamp: time.Date(2026, 10, 25, 20, 0, 0, 987654321, time.UTC),

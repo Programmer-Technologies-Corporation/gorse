@@ -29,7 +29,6 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/common/jsonutil"
-	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/storage"
 	_ "github.com/lib/pq"
@@ -1152,12 +1151,26 @@ func (d *SQLDatabase) ModifyItem(ctx context.Context, itemId string, patch ItemP
 	return d.modifyItemColumns(d.gormDB.WithContext(ctx), itemId, patch)
 }
 
-func (d *SQLDatabase) modifyItemColumns(tx *gorm.DB, itemId string, patch ItemPatch) error {
-	// ignore empty patch
-	if patch.IsHidden == nil && patch.Categories == nil && patch.Labels == nil && patch.Comment == nil && patch.Timestamp == nil {
-		log.Logger().Debug("empty item patch")
-		return nil
+// updateExisting applies a patch to a single primary key. MySQL returns zero
+// affected rows for an identical value, so verify existence only on a no-op.
+func updateExisting(row *gorm.DB, attributes map[string]any) error {
+	if len(attributes) > 0 {
+		result := row.Session(&gorm.Session{}).Updates(attributes)
+		if result.Error != nil || result.RowsAffected > 0 {
+			return errors.WithStack(result.Error)
+		}
 	}
+	var count int64
+	if err := row.Count(&count).Error; err != nil {
+		return errors.WithStack(err)
+	}
+	if count == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
+}
+
+func (d *SQLDatabase) modifyItemColumns(tx *gorm.DB, itemId string, patch ItemPatch) error {
 	attributes := make(map[string]any)
 	if patch.IsHidden != nil {
 		if *patch.IsHidden {
@@ -1174,14 +1187,16 @@ func (d *SQLDatabase) modifyItemColumns(tx *gorm.DB, itemId string, patch ItemPa
 		attributes["comment"] = *patch.Comment
 	}
 	if patch.Labels != nil {
-		text, _ := jsonutil.Marshal(patch.Labels)
+		text, err := jsonutil.Marshal(patch.Labels)
+		if err != nil {
+			return errors.Wrap(storage.ErrInvalidArgument, "cannot encode item labels")
+		}
 		attributes["labels"] = string(text)
 	}
 	if patch.Timestamp != nil {
 		attributes["time_stamp"] = d.normalizeTimestampForWrite(*patch.Timestamp)
 	}
-	err := tx.Model(&SQLItem{ItemId: itemId}).Updates(attributes).Error
-	return errors.WithStack(err)
+	return updateExisting(tx.Model(&SQLItem{}).Where("item_id = ?", itemId), attributes)
 }
 
 // GetItems returns items from MySQL.
@@ -1424,21 +1439,18 @@ func (d *SQLDatabase) GetUser(ctx context.Context, userId string) (User, error) 
 
 // ModifyUser modify a user in MySQL.
 func (d *SQLDatabase) ModifyUser(ctx context.Context, userId string, patch UserPatch) error {
-	// ignore empty patch
-	if patch.Labels == nil && patch.Comment == nil {
-		log.Logger().Debug("empty user patch")
-		return nil
-	}
 	attributes := make(map[string]any)
 	if patch.Comment != nil {
 		attributes["comment"] = *patch.Comment
 	}
 	if patch.Labels != nil {
-		text, _ := jsonutil.Marshal(patch.Labels)
+		text, err := jsonutil.Marshal(patch.Labels)
+		if err != nil {
+			return errors.Wrap(storage.ErrInvalidArgument, "cannot encode user labels")
+		}
 		attributes["labels"] = string(text)
 	}
-	err := d.gormDB.WithContext(ctx).Model(&SQLUser{UserId: userId}).Updates(attributes).Error
-	return errors.WithStack(err)
+	return updateExisting(d.gormDB.WithContext(ctx).Model(&SQLUser{}).Where("user_id = ?", userId), attributes)
 }
 
 // GetUsers returns users from MySQL.
