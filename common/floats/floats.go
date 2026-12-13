@@ -15,6 +15,7 @@
 package floats
 
 import (
+	"encoding/json"
 	"reflect"
 
 	"github.com/chewxy/math32"
@@ -46,6 +47,16 @@ func FromAny(v any) ([]uint16, bool) {
 		return typed, true
 	case []float32:
 		return FromFloat32(typed), true
+	case []any:
+		values := make([]float32, len(typed))
+		for i, element := range typed {
+			value, ok := anyToFloat32(element)
+			if !ok {
+				return nil, false
+			}
+			values[i] = value
+		}
+		return FromFloat32(values), true
 	case nil:
 		return nil, false
 	}
@@ -66,6 +77,9 @@ func FromAny(v any) ([]uint16, bool) {
 
 func anyToFloat32(v any) (float32, bool) {
 	switch typed := v.(type) {
+	case json.Number:
+		value, err := typed.Float64()
+		return float32(value), err == nil
 	case float32:
 		return typed, true
 	case float64:

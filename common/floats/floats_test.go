@@ -15,6 +15,7 @@
 package floats
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 
@@ -85,6 +86,8 @@ func TestFromAny(t *testing.T) {
 		{name: "int64 slice", input: []int64{-1, 0, 2}, expected: FromFloat32([]float32{-1, 0, 2}), ok: true},
 		{name: "mixed any slice", input: []any{float32(0.1), float64(0.2), int(0), int32(1), int64(2)}, expected: FromFloat32([]float32{0.1, 0.2, 0, 1, 2}), ok: true},
 		{name: "empty any slice", input: []any{}, expected: []uint16{}, ok: true},
+		{name: "JSON numbers", input: []any{json.Number("0.1"), 0.2, json.Number("3e-1")}, expected: FromFloat32(floatSlice), ok: true},
+		{name: "invalid JSON number", input: []any{json.Number("oops")}, ok: false},
 		{name: "invalid element", input: []any{float32(0.1), "string"}, ok: false},
 		{name: "nil element", input: []any{float32(0.1), nil}, ok: false},
 		{name: "nil", input: nil, ok: false},
