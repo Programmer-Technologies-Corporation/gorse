@@ -99,6 +99,26 @@ func TestWorkerWaitsForInitialEmbeddingIndex(t *testing.T) {
 	require.Empty(t, w.recommendChan, "ordinary heartbeats must not schedule extra work")
 }
 
+func TestIndexReadyDuringFailedModelDownload(t *testing.T) {
+	w := newReloadWorker(t)
+	meta := &protocol.Meta{Me: "a", Workers: []string{"a"}, Config: marshal(t, config.GetDefaultConfig()), ItemIndexBuilding: true, ClickThroughRateModelId: 3}
+	require.NoError(t, w.applyMeta(meta))
+	w.blobStore = &blockingModelStore{} // Empty reader for model 3.
+	meta.ItemIndexBuilding = false
+	require.NoError(t, w.applyMeta(meta))
+	require.Empty(t, w.recommendChan, "give the model a chance to load first")
+	var wg sync.WaitGroup
+	wg.Go(w.Pull)
+	defer func() { w.Shutdown(); wg.Wait() }()
+	select {
+	case <-w.recommendChan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed download consumed the index-ready notification")
+	}
+	require.Zero(t, w.clickThroughRateModelId)
+	require.False(t, w.pullModels(), "a later failure must not trigger another run")
+}
+
 func TestWorkerRegistrationAndReload(t *testing.T) {
 	w := newReloadWorker(t)
 	require.Nil(t, w.startRun())

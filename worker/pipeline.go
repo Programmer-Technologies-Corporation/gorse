@@ -273,6 +273,9 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 		if p.Config.Recommend.Ranker.Type == "fm" && p.ClickThroughRateModel != nil && !p.ClickThroughRateModel.Invalid() {
 			results, err = p.rankByClickTroughRate(ctx, p.ClickThroughRateModel, &user, candidates, itemCache, recommendTime)
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				// VideoHub fork: a failing ranker degrades to the unranked
 				// candidate order instead of leaving the user without
 				// recommendations.
@@ -304,6 +307,9 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 		}
 
 		// cache recommendation
+		if ctx.Err() != nil {
+			return
+		}
 		if err = p.CacheClient.AddScores(ctx, cache.Recommend, userId, results); err != nil {
 			log.Logger().Error("failed to cache recommendation", zap.Error(err))
 			return
