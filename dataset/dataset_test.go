@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -165,6 +166,33 @@ func TestDataset_GetUserColumnValuesIDF(t *testing.T) {
 	assert.Len(t, idf, 4)
 	assert.InDelta(t, math32.Log(2), idf[0], 1e-6)
 	assert.InDelta(t, math32.Log(3), idf[1], 1e-6)
+}
+
+func TestConcurrentFeedbackFrequencies(t *testing.T) {
+	d := NewDataset(time.Now(), 1, 2)
+	d.AddUser(data.User{UserId: "user"})
+	d.AddItem(data.Item{ItemId: "a"})
+	d.AddItem(data.Item{ItemId: "b"})
+	var group sync.WaitGroup
+	for i := range 8 {
+		group.Go(func() {
+			for range 500 {
+				d.AddFeedbackByIndex(0, int32(i%2), time.Unix(int64(i%2), 0))
+			}
+		})
+	}
+	group.Wait()
+	assert.Equal(t, 4000, d.CountFeedback())
+	assert.EqualValues(t, 4000, d.GetUserDict().Freq(0))
+	for item := range 2 {
+		assert.EqualValues(t, 2000, d.GetItemDict().Freq(int32(item)))
+		assert.Len(t, d.GetItemFeedback()[item], 2000)
+	}
+	assert.Len(t, d.GetUserFeedback()[0], 4000)
+	assert.Len(t, d.timestamps[0], 4000)
+	for i, item := range d.GetUserFeedback()[0] {
+		assert.EqualValues(t, item, d.timestamps[0][i].Unix())
+	}
 }
 
 func TestDataset_AddFeedback(t *testing.T) {

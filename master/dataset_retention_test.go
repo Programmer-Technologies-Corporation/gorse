@@ -60,6 +60,7 @@ type retentionStreamStore struct {
 	data.Database
 	n, dim                int
 	malformed, noFeedback bool
+	failFeedback          string
 	phase, release        chan struct{}
 	once                  sync.Once
 	mu                    sync.Mutex
@@ -141,6 +142,14 @@ func (d *retentionStreamStore) GetFeedbackStream(ctx context.Context, _ int, opt
 	d.mu.Lock()
 	d.scans = append(d.scans, scan)
 	d.mu.Unlock()
+	if d.failFeedback != "" && scan.BeginItemId != nil && *scan.BeginItemId == "item-000000" &&
+		len(scan.FeedbackTypes) == 1 && scan.FeedbackTypes[0].FeedbackType == d.failFeedback {
+		out, errs := make(chan []data.Feedback), make(chan error, 1)
+		close(out)
+		errs <- fmt.Errorf("failed %s shard", d.failFeedback)
+		close(errs)
+		return out, errs
+	}
 	if d.phase != nil {
 		d.once.Do(func() {
 			close(d.phase)
@@ -250,6 +259,21 @@ func retentionDigest(t *testing.T, ranking *dataset.Dataset, click *ctr.Dataset,
 	encoded, err := json.Marshal(result)
 	require.NoError(t, err)
 	return fmt.Sprintf("%x", sha256.Sum256(encoded))
+}
+
+func TestParallelFeedbackReadFailure(t *testing.T) {
+	for _, kind := range []string{"negative", "positive", "read"} {
+		t.Run(kind, func(t *testing.T) {
+			store := &retentionStreamStore{n: 12, dim: 4, failFeedback: kind}
+			m, recommenders := retentionLoader(t, false, store.n)
+			m.Config.Master.NumJobs = 4
+			m.OnSnapshot = func(DatasetSnapshot) { t.Error("partial dataset reported as successful") }
+			_, _, err := m.LoadDataFromDatabase(t.Context(), store,
+				retentionTypes("positive"), retentionTypes("negative"), retentionTypes("read"),
+				0, 0, NewOnlineEvaluator(nil, nil), recommenders)
+			require.ErrorContains(t, err, "failed "+kind+" shard")
+		})
+	}
 }
 
 func TestDatasetSnapshotDoesNotChangeTrainingInputs(t *testing.T) {

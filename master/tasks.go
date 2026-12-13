@@ -406,7 +406,7 @@ func (m *Master) LoadDataFromDatabase(
 		}
 		span.Add(len(users))
 	}
-	if err = <-errChan; err != nil {
+	if err := <-errChan; err != nil {
 		return nil, nil, errors.WithStack(err)
 	}
 	log.Logger().Debug("pulled users from database",
@@ -496,7 +496,7 @@ func (m *Master) LoadDataFromDatabase(
 		}
 		span.Add(len(batchItems))
 	}
-	if err = <-errChan; err != nil {
+	if err := <-errChan; err != nil {
 		return nil, nil, errors.WithStack(err)
 	}
 	log.Logger().Debug("pulled items from database",
@@ -580,7 +580,7 @@ func (m *Master) LoadDataFromDatabase(
 				}
 				span.Add(len(feedback))
 			}
-			if err = <-errChan; err != nil {
+			if err := <-errChan; err != nil {
 				return errors.WithStack(err)
 			}
 			return nil
@@ -655,7 +655,7 @@ func (m *Master) LoadDataFromDatabase(
 					itemFeedback = append(itemFeedback, f)
 				}
 				itemGroupIndex = itemPositions[itemIndex]
-				dataSet.AddFeedback(f.UserId, f.ItemId, f.Timestamp)
+				dataSet.AddFeedbackByIndex(userIndex, itemIndex, f.Timestamp)
 			}
 			span.Add(len(feedback))
 		}
@@ -676,7 +676,7 @@ func (m *Master) LoadDataFromDatabase(
 				itemGroups[i][index] = data.Item{ItemId: itemGroups[i][index].ItemId} // release memory
 			}
 		}
-		if err = <-errChan; err != nil {
+		if err := <-errChan; err != nil {
 			return errors.WithStack(err)
 		}
 		return nil
@@ -736,7 +736,7 @@ func (m *Master) LoadDataFromDatabase(
 			}
 			span.Add(len(feedback))
 		}
-		if err = <-errChan; err != nil {
+		if err := <-errChan; err != nil {
 			return errors.WithStack(err)
 		}
 		return nil

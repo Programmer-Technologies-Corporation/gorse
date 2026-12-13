@@ -230,13 +230,22 @@ func (d *Dataset) AddItem(item data.Item) {
 }
 
 func (d *Dataset) AddFeedback(userId, itemId string, timestamp time.Time) {
-	userIndex := d.userDict.Add(userId)
-	itemIndex := d.itemDict.Add(itemId)
+	d.AddFeedbackByIndex(d.userDict.AddNoCount(userId), d.itemDict.AddNoCount(itemId), timestamp)
+}
+
+// AddFeedbackByIndex accepts rows concurrently after user and item registration
+// is complete. Keep each frequency and its feedback list under the same lock.
+func (d *Dataset) AddFeedbackByIndex(userIndex, itemIndex int32, timestamp time.Time) {
+	d.itemDict.Lock(itemIndex)
+	d.itemDict.cnt[itemIndex]++
 	d.itemFeedback[itemIndex] = append(d.itemFeedback[itemIndex], userIndex)
+	d.itemDict.Unlock(itemIndex)
+
 	d.userDict.Lock(userIndex)
-	defer d.userDict.Unlock(userIndex)
+	d.userDict.cnt[userIndex]++
 	d.userFeedback[userIndex] = append(d.userFeedback[userIndex], itemIndex)
 	d.timestamps[userIndex] = append(d.timestamps[userIndex], timestamp)
+	d.userDict.Unlock(userIndex)
 	d.numFeedback.Add(1)
 }
 

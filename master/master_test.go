@@ -57,6 +57,7 @@ func (s *MasterTestSuite) SetupTest() {
 }
 
 func (s *MasterTestSuite) TearDownTest() {
+	s.backgroundWaitGroup.Wait()
 	s.NoError(s.DataClient.Close())
 	s.NoError(s.CacheClient.Close())
 	s.NoError(s.VectorClient.Close())
