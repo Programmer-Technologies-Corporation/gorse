@@ -83,7 +83,7 @@ type RestServer struct {
 	CacheClient  cache.Database
 	DataClient   data.Database
 	VectorClient vectors.Database
-	itemWrites   itemWrites
+	itemWrites   *itemWrites
 
 	HttpHost string
 	HttpPort int
@@ -108,6 +108,17 @@ func (r *countingReadCloser) Read(p []byte) (int, error) {
 
 // StartHttpServer starts the REST-ful API server.
 func (s *RestServer) StartHttpServer(container *restful.Container) {
+	s.registerRoutes(container)
+	s.HttpServer = &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", s.HttpHost, s.HttpPort),
+		Handler: container,
+	}
+	if err := s.HttpServer.ListenAndServe(); err != http.ErrServerClosed {
+		log.Logger().Fatal("failed to start http server", zap.Error(err))
+	}
+}
+
+func (s *RestServer) registerRoutes(container *restful.Container) {
 	// register restful APIs
 	s.CreateWebService()
 	container.Add(s.WebService)
@@ -147,18 +158,11 @@ func (s *RestServer) StartHttpServer(container *restful.Container) {
 		Container:      container}
 	container.Filter(cors.Filter)
 
-	log.Logger().Info("start http server",
+	log.Logger().Info("configured http server",
 		zap.String("url", fmt.Sprintf("http://%s:%d", s.HttpHost, s.HttpPort)),
 		zap.Strings("cors_methods", s.Config.Master.HttpCorsMethods),
 		zap.Strings("cors_domains", s.Config.Master.HttpCorsDomains),
 	)
-	s.HttpServer = &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", s.HttpHost, s.HttpPort),
-		Handler: container,
-	}
-	if err := s.HttpServer.ListenAndServe(); err != http.ErrServerClosed {
-		log.Logger().Fatal("failed to start http server", zap.Error(err))
-	}
 }
 
 func (s *RestServer) LogFilter(req *restful.Request, resp *restful.Response, chain *restful.FilterChain) {
@@ -222,9 +226,7 @@ func (s *RestServer) AuthFilter(req *restful.Request, resp *restful.Response, ch
 		chain.ProcessFilter(req, resp)
 		return
 	}
-	log.ResponseLogger(resp).Error("unauthorized",
-		zap.String("api_key", s.Config.Server.APIKey),
-		zap.String("X-API-Key", apikey))
+	log.ResponseLogger(resp).Warn("unauthorized", zap.String("route", req.SelectedRoutePath()))
 	if err := resp.WriteError(http.StatusUnauthorized, fmt.Errorf("unauthorized")); err != nil {
 		log.ResponseLogger(resp).Error("failed to write error", zap.Error(err))
 	}
@@ -244,6 +246,9 @@ func (s *RestServer) MetricsFilter(req *restful.Request, resp *restful.Response,
 
 // CreateWebService creates web service.
 func (s *RestServer) CreateWebService() {
+	if s.itemWrites == nil {
+		s.itemWrites = new(itemWrites)
+	}
 	// Create a server
 	ws := s.WebService
 	ws.Path("/api/").

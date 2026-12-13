@@ -88,9 +88,9 @@ func TestServer_Sync(t *testing.T) {
 		},
 	}
 	serv.Sync()
-	assert.Equal(t, master.dataTempFile, serv.dataPath)
-	assert.Equal(t, master.cacheTempFile, serv.cachePath)
-	assert.NoError(t, serv.DataClient.Close())
-	assert.NoError(t, serv.CacheClient.Close())
+	assert.Equal(t, master.dataTempFile, serv.Config.Database.DataStore)
+	assert.Equal(t, master.cacheTempFile, serv.Config.Database.CacheStore)
+	serv.stores.Release()
+	assert.NoError(t, conn.Close())
 	master.Stop()
 }

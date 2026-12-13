@@ -18,11 +18,10 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -31,8 +30,8 @@ import (
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/util"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/protocol"
-	"github.com/gorse-io/gorse/storage"
 	"github.com/gorse-io/gorse/storage/cache"
 	"github.com/gorse-io/gorse/storage/data"
 	"github.com/gorse-io/gorse/storage/vectors"
@@ -47,13 +46,12 @@ import (
 // Server manages states of a server node.
 type Server struct {
 	RestServer
-	traceConfig  config.TracingConfig
-	cachePath    string
-	cachePrefix  string
-	dataPath     string
-	dataPrefix   string
-	vectorPath   string
-	vectorPrefix string
+	// Sync is the sole publisher. Requests take a reference under mu, then
+	// use their immutable handler without blocking the next heartbeat.
+	mu           sync.Mutex
+	handler      http.Handler
+	stores       *cluster.Stores
+	configJSON   string
 	conn         *grpc.ClientConn
 	masterClient protocol.MasterClient
 	serverName   string
@@ -63,6 +61,7 @@ type Server struct {
 	testMode     bool
 	cacheFile    string
 	done         chan struct{}
+	stopped      chan struct{}
 	shutdown     sync.Once
 	syncWait     sync.WaitGroup
 }
@@ -82,6 +81,7 @@ func NewServer(
 		tlsConfig:  tlsConfig,
 		cacheFile:  cacheFile,
 		done:       make(chan struct{}),
+		stopped:    make(chan struct{}),
 		RestServer: RestServer{
 			Config:       config.GetDefaultConfig(),
 			CacheClient:  new(cache.NoDatabase),
@@ -89,7 +89,7 @@ func NewServer(
 			VectorClient: vectors.NoDatabase{},
 			HttpHost:     serverHost,
 			HttpPort:     serverPort,
-			WebService:   new(restful.WebService),
+			itemWrites:   new(itemWrites),
 		},
 	}
 	return s
@@ -97,6 +97,7 @@ func NewServer(
 
 // Serve starts a server node.
 func (s *Server) Serve() {
+	defer close(s.stopped)
 	var err error
 	s.serverName, err = s.ServerName()
 	if err != nil {
@@ -127,13 +128,46 @@ func (s *Server) Serve() {
 	}
 	s.masterClient = protocol.NewMasterClient(s.conn)
 
-	s.syncWait.Add(1)
-	go func() {
-		defer s.syncWait.Done()
-		s.Sync()
-	}()
-	container := restful.NewContainer()
-	s.StartHttpServer(container)
+	httpServer := &http.Server{
+		Addr:    net.JoinHostPort(s.HttpHost, strconv.Itoa(s.HttpPort)),
+		Handler: http.HandlerFunc(s.serveHTTP),
+	}
+	s.HttpServer = httpServer
+	s.syncWait.Go(s.Sync)
+	s.syncWait.Go(func() {
+		if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
+			log.Logger().Fatal("failed to start http server", zap.Error(err))
+		}
+	})
+	<-s.done
+	if err := httpServer.Shutdown(context.Background()); err != nil {
+		log.Logger().Error("failed to shutdown http server", zap.Error(err))
+	}
+	if err := s.conn.Close(); err != nil {
+		log.Logger().Error("failed to close master connection", zap.Error(err))
+	}
+	s.syncWait.Wait()
+	s.stores.Release()
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	handler := s.handler
+	if handler == nil {
+		s.mu.Unlock()
+		// Never expose the default unauthenticated API before registration.
+		if r.Method == http.MethodGet && r.URL.Path == "/api/health/live" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Ready":false}`))
+		} else {
+			http.Error(w, "waiting for master configuration", http.StatusServiceUnavailable)
+		}
+		return
+	}
+	stores := s.stores.Acquire()
+	s.mu.Unlock()
+	defer stores.Release()
+	handler.ServeHTTP(w, r)
 }
 
 func (s *Server) ServerName() (string, error) {
@@ -150,29 +184,8 @@ func (s *Server) ServerName() (string, error) {
 }
 
 func (s *Server) Shutdown() {
-	s.shutdown.Do(func() {
-		close(s.done)
-		if s.HttpServer != nil {
-			if err := s.HttpServer.Shutdown(context.TODO()); err != nil {
-				log.Logger().Error("failed to shutdown http server", zap.Error(err))
-			}
-		}
-		if s.conn != nil {
-			if err := s.conn.Close(); err != nil {
-				log.Logger().Error("failed to close master connection", zap.Error(err))
-			}
-		}
-		s.syncWait.Wait()
-		if err := s.DataClient.Close(); err != nil {
-			log.Logger().Error("failed to close data database", zap.Error(err))
-		}
-		if err := s.CacheClient.Close(); err != nil {
-			log.Logger().Error("failed to close cache database", zap.Error(err))
-		}
-		if err := s.VectorClient.Close(); err != nil {
-			log.Logger().Error("failed to close vector database", zap.Error(err))
-		}
-	})
+	s.shutdown.Do(func() { close(s.done) })
+	<-s.stopped
 }
 
 // Sync this server to the master.
@@ -180,91 +193,20 @@ func (s *Server) Sync() {
 	defer util.CheckPanic()
 	log.Logger().Info("start meta sync", zap.Duration("meta_timeout", s.Config.Master.MetaTimeout))
 	for {
-		var meta *protocol.Meta
-		var err error
-		if meta, err = s.masterClient.GetMeta(context.Background(),
-			&protocol.NodeInfo{
-				NodeType:      protocol.NodeType_Server,
-				Uuid:          s.serverName,
-				BinaryVersion: version.Version,
-				Hostname:      lo.Must(os.Hostname()),
-			}); err != nil {
-			log.Logger().Error("failed to get meta", zap.Error(err))
-			goto sleep
+		ctx, cancel := context.WithTimeout(context.Background(), s.Config.Master.MetaTimeout)
+		meta, err := s.masterClient.GetMeta(ctx, &protocol.NodeInfo{
+			NodeType:      protocol.NodeType_Server,
+			Uuid:          s.serverName,
+			BinaryVersion: version.Version,
+			Hostname:      lo.Must(os.Hostname()),
+		})
+		cancel()
+		if err == nil {
+			err = s.applyConfig(meta.Config)
 		}
-
-		// load master config
-		err = json.Unmarshal([]byte(meta.Config), &s.Config)
 		if err != nil {
-			log.Logger().Error("failed to parse master config", zap.Error(err))
-			goto sleep
+			log.Logger().Error("failed to sync server metadata", zap.Error(err))
 		}
-
-		// connect to data store
-		if s.dataPath != s.Config.Database.DataStore || s.dataPrefix != s.Config.Database.DataTablePrefix {
-			if strings.HasPrefix(s.Config.Database.DataStore, storage.SQLitePrefix) {
-				log.Logger().Info("connect cache store via master")
-				s.DataClient = data.NewProxyClient(s.conn)
-			} else {
-				log.Logger().Info("connect data store",
-					zap.String("database", log.RedactDBURL(s.Config.Database.DataStore)))
-				dataOpts := s.Config.Database.StorageOptions(s.Config.Database.DataStore)
-				if s.DataClient, err = data.Open(s.Config.Database.DataStore, s.Config.Database.DataTablePrefix, dataOpts...); err != nil {
-					log.Logger().Error("failed to connect data store", zap.Error(err))
-					goto sleep
-				}
-			}
-			s.dataPath = s.Config.Database.DataStore
-			s.dataPrefix = s.Config.Database.DataTablePrefix
-		}
-
-		// connect to cache store
-		if s.cachePath != s.Config.Database.CacheStore || s.cachePrefix != s.Config.Database.CacheTablePrefix {
-			if strings.HasPrefix(s.Config.Database.CacheStore, storage.SQLitePrefix) {
-				log.Logger().Info("connect cache store via master")
-				s.CacheClient = cache.NewProxyClient(s.conn)
-			} else {
-				log.Logger().Info("connect cache store",
-					zap.String("database", log.RedactDBURL(s.Config.Database.CacheStore)))
-				cacheOpts := s.Config.Database.StorageOptions(s.Config.Database.CacheStore)
-				if s.CacheClient, err = cache.Open(s.Config.Database.CacheStore, s.Config.Database.CacheTablePrefix, cacheOpts...); err != nil {
-					log.Logger().Error("failed to connect cache store", zap.Error(err))
-					goto sleep
-				}
-			}
-			s.cachePath = s.Config.Database.CacheStore
-			s.cachePrefix = s.Config.Database.CacheTablePrefix
-		}
-
-		// connect to vector store
-		if s.vectorPath != s.Config.Database.VectorStore || s.vectorPrefix != s.Config.Database.VectorTablePrefix {
-			if storage.IsEmbeddedVectorStore(s.Config.Database.VectorStore) {
-				log.Logger().Info("connect vector store via master")
-				s.VectorClient = vectors.NewProxyClient(s.conn)
-			} else {
-				if s.VectorClient, err = vectors.Open(s.Config.Database.VectorStore, s.Config.Database.VectorTablePrefix); err != nil {
-					log.Logger().Error("failed to connect vector store", zap.Error(err))
-					goto sleep
-				}
-			}
-			s.vectorPath = s.Config.Database.VectorStore
-			s.vectorPrefix = s.Config.Database.VectorTablePrefix
-		}
-
-		// create trace provider
-		if !s.traceConfig.Equal(s.Config.Tracing) {
-			log.Logger().Info("create trace provider", zap.Any("tracing_config", s.Config.Tracing))
-			tp, err := s.Config.Tracing.NewTracerProvider()
-			if err != nil {
-				log.Logger().Fatal("failed to create trace provider", zap.Error(err))
-			}
-			otel.SetTracerProvider(tp)
-			otel.SetErrorHandler(log.GetErrorHandler())
-			otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
-			s.traceConfig = s.Config.Tracing
-		}
-
-	sleep:
 		if s.testMode {
 			return
 		}
@@ -274,4 +216,41 @@ func (s *Server) Sync() {
 			return
 		}
 	}
+}
+
+func (s *Server) applyConfig(raw string) error {
+	if s.stores != nil && s.configJSON == raw {
+		return nil
+	}
+	cfg, stores, err := cluster.Connect(raw, s.stores, s.conn)
+	if err != nil {
+		return err
+	}
+	if s.stores == nil || !s.Config.Tracing.Equal(cfg.Tracing) {
+		tp, err := cfg.Tracing.NewTracerProvider()
+		if err != nil {
+			stores.Release()
+			return err
+		}
+		otel.SetTracerProvider(tp)
+		otel.SetErrorHandler(log.GetErrorHandler())
+		otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	}
+
+	// Route closures and CORS settings belong to this generation. Share the
+	// item reservations so overlapping writes still serialize across a reload.
+	next := s.RestServer
+	next.Config = cfg
+	next.DataClient, next.CacheClient, next.VectorClient = stores.Data, stores.Cache, stores.Vectors
+	next.WebService = new(restful.WebService)
+	container := restful.NewContainer()
+	next.registerRoutes(container)
+
+	s.mu.Lock()
+	old := s.stores
+	s.RestServer, s.configJSON = next, raw
+	s.handler, s.stores = container, stores
+	s.mu.Unlock()
+	old.Release()
+	return nil
 }
