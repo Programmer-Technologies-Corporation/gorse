@@ -130,6 +130,24 @@ func TestInvalidVectorStoreURLsDoNotExposeCredentials(t *testing.T) {
 	}
 }
 
+func TestFiniteFloat16(t *testing.T) {
+	// All 65,536 FP16 encodings in each word lane and each scalar tail
+	// position, with a non-aligned start and finite adjacent lanes.
+	values := []uint16{0, 0xfbff, 0x7bff, 0x8000, 1, 2, 3, 4, 5, 6, 7, 8}[1:]
+	for n := 0; n <= len(values); n++ {
+		require.True(t, FiniteFloat16(values[:n]))
+	}
+	for i, original := range values {
+		for bits := range 1 << 16 {
+			values[i] = uint16(bits)
+			if FiniteFloat16(values) != (bits&0x7c00 != 0x7c00) {
+				t.Fatalf("unexpected classification for %#04x at position %d", bits, i)
+			}
+		}
+		values[i] = original
+	}
+}
+
 func TestHalfBytes(t *testing.T) {
 	values := []uint16{0x0001, 0x3c00, 0x7e01, 0xffff}
 	encoded := Float16Bytes(values)

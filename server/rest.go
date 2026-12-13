@@ -1559,7 +1559,8 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 		items = append(items, dataItem)
 	}
 	parseTimestampTime := time.Since(start)
-	if err := s.validateItemEmbeddings(items); err != nil {
+	batches, err := s.prepareItemVectors(items, s.Config.VideoHub.EmbeddingDimensions)
+	if err != nil {
 		BadRequest(response, err)
 		return
 	}
@@ -1590,6 +1591,7 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 			return
 		}
 		items = persisted
+		batches, _ = s.prepareItemVectors(items, 0)
 	}
 	// Publish visibility only after validation and persistence. A rejected
 	// batch must leave cached scores for existing items untouched.
@@ -1601,7 +1603,7 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 			return
 		}
 	}
-	s.indexItemVectors(ctx, items)
+	s.publishItemVectors(ctx, batches)
 
 	// insert modify timestamp
 	values := make([]cache.Value, len(items))

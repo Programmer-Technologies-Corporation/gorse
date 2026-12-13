@@ -106,40 +106,37 @@ func TestItemEmbedding(t *testing.T) {
 	})
 }
 
-func TestIndexItemVector(t *testing.T) {
+func TestIndexItemVectors(t *testing.T) {
 	ctx := t.Context()
 	vectorClient, _ := newIncrementalFixture(t)
 	cfg := config.ItemToItemConfig{Name: "neighbors", Type: "embedding", Column: "item.Labels.embedding"}
 	now := time.Now()
-
-	// first write creates the collection
-	indexed, err := IndexItemVector(ctx, vectorClient, cfg, vectors.VectorConfig{}, &data.Item{
-		ItemId: "a", Labels: map[string]any{"embedding": []float32{1, 0}}, Categories: []string{"movie"},
-	}, now)
+	batch, err := PrepareItemVectors(cfg, []data.Item{
+		{ItemId: "a", Labels: map[string]any{"embedding": []float32{1, 0}}, Categories: []string{"movie"}},
+		{ItemId: "b"},
+		{ItemId: "c", Labels: map[string]any{"embedding": []float32{1, 0, 0}}},
+		{ItemId: "overflow", Labels: map[string]any{"embedding": []float32{1, 1e6}}},
+	}, 0)
 	require.NoError(t, err)
-	assert.True(t, indexed)
+	require.Equal(t, 1, batch.Skipped)
+	require.Equal(t, 1, batch.Invalid)
+	indexed, mismatch, err := batch.Index(ctx, vectorClient, vectors.VectorConfig{}, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, indexed)
+	require.Equal(t, 1, mismatch)
 	info, err := vectorClient.DescribeCollection(ctx, vectors.ItemToItemCollection("neighbors"))
 	require.NoError(t, err)
 	assert.Equal(t, 2, info.Dimension)
 	assert.Equal(t, vectors.Euclidean, info.Distance)
 
-	// items without embeddings are skipped without error
-	indexed, err = IndexItemVector(ctx, vectorClient, cfg, vectors.VectorConfig{}, &data.Item{ItemId: "b"}, now)
+	batch, err = PrepareItemVectors(cfg, []data.Item{
+		{ItemId: "a", Labels: map[string]any{"embedding": []float32{0, 1}}, IsHidden: true},
+	}, 2)
 	require.NoError(t, err)
-	assert.False(t, indexed)
-
-	// dimension mismatches are refused
-	_, err = IndexItemVector(ctx, vectorClient, cfg, vectors.VectorConfig{}, &data.Item{
-		ItemId: "c", Labels: map[string]any{"embedding": []float32{1, 0, 0}},
-	}, now)
-	assert.ErrorIs(t, err, ErrEmbeddingDimensionMismatch)
-
-	// writes are upserts
-	indexed, err = IndexItemVector(ctx, vectorClient, cfg, vectors.VectorConfig{}, &data.Item{
-		ItemId: "a", Labels: map[string]any{"embedding": []float32{0, 1}}, IsHidden: true,
-	}, now)
+	indexed, mismatch, err = batch.Index(ctx, vectorClient, vectors.VectorConfig{}, now)
 	require.NoError(t, err)
-	assert.True(t, indexed)
+	require.Equal(t, 1, indexed)
+	require.Zero(t, mismatch)
 	stored, err := vectorClient.GetVectors(ctx, vectors.ItemToItemCollection("neighbors"), []string{"a"})
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
@@ -147,6 +144,59 @@ func TestIndexItemVector(t *testing.T) {
 	count, err := vectorClient.CountVectors(ctx, vectors.ItemToItemCollection("neighbors"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
+}
+
+type incrementalStore struct {
+	vectors.Database
+	describes int
+	writes    []int
+}
+
+func (db *incrementalStore) DescribeCollection(context.Context, string) (*vectors.CollectionInfo, error) {
+	db.describes++
+	return &vectors.CollectionInfo{Dimension: 2, Distance: vectors.Euclidean}, nil
+}
+
+func (db *incrementalStore) AddVectors(ctx context.Context, name string, batch []vectors.Vector) error {
+	db.writes = append(db.writes, len(batch))
+	if len(db.writes) == 2 {
+		return errors.New("unavailable")
+	}
+	return db.Database.AddVectors(ctx, name, batch)
+}
+
+func TestIncrementalWriteBatches(t *testing.T) {
+	ctx := t.Context()
+	store := &incrementalStore{Database: openHNSWStore(t)}
+	defer store.Close()
+	cfg := config.ItemToItemConfig{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}
+	name := vectors.ItemToItemCollection(cfg.Name)
+	require.NoError(t, store.AddCollection(ctx, name, 2, vectors.Euclidean, vectors.VectorConfig{}))
+	items := make([]data.Item, 513)
+	for i := range items {
+		items[i] = data.Item{ItemId: fmt.Sprint(i), Labels: map[string]any{"embedding": []float32{1, 0}}}
+	}
+	batch, err := PrepareItemVectors(cfg, items, 2)
+	require.NoError(t, err)
+	now := time.Now().Truncate(time.Millisecond)
+	indexed, mismatch, err := batch.Index(ctx, store, vectors.VectorConfig{}, now)
+	require.ErrorContains(t, err, "unavailable")
+	require.Equal(t, 257, indexed)
+	require.Zero(t, mismatch)
+	require.Equal(t, 1, store.describes)
+	require.Equal(t, []int{256, 256, 1}, store.writes)
+	stored, err := store.GetVectors(ctx, name, []string{"0", "256", "512"})
+	require.NoError(t, err)
+	require.Len(t, stored, 2)
+	require.Equal(t, "0", stored[0].Id)
+	require.Equal(t, "512", stored[1].Id)
+	require.True(t, stored[1].Timestamp.Equal(now))
+	indexed, _, err = batch.Index(ctx, store, vectors.VectorConfig{}, now)
+	require.NoError(t, err)
+	require.Equal(t, len(items), indexed)
+	count, err := store.CountVectors(ctx, name)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(items)), count)
 }
 
 func TestEmbeddingNeighborWeights(t *testing.T) {
@@ -173,9 +223,11 @@ func TestEmbeddingNeighborWeights(t *testing.T) {
 		require.Equal(t, id, fallback[i].Id)
 		require.Equal(t, []float64{1, 1.0 / 3, 1.0 / 5}[i], fallback[i].Score)
 	}
-	indexed, err := IndexItemVector(ctx, store, cfg, vectors.VectorConfig{}, &seed, now)
+	batch, err := PrepareItemVectors(cfg, []data.Item{seed}, 2)
 	require.NoError(t, err)
-	require.True(t, indexed)
+	indexed, _, err := batch.Index(ctx, store, vectors.VectorConfig{}, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, indexed)
 	scores, used, err := QueryItemToItemWithFallback(ctx, store, nil, cfg, seed.ItemId, nil, 3, true)
 	require.NoError(t, err)
 	require.False(t, used)
@@ -195,9 +247,11 @@ func TestEmbeddingMetricRebuiltOnlyByMaster(t *testing.T) {
 	require.NoError(t, store.AddCollection(ctx, collection, 2, vectors.Cosine, vectors.VectorConfig{}))
 	require.NoError(t, store.AddVectors(ctx, collection, []vectors.Vector{{Id: "original", Values: []float32{1, 0}, Timestamp: now}}))
 	seed := data.Item{ItemId: "seed", Labels: map[string]any{"embedding": []float32{1, 0}}}
-	indexed, err := IndexItemVector(ctx, store, cfg, vectors.VectorConfig{}, &seed, now)
+	batch, err := PrepareItemVectors(cfg, []data.Item{seed}, 2)
+	require.NoError(t, err)
+	indexed, _, err := batch.Index(ctx, store, vectors.VectorConfig{}, now)
 	require.ErrorContains(t, err, "Euclidean")
-	require.False(t, indexed)
+	require.Zero(t, indexed)
 	original, err := store.GetVectors(ctx, collection, []string{"original"})
 	require.NoError(t, err)
 	require.Len(t, original, 1)
@@ -247,10 +301,11 @@ func TestQueryItemToItemWithFallback(t *testing.T) {
 	fallbackScores := scores
 
 	// once indexed, the indexed path must produce exactly the same scores
-	indexed, err := IndexItemVector(ctx, vectorClient, cfg, vectors.VectorConfig{},
-		&data.Item{ItemId: "new", Labels: map[string]any{"embedding": []float32{0, 0}}}, now)
+	batch, err := PrepareItemVectors(cfg, []data.Item{{ItemId: "new", Labels: map[string]any{"embedding": []float32{0, 0}}}}, 2)
 	require.NoError(t, err)
-	assert.True(t, indexed)
+	indexed, _, err := batch.Index(ctx, vectorClient, vectors.VectorConfig{}, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, indexed)
 	scores, usedFallback, err = QueryItemToItemWithFallback(ctx, vectorClient, dataClient, cfg, "new", nil, 10, true)
 	require.NoError(t, err)
 	assert.False(t, usedFallback)
@@ -487,16 +542,21 @@ func TestFeedbackNeighborsRespectCancellationAndEarlyStop(t *testing.T) {
 func TestVectorWriterStats(t *testing.T) {
 	ctx := t.Context()
 	vectorClient, _ := newIncrementalFixture(t)
-	writer := newSimilarityVectorWriter(ctx, vectorClient, "stats", vectors.Euclidean, vectors.VectorConfig{}, time.Now(), 10, false)
-	require.NoError(t, writer.Add(vectors.Vector{Id: "a", Values: []float32{1, 0}}))
-	require.NoError(t, writer.Add(vectors.Vector{Id: "b", Values: []float32{0, 1}}))
-	require.NoError(t, writer.Add(vectors.Vector{Id: "c", Values: []float32{0, 1, 1}}))
-	require.NoError(t, writer.Add(vectors.Vector{Id: "d"}))
+	now := time.Now().Truncate(time.Millisecond)
+	writer := newSimilarityVectorWriter(ctx, vectorClient, "stats", vectors.Euclidean, vectors.VectorConfig{}, now, 10, false)
+	require.NoError(t, writer.Add(vectors.Vector{Timestamp: now, Id: "a", Values: []float32{1, 0}}))
+	require.NoError(t, writer.Add(vectors.Vector{Timestamp: now, Id: "b", Values: []float32{0, 1}}))
+	require.NoError(t, writer.Add(vectors.Vector{Timestamp: now, Id: "c", Values: []float32{0, 1, 1}}))
+	require.NoError(t, writer.Add(vectors.Vector{Timestamp: now, Id: "d"}))
+	require.NoError(t, writer.Add(vectors.Vector{Timestamp: now, Id: "overflow", HValues: []uint16{0, 0x7c00}}))
 	require.NoError(t, writer.Clean())
 	added, skipped, invalid := writer.VectorWriterStats()
 	assert.Equal(t, 3, added)
 	assert.Equal(t, 1, skipped)
-	assert.Equal(t, 1, invalid)
+	assert.Equal(t, 2, invalid)
+	count, err := vectorClient.CountVectors(ctx, "stats")
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
 }
 
 func TestQueryItemToItemMissingCollection(t *testing.T) {

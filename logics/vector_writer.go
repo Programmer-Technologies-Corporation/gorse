@@ -79,7 +79,7 @@ type VectorWriter struct {
 }
 
 // VectorWriterStats reports how many vectors were accepted, how many items were
-// skipped for having no vector and how many were dropped for a dimension mismatch.
+// skipped for having no vector and how many had invalid values or dimensions.
 func (w *VectorWriter) VectorWriterStats() (added, skipped, invalid int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -124,6 +124,10 @@ func (w *VectorWriter) Add(vector vectors.Vector) error {
 	defer w.mu.Unlock()
 	if len(vector.HValues) > 0 {
 		if w.sparse {
+			return nil
+		}
+		if !vectors.FiniteFloat16(vector.HValues) {
+			w.invalid++
 			return nil
 		}
 	} else if w.sparse {
