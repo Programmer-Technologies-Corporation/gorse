@@ -1,10 +1,10 @@
 # VideoHub fork of Gorse
 
 This branch (`videohub`) carries the changes VideoHub needs on top of upstream
-`gorse-io/gorse` `master`. The goal is to stay rebaseable: features live in new
-files, hooks into upstream code are a few lines each, and every behavioural
-change is opt-in through the `[videohub]` config section. Panic boundaries and
-metrics are always on because they only add safety and observability.
+`gorse-io/gorse` `master`. The `[videohub]` section controls additional
+item endpoints, incremental indexing, embedding validation and
+query limits. Storage correctness fixes, panic boundaries and metrics apply
+to all deployments.
 
 ## Branch layout and syncing with upstream
 
@@ -15,33 +15,47 @@ metrics are always on because they only add safety and observability.
 
 The repository's ruleset requires linear history and forbids force pushes on
 every branch, so `videohub` can neither merge upstream nor be rebased onto it.
-Upstream commits are cherry-picked instead, with `-x` so each one names the
-upstream commit it came from, on a topic branch that is merged into `videohub`
-with **Rebase and merge** (a squash would fold upstream's commits into one).
+Cherry-pick compatible commits with `-x` on a topic branch. For partial ports,
+record the PR, source commit and reasons for the differences. Use **Rebase and
+merge** to preserve the individual commits.
 
-Last upstream commit reviewed: `4598cf33` (contiguous batch matrix products,
-#1450). Of the 25 commits after `24e22a8`, this sync includes eight:
+### Review through `4598cf33`
 
-- `670c53fd` removes the unused in-memory ANN implementation. The production
-  `hnsw://` store lives separately in `storage/vectors`.
-- `844a4f9f` keeps the computation graph alive during backpropagation and
-  `4598cf33` schedules contiguous batches of matrix products. The latter uses
-  the fork's float32 slices so the persisted tensor format stays unchanged.
-- `26be08c9` rejects malformed LibFM rows and `ef05eb6f` fixes the ARM64
-  Euclidean assembly stack frame.
-- `f35840ee` drains worker progress and delivers the final callback before
-  returning, including on cancellation.
-- `67f67acf` and `1917102b` update QEMU installation and the Redis test fixture.
-  The fork has no upstream Actions lockfile.
+Last upstream commit reviewed is `4598cf33881d90d994be22915613a31d87be6921`
+(#1450). The range `24e22a8..4598cf33` contains 25 commits. We cherry-picked
+16 with fork-specific adjustments where needed, adapted seven separately and
+left two out. This is a selective sync, so a commit absent from Git ancestry
+may already be covered here.
 
-The embedding refresh changes depend on the previously deferred `UpdateAt`
-schema. Reading query vectors from data and changing distance conventions
-need separate evaluation against the fork's fallback and HNSW paths, which
-return negative squared Euclidean scores for embedding neighbors. In particular,
-switching to cosine can change neighbor order. The FP16 tensor representation,
-random generator change and JSON Merge Patch would change model encoding,
-seeded training or label update semantics. Other skipped changes concern
-unused vector backends, the Go client, logging, lint and Windows publishing.
+| Upstream | Decision and effect |
+|---|---|
+| #1422 | Removed the unused `common/ann` package. Production HNSW is in `storage/vectors`. |
+| #1429, #1450 | Kept the computation graph alive through backpropagation and scheduled batch matrix products in contiguous ranges using the existing float32 tensors. |
+| #1431, #1438 | Rejected malformed LibFM records and corrected the ARM64 Euclidean routine's stack frame. |
+| #1420 | Reported completion once after the worker span ends, including on cancellation. Each progress RPC has its own `master.meta_timeout`. A blocked report cannot back up user jobs. |
+| #1426, #1433 | Installed QEMU through APT and updated the Redis cluster test fixture for Redis 8.12. |
+| #1416, #1417 | Added Qdrant, Milvus and Weaviate connection options, including authentication and TLS. Credentials in connection strings are masked. Retained the fork's CI cache. |
+| #1428, #1448, #1449 | Added Go client JSONL import/export, selectable test image tags and feedback label round-trip coverage. |
+| #1437 | Moved seeded sampling to `math/rand/v2` PCG. Repeating a seed is deterministic within this version. Old seeds yield different samples and can change training results. The HNSW graph generator is unchanged. |
+| #1442 | Restored staticcheck defaults, updated gRPC dialing and removed the deprecated Zipkin exporter. Use `otlp` or `otlphttp`. Explicit GCS credential files are treated as service accounts. |
+| #1454 | Standardized cosine similarity across vector backends. Existing Euclidean collections keep their scoring convention. |
+| #1421 | **Adapted.** Set `RestServer.OnRequest` and `Master.OnSnapshot` before serving to opt into typed events. Callbacks run inline and should return quickly. Unobserved requests need no counting wrapper or goroutine. Unobserved dataset loads skip the deep-size walks. Kept `runTask` panic recovery. |
+| #1432, #1441 | **Adapted the refresh optimization.** Compare unchanged vectors cheaply in HNSW. Continue scanning and cleaning item and user collections every cycle. A separate `UpdateAt` checkpoint can skip late commits, removed embeddings, deletes and writes lost in a snapshot rollback. VideoHub uses feedback-based user similarity. |
+| #1443 | **Adapted.** Read stored item embeddings only on index misses. Batch feedback sources and share misses within a worker cycle. Keep the indexed path for user neighbors. |
+| #1451 | **Adapted.** Return 404 on a missing row and 400 for an invalid patch. Preserve the locked, top-level item label merge and ordinary PATCH replacement semantics. Avoid an unlocked read/modify/write for nested JSON. |
+| #1401 | **Adapted.** Normalize backend scores and test distance handling. Preserve negative squared Euclidean store scores and the positive candidate weights described below. Qdrant and Weaviate coalesce metric lookups, invalidate on local changes or query errors and refresh after one minute to observe external replacements. |
+| #1455 | **Benchmark only.** Compare cosine and production scoring on identical candidate samples. Keep Euclidean weights for serving and training inputs. |
+| #1398 | **Deferred.** The new tensor API and protobuf representation support storage-only FP16. The upstream AFM still computes in float32. The fork already stores item embeddings as FP16. No training or serving path uses the new conversion. |
+| #1445 | **Omitted.** These Windows publishing jobs belong to the upstream Docker Hub release workflow. VideoHub builds Linux AMD64 and ARM64 images from `gorse-images/Dockerfile`. |
+
+**Rollout.** Publish the fork commit before distributing the VideoHub submodule
+pin. Upgrade the master first, then the server and worker, then the VideoHub
+caller. The internal `ItemPatch` protobuf now carries `categories_set` so an empty
+array clears categories and an omitted field leaves them alone. Older masters
+cannot distinguish these requests. `HideItemAsync` relies on the new PATCH 404
+and sends only the hidden flag. No database migration, model conversion or
+HNSW snapshot conversion is required. VideoHub already uses the OTLP setting
+with tracing disabled.
 
 ### Previous review through `24e22a8`
 
@@ -79,7 +93,9 @@ go build ./... && go test ./config/ ./logics/ ./server/ ./worker/ ./master/ ./mo
 # update "Last upstream commit reviewed" and the selected/deferred rationale above
 ```
 
-Files that are entirely ours (no merge conflicts expected):
+### Where the fork extends upstream
+
+Most additions are in these files.
 
 - `config/config.go` `VideoHubConfig` (plus the `[videohub]` block in `config/config.toml`)
 - `logics/item_to_item_incremental.go`
@@ -91,15 +107,13 @@ Files that are entirely ours (no merge conflicts expected):
 - `storage/scheme_videohub.go`, `storage/vectors/hnsw_*.go` (the `hnsw://` vector store)
 - `common/floats/floats_videohub.go` (allocation-free FP16 helpers)
 
-Small hooks into upstream files (each a few lines, marked with a
-"VideoHub fork" comment where the intent is not obvious):
+The following entry points also carry fork changes.
 
-- `server/rest.go`: `QueryLimitFilter` in the filter chain, `createVideoHubRoutes`,
-  `validateItemEmbeddings` / `indexItemVectors` in `batchInsertItems` and
-  `modifyItem`, `queryItemToItem` in `SearchItemToItem`.
-- `worker/pipeline.go`: per-user `recoverUserJob`, outcome counters, `safeBatchPredict`
-  and the degrade-to-unranked fallback when ranking fails.
-- `worker/worker.go`: model id gauges when a model is pulled; `pushProgress` after every recommendation cycle (upstream only reported from a 10 s ticker inside the cycle, so the dashboard showed the last long cycle as "Running" forever).
+- `server/rest.go` applies the query limit, registers the fork routes, validates
+  embeddings, and coordinates persistence, visibility and vector publication.
+- `worker/pipeline.go` isolates failures per user, shares the embedding cache
+  and falls back to unranked candidates when ranking fails.
+- `worker/worker.go` updates model ID gauges and pushes bounded progress reports.
 - `storage/vectors/proxy.go`: `toStatus`/`fromStatus` carry `storage.ErrNotFound`, `ErrAlreadyExists` and `ErrNotSupported` through gRPC for every method (only `DescribeCollection` did), so a not-yet-built collection means "no neighbors" on worker and server too.
 - `master/tasks.go`: every task step wrapped in `runTask`, item-to-item stats,
   malformed embedding count, cache document counts in `collectGarbage`, model id gauges.
@@ -123,7 +137,7 @@ Small hooks into upstream files (each a few lines, marked with a
 incremental_item_to_item = false
 # PATCH /api/item/{item-id}/labels merges label keys (null deletes a key).
 label_patch = false
-# Reject item writes whose embedding column length differs (0 = off).
+# Require finite FP16 values and the configured length for embeddings (0 = off).
 embedding_dimensions = 0
 # Cap the "n" query parameter of every endpoint (0 = off).
 max_query_n = 0
@@ -161,7 +175,8 @@ the process:
   scheduling tasks.
 - **Boundary validation**: `[videohub].embedding_dimensions` rejects item writes
   (`POST /api/item(s)`, `PATCH /api/item/{id}`, the label patch) whose embedding
-  has an unexpected length with `400` and `gorse_server_rejected_embeddings_total`.
+  has an unexpected length or a non-finite FP16 value with HTTP 400 and
+  `gorse_server_rejected_embeddings_total`.
   Malformed vectors that still reach the models are counted instead of silently
   zero-filled: `gorse_ctr_skipped_embeddings_total{reason}` at inference and
   `gorse_master_ctr_dataset_malformed_embeddings` when the training set is built.
@@ -207,34 +222,81 @@ embedding dimension.
 
 ## 3. Incremental item-to-item availability
 
-`[videohub].incremental_item_to_item = true` makes neighbors available as soon as
-an item is written, without waiting for the master job:
+Enable `[videohub].incremental_item_to_item` to publish embeddings after item
+writes. The server prepares and validates ordinary bulk vectors once, commits
+the rows, then writes up to 256 vectors per RPC for each embedding recommender.
+Twitch live projections reload the committed rows because the database may
+have preserved a newer embedding. A column expression is compiled once and
+the value remains FP16 through indexing and lookup.
 
-- `POST /api/item`, `POST /api/items`, `PATCH /api/item/{id}` (labels, hidden flag
-  or categories) and the label patch upsert the item's vector into the
-  `item_to_item_<name>` collection of every **embedding**-type recommender. The
-  collection is created on first use with the embedding's dimension; a vector
-  with a different dimension is skipped and counted
-  (`gorse_server_item_vector_index_total{recommender,result}`).
-- Neighbor queries (`/api/item-to-item/{name}/{id}`, `/api/item/{id}/neighbors`)
-  fall back to the item's stored embedding when nothing is indexed for it, so
-  items inserted before the flag was enabled also get neighbors
-  (`gorse_server_item_to_item_fallback_total{recommender,result}`). A missing
-  collection (no master job has run yet) is treated as empty instead of a 500.
-- The periodic master job keeps its role: it re-indexes every item, refines
-  hidden/category flags and removes vectors of deleted items. Vectors written
-  incrementally carry the write time as timestamp, so the job's cleanup (which
-  deletes vectors older than its dataset snapshot) never removes them.
-- A recommender whose collection has not been built yet (no item had a vector
-  when the master job ran) now yields no neighbors instead of an error. Upstream
-  failed the whole offline recommendation of every user on that error, so a
-  catalog without embeddings received no recommendations at all.
-- The master job no longer logs an error for every item that lacks the
-  embedding column; the count is exposed as `gorse_master_item_to_item_items_without_vector`.
-- Tags/users/auto recommenders are not indexed incrementally because their
-  sparse vectors depend on dataset-wide IDF weights only the master job knows.
-- Vector writes from server nodes reach the master's `xvec` store through the
-  existing gRPC vector proxy; no additional service is needed.
+A first insert can create a Euclidean collection. Only the master can rebuild
+an existing collection with incompatible dimensions or distance. A failed
+chunk is counted and logged, and later chunks still run while the post-commit
+context is live. The periodic master scan repairs missing writes, removes
+deleted items and drops vectors when a label no longer has an embedding.
+Removing an embedding can leave its previous vector in the index until that
+scan. Sparse recommenders depend on dataset-wide IDF weights and remain
+master-only.
+
+### Reading neighbors
+
+Direct queries, the dashboard, session recommendations and online and offline
+feedback recommendations look in the index first. They load a source item's
+stored embedding only when its vector is missing and a collection exists. An
+empty category match or an absent collection yields no neighbors. REST
+responses still check current visibility and categories using an ID-only
+data query. Track direct fallback results with
+`gorse_server_item_to_item_fallback_total{recommender,result}`.
+
+Feedback queries deduplicate reads within groups of 64 signals and preserve
+their order and repeated contributions. Workers coalesce concurrent loads
+and retain up to 16,384 positive and negative entries per recommendation run,
+keyed by column and item ID. Further misses read directly. Failed reads are
+evicted and existing waiters can retry once. Online requests have no shared
+fallback cache.
+
+### Keeping recommendation weights comparable
+
+Embedding collections expose `-d²` for squared Euclidean distance `d²`. Each
+valid neighbor contributes `1 / (1 + d²)` to an item's or user's candidate
+score. Indexed and stored-source queries have the same weights. Identical,
+orthogonal and opposite unit vectors give 1, 1/3 and 1/5. Cosine collections
+return similarity directly. VideoHub requests normalized Bedrock embeddings,
+so the order of exact neighbors for a single source is the same before
+rounding. Summing the scores over multiple sources can change the candidate
+order. Zero and negative cosine also trigger VideoHub's reciprocal-rank
+fallback for missing source scores.
+
+Run an offline evaluation against a test database with a local configuration.
+
+```bash
+go run ./cmd/gorse-bench embedding -c ./config.toml --embedding-column item.Labels.embedding --shots 10 --top 10
+```
+
+The benchmark holds out each user's latest positive item and removes all
+other signals on that item from the history. Shots are distinct items.
+Up to 99 sampled negatives exclude the full positive history, even when
+`--shots` is smaller. Missing, zero, non-finite and inconsistent vectors are
+excluded. Users need a valid target, history and at least one negative.
+Both metrics score the same candidates against every shot. Output includes
+coverage, candidate counts, NDCG, precision and recall. Production applies
+per-source neighbor limits and a subsequent ranker, so the benchmark measures
+only the effect of the scoring function on the sampled candidates.
+
+The optional `--text-column` mode can incur API charges. It captures text
+during the original database scan and requests embeddings only for sampled
+items with text. Requests use the configured RPM and TPM limits with a
+conservative token estimate of one per UTF-8 byte. The benchmark counts
+failed requests and can evaluate the remaining vectors.
+
+The synthetic graph check found exact top-30 recall and complete neighbor
+overlap for both metrics over 100 queries against 20,000 clustered,
+normalized 256-dimensional FP16 vectors. Production relevance requires
+representative feedback.
+
+```bash
+GORSE_VECTOR_BENCH=20000 go test ./storage/vectors -run '^TestNormalizedEmbeddingMetrics$' -v
+```
 
 ## 4. Embedding mutation
 
@@ -244,13 +306,28 @@ JSON object body. Top-level keys are merged into the existing label object,
 `embedding` without resending title, metadata or categories. The endpoint refreshes
 the item's last-modify time and, with incremental item-to-item enabled, re-indexes
 the vector. Items whose labels are a legacy string array cannot be merged (400).
-Concurrent patches of the same item are serialised with a striped lock inside the
-node. With split-count MySQL storage, the merge also holds the database row lock:
-an identical canonical label object performs no persistent item/count write, but
-the endpoint still refreshes cache and vector indexes so a lost derived index can
-heal. Ordinary item batches use the same normalized SQL projection comparison and
-skip unchanged rows without changing the API's acknowledged row count.
-`gorse_server_label_patch_total{result}` counts endpoint outcomes;
+
+### Mutation and failure handling
+
+Bulk inserts, item PATCH, category changes, label merges and deletes reserve
+the affected item IDs on the serving node through publication. A waiting
+request can cancel. Unrelated IDs remain writable. This ordering is local to
+a server. Split-count MySQL label merges also lock the database row. An
+identical canonical label object skips persistent writes and still refreshes
+derived state, so a retry can repair lost cache or index updates. Ordinary
+item batches use the same normalized projection comparison and preserve the
+acknowledged row count for unchanged items.
+
+Item and user PATCH return 404 on a missing row and succeed on an unchanged
+existing row. Item visibility and category updates write only their own
+fields. An omitted category array means no change, while `[]` clears every
+category, including across the gRPC proxy. After an item commit the server
+allows up to ten seconds for cache and vector publication even if the client
+disconnects. A bulk cache error returns 500 after attempting all updates.
+A client can retry the committed write. An ordinary item PATCH logs a failed
+modification-time write, while a failed visibility update returns 500.
+
+`gorse_server_label_patch_total{result}` counts endpoint outcomes.
 `gorse_data_item_label_patch_commits_total{result="changed"|"unchanged"}` and
 `gorse_data_item_projection_commits_total{branch="created"|"changed"|"unchanged"}`
 expose persistent-write decisions without item-level labels.
@@ -290,6 +367,7 @@ Structures that scale with the catalog, with their bounds on this branch:
 | collaborative filtering collections        | items × factors × 4 B, two generations kept   | upstream keeps the two newest complete models                |
 | Redis documents                            | see section 2                                 | `recommend.cache_size`, `cache_documents_total`              |
 | worker item cache                          | candidates touched in one cycle               | freed after each cycle; embeddings compressed to FP16        |
+| worker fallback embeddings                 | at most 16,384 entries per run                | 8 MiB of vector payload at 256 dimensions, plus map and batch overhead |
 | API responses                              | `n` per request                               | `[videohub].max_query_n`                                     |
 
 Operational guidance:
@@ -307,11 +385,10 @@ Operational guidance:
 
 ## 7. Neighbor computation: the `hnsw://` vector store
 
-Upstream `master` already moved item-to-item, user-to-user and collaborative
-filtering search out of the in-memory HNSW (`common/ann`, now unused outside
-tests) and into the vector store, which for an embedded deployment is `xvec`.
-Reading `xvec` at the pinned version showed that it cannot serve Gorse's write
-pattern:
+Item-to-item, user-to-user and collaborative filtering use the vector store.
+Upstream removed the old in-memory ANN package in #1422. At the original
+migration, the embedded `xvec` backend had three costs for Gorse's write
+pattern.
 
 - every upsert appends a new row and a tombstone, even for an identical
   document, and nothing is ever compacted because Gorse never calls `Flush` or
@@ -351,7 +428,15 @@ What it does:
   `hidden` or categories is an in-place metadata update; only a changed vector
   is re-linked (new slot, old slot becomes a tombstone that still routes
   searches). `DeleteVectors` tombstones what the cycle did not touch. The cycle
-  over an unchanged catalog is a comparison per item.
+  over an unchanged catalog is a comparison per item. Identical category sets
+  reuse their IDs. Memory gauges use incremental byte counts for dense graphs,
+  category metadata and sparse postings.
+- **Ordering.** Only `hnsw://` rejects a write with a strictly older millisecond
+  timestamp than the current vector. The master stamps each batch at the start
+  of the dataset scan, so a newer server hide or embedding survives a delayed
+  batch. Equal timestamps are accepted for retries. Keep node clocks aligned.
+  A fast writer clock can delay replacement or cleanup until the master catches
+  up. Other stores retain their own write-order semantics.
 - **Compaction instead of rebuilds.** When tombstones pass `compact_ratio`
   (default 20 % of the slots, at least 1024) the graph is rebuilt in the
   background from a frozen prefix of the slabs; writes that arrive meanwhile are
@@ -365,7 +450,7 @@ What it does:
   `precision=fp16|fp32` overrides the choice.
 - **Graph parameters.** `M = 32`, `M0 = 64`, `ef_construction = 200`,
   `ef_search = 100`, with the HNSW neighbor selection heuristic instead of the
-  plain "closest M" of `common/ann`. On embedding-like data recall@10 is 1.00 at
+  old "closest M" strategy. On embedding-like data recall@10 is 1.00 at
   `M = 32` and still 0.999 at `M = 16`; the old index (`M = 48`, no heuristic)
   reaches 0.994 while being 4.7x slower per query. `BenchmarkHNSWQuery` compares
   `M` and precision.
@@ -397,14 +482,32 @@ What it does:
   Timestamp-only changes are not worth a snapshot. The previous snapshot is
   kept as `index.bin.old` until the new one is in place (rename is not atomic
   on Windows) and is loaded when `index.bin` is missing or fails its checksum.
-  A crash loses the writes since the last snapshot; the next master cycle
-  restores them because it diffs against the store, and the fork's embedding
-  fallback (section 3) covers the gap for new items. A collection with no
-  readable snapshot is logged, counted and started empty instead of keeping
-  the master from starting.
+  A crash can lose writes since the last snapshot. The next full master scan
+  reconciles the collection against the data store. During recovery, stored
+  source embeddings can search the remaining indexed candidates. If neither
+  snapshot is readable, the master counts and logs the failure and starts
+  without the collection. Neighbors become available as vectors arrive.
 - **Quantization.** `database.vector.quantization_type` is rejected at config
   load for `hnsw://` and `xvec://` (both would fail every indexing task at
   runtime); `precision` is the hnsw knob.
+
+### Refresh cost after the upstream sync
+
+The following medians come from six one-second runs per revision on Linux
+AMD64, Go 1.27, Ryzen 7 7800X3D, `GOMAXPROCS=4`. The baseline was the initial
+eight upstream ports (`af924755`) with the same benchmark functions. These
+microbenchmarks cover in-process work and exclude RPCs, database scans and
+end-to-end recommendation latency.
+
+| Operation | Baseline | Updated | Allocations per operation |
+|---|---:|---:|---:|
+| Refresh 1,024 unchanged 256-dimensional FP16 vectors with categories | 351.7 µs | 112.7 µs | 2,348 → 0 |
+| Toggle one hidden flag in 4,096 slots | 4.62 µs | 0.83 µs | 1 → 1 |
+| Extract a 256-number JSON label as FP16 | 12.45 µs | 0.98 µs | 775 → 6 |
+
+```bash
+GOMAXPROCS=4 go test -run '^$' -bench '^Benchmark(HNSWRefreshBatch|HNSWMetadataRefresh|ItemEmbedding)$' -benchmem -count=6 -benchtime=1s ./storage/vectors ./logics
+```
 
 ### The `xvec://` fallback
 
@@ -445,7 +548,7 @@ Metrics (master `/metrics`):
 | `gorse_vector_index_vectors{collection}` | live vectors |
 | `gorse_vector_index_tombstones{collection}` | vectors awaiting compaction |
 | `gorse_vector_index_memory_bytes{collection}` | estimated heap of the collection |
-| `gorse_vector_index_upserts_total{collection,outcome}` | `inserted`, `replaced`, `metadata`, `unchanged`: the share of `unchanged` is what a cycle saved |
+| `gorse_vector_index_upserts_total{collection,outcome}` | `inserted`, `replaced`, `metadata`, `unchanged` or `stale` |
 | `gorse_vector_index_deletes_total{collection}` | vectors a cycle no longer produced |
 | `gorse_vector_index_compactions_total`, `_compaction_seconds` | graph rebuilds |
 | `gorse_vector_index_snapshot_seconds`, `_snapshot_bytes`, `_snapshot_failures_total` | persistence |
@@ -456,8 +559,8 @@ Sizing: a dense FP16 collection costs about `items x (2 x dim + 4 x M0 + 120)`
 bytes, 0.76 KB per item at 256 dimensions, so roughly 76 MB per 100 k items, plus
 the same again while a compaction or a snapshot copy is in flight.
 
-Migration from `xvec://`: point `vector_store` at a new directory and restart
-the master. The store starts empty; the first item-to-item and user-to-user
-cycle fills it and the next collaborative filtering fit recreates its
-collection. Until then neighbors come from the embedding fallback. The old
-`xvec` directory is not touched and can be removed once the switch has settled.
+To migrate from `xvec://`, point `vector_store` at a new directory and restart
+the master. The first item-to-item and user-to-user cycle populates the store
+and the next collaborative filtering fit recreates its collection. An empty
+collection has no candidates for the stored-source fallback. Keep the old
+`xvec` directory until the switch has settled.
