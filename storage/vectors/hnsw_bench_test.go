@@ -71,6 +71,46 @@ func embeddingLike(seed int64, n, dim int) [][]float32 {
 	return out
 }
 
+// TestNormalizedEmbeddingMetrics compares graph recall and neighbor overlap
+// after FP16 rounding. This measures retrieval, not end-user ranking quality.
+func TestNormalizedEmbeddingMetrics(t *testing.T) {
+	n, err := strconv.Atoi(os.Getenv("GORSE_VECTOR_BENCH"))
+	if err != nil || n < 30 {
+		t.Skip("set GORSE_VECTOR_BENCH to at least 30 for the metric comparison")
+	}
+	const dim, k = 256, 30
+	ctx := t.Context()
+	db := openHNSW(t, t.TempDir(), "?precision=fp16&scan_min=0")
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	data, queries := embeddingLike(1, n, dim), embeddingLike(2, 100, dim)
+	batch := toVectors(data, time.Now(), nil)
+	for name, metric := range map[string]Distance{"euclidean": Euclidean, "cosine": Cosine} {
+		require.NoError(t, db.AddCollection(ctx, name, dim, metric, VectorConfig{}))
+		require.NoError(t, db.AddVectors(ctx, name, batch))
+	}
+	var euclideanRecall, cosineRecall, overlap float64
+	for _, query := range queries {
+		euclidean, err := db.QueryVectors(ctx, "euclidean", Vector{Values: query}, nil, k)
+		require.NoError(t, err)
+		require.Len(t, euclidean, k)
+		cosine, err := db.QueryVectors(ctx, "cosine", Vector{Values: query}, nil, k)
+		require.NoError(t, err)
+		require.Len(t, cosine, k)
+		ids := make([]string, k)
+		for i := range k {
+			ids[i] = euclidean[i].Id
+			require.LessOrEqual(t, euclidean[i].Score, float32(0))
+			require.LessOrEqual(t, math.Abs(float64(cosine[i].Score)), 1.00001)
+		}
+		euclideanRecall += recall(exactNeighbors(data, query, k, Euclidean, nil), euclidean)
+		cosineRecall += recall(exactNeighbors(data, query, k, Cosine, nil), cosine)
+		overlap += recall(ids, cosine)
+	}
+	count := float64(len(queries))
+	t.Logf("n=%d dim=%d k=%d queries=%d euclidean_recall=%.5f cosine_recall=%.5f overlap=%.5f",
+		n, dim, k, len(queries), euclideanRecall/count, cosineRecall/count, overlap/count)
+}
+
 func BenchmarkHNSWQuery(b *testing.B) {
 	const n, dim = 50000, 256
 	data := embeddingLike(1, n, dim)

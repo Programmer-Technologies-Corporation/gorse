@@ -17,6 +17,7 @@ package vectors
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -101,6 +102,12 @@ func exactNeighbors(data [][]float32, query []float32, k int, distance Distance,
 			}
 		} else {
 			score = floats.Dot(v, query)
+			if distance == Cosine {
+				norm := math.Sqrt(float64(floats.Dot(v, v)) * float64(floats.Dot(query, query)))
+				if norm > 0 {
+					score /= float32(norm)
+				}
+			}
 		}
 		all = append(all, scored{fmt.Sprintf("item-%d", i), score})
 	}
@@ -164,7 +171,7 @@ func TestHNSWRecall(t *testing.T) {
 	const n, dim, k = 6000, 64, 10
 	data := fp16Vectors(1, n, dim, 40)
 	queries := fp16Vectors(2, 100, dim, 40)
-	for _, distance := range []Distance{Euclidean, Dot} {
+	for _, distance := range []Distance{Euclidean, Cosine, Dot} {
 		t.Run(fmt.Sprint(distance), func(t *testing.T) {
 			db := openHNSW(t, t.TempDir(), "")
 			defer db.Close()
@@ -184,8 +191,10 @@ func TestHNSWRecall(t *testing.T) {
 				}
 				total += recall(exactNeighbors(data, query, k, distance, nil), results)
 			}
-			// Inner product is the harder problem even with the norm augmentation.
-			minimum := map[Distance]float64{Euclidean: 0.97, Dot: 0.93}[distance]
+			// Queries target different clusters than the indexed vectors.
+			// Use a separate recall floor for each distance on this fixture.
+			minimum := map[Distance]float64{Euclidean: 0.97, Cosine: 0.95, Dot: 0.93}[distance]
+			t.Logf("recall@%d = %.4f", k, total/float64(len(queries)))
 			require.GreaterOrEqual(t, total/float64(len(queries)), minimum)
 		})
 	}
