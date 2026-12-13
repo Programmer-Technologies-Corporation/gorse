@@ -167,6 +167,14 @@ func (suite *ServerTestSuite) TestMySQLYouTubeCountProjectionKeepsRecommendation
 }
 
 func (suite *ServerTestSuite) TestTwitchProjectionRefreshSurvivesRequestCancellation() {
+	suite.checkPostCommitRefresh("/api/items?twitch_live_projection=true")
+}
+
+func (suite *ServerTestSuite) TestOrdinaryRefreshSurvivesRequestCancellation() {
+	suite.checkPostCommitRefresh("/api/items")
+}
+
+func (suite *ServerTestSuite) checkPostCommitRefresh(path string) {
 	suite.enableIncrementalItemToItem()
 	original := suite.DataClient
 	apitest.New().Handler(suite.handler).Post("/api/items").Header("X-API-Key", apiKey).
@@ -180,7 +188,7 @@ func (suite *ServerTestSuite) TestTwitchProjectionRefreshSurvivesRequestCancella
 		Categories: []string{"restricted"}, Labels: map[string]any{"embedding": []float64{1, 0}}}
 	body, err := json.Marshal([]Item{item})
 	suite.Require().NoError(err)
-	request := httptest.NewRequest(http.MethodPost, "/api/items?twitch_live_projection=true", bytes.NewReader(body)).WithContext(ctx)
+	request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)).WithContext(ctx)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-API-Key", apiKey)
 	recorder := httptest.NewRecorder()

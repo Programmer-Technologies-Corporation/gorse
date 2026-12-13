@@ -83,6 +83,7 @@ type RestServer struct {
 	CacheClient  cache.Database
 	DataClient   data.Database
 	VectorClient vectors.Database
+	itemWrites   itemWrites
 
 	HttpHost string
 	HttpPort int
@@ -1565,7 +1566,14 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 		return
 	}
 
-	// insert items
+	ids := lo.Map(items, func(item data.Item, _ int) string { return item.ItemId })
+	release, err := s.itemWrites.acquire(ctx, ids...)
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	defer release()
+
 	start = time.Now()
 	if err := s.DataClient.BatchInsertItems(ctx, items); err != nil {
 		InternalServerError(response, err)
@@ -1573,15 +1581,12 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 	}
 	insertItemsTime := time.Since(start)
 	start = time.Now()
+	ctx, cancelRefresh := committedItemContext(ctx)
+	defer cancelRefresh()
 	if data.IsTwitchLiveProjection(ctx) {
-		// Persistence already committed. Complete required cache/index refresh
-		// even if the HTTP caller has disconnected, with a bounded deadline.
-		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancelRefresh()
-		ctx = refreshCtx
 		// The storage layer can preserve an independent embedding/label patch.
 		// Index the committed representation, never the stale incoming vector.
-		persisted, readErr := s.DataClient.BatchGetItems(ctx, lo.Map(items, func(item data.Item, _ int) string { return item.ItemId }), data.GetOptions{})
+		persisted, readErr := s.DataClient.BatchGetItems(ctx, ids, data.GetOptions{})
 		if readErr != nil {
 			InternalServerError(response, readErr)
 			return
@@ -1593,25 +1598,24 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 		items = persisted
 		batches, _ = s.prepareItemVectors(items, 0)
 	}
-	// Publish visibility only after validation and persistence. A rejected
-	// batch must leave cached scores for existing items untouched.
-	for _, item := range items {
-		if err := s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, item.ItemId, cache.ScorePatch{
-			Categories: withWildCard(item.Categories), IsHidden: &item.IsHidden,
-		}); err != nil {
-			InternalServerError(response, err)
-			return
-		}
-	}
+	// Attempt every publication after the commit, even if an individual
+	// cache patch fails. The caller can safely retry a partial cache update.
 	s.publishItemVectors(ctx, batches)
-
-	// insert modify timestamp
+	var cacheErr error
 	values := make([]cache.Value, len(items))
 	for i, item := range items {
+		if err := s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, item.ItemId, cache.ScorePatch{
+			Categories: withWildCard(item.Categories), IsHidden: &item.IsHidden,
+		}); err != nil && cacheErr == nil {
+			cacheErr = err
+		}
 		values[i] = cache.Time(cache.Key(cache.LastModifyItemTime, item.ItemId), time.Now())
 	}
-	if err := s.CacheClient.Set(ctx, values...); err != nil {
-		InternalServerError(response, err)
+	if err := s.CacheClient.Set(ctx, values...); err != nil && cacheErr == nil {
+		cacheErr = err
+	}
+	if cacheErr != nil {
+		InternalServerError(response, cacheErr)
 		return
 	}
 
@@ -1647,9 +1651,6 @@ func (s *RestServer) insertItems(request *restful.Request, response *restful.Res
 			BadRequest(response, errors.New("a Twitch live projection requires exactly one item"))
 			return
 		}
-		lock := itemLock(items[0].ItemId)
-		lock.Lock()
-		defer lock.Unlock()
 		ctx = data.WithTwitchLiveProjection(ctx)
 	}
 	// Insert items
@@ -1713,12 +1714,20 @@ func (s *RestServer) modifyItem(request *restful.Request, response *restful.Resp
 			return
 		}
 	}
+	release, err := s.itemWrites.acquire(ctx, itemId)
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	defer release()
 	// Apply the patch before touching derived state. A missing item must not
 	// leave a cache update behind.
 	if err := s.DataClient.ModifyItem(ctx, itemId, patch); err != nil {
 		writePatchError(response, err)
 		return
 	}
+	ctx, cancelRefresh := committedItemContext(ctx)
+	defer cancelRefresh()
 	s.reindexItem(ctx, itemId, patch)
 	// remove hidden item from cache
 	if patch.IsHidden != nil {

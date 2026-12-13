@@ -17,8 +17,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorse-io/gorse/common/expression"
@@ -28,6 +33,7 @@ import (
 	"github.com/gorse-io/gorse/storage/vectors"
 	"github.com/samber/lo"
 	"github.com/steinfletcher/apitest"
+	"github.com/stretchr/testify/require"
 )
 
 func (suite *ServerTestSuite) enableIncrementalItemToItem() {
@@ -78,12 +84,115 @@ func (suite *ServerTestSuite) TestIncrementalItemToItemOnInsert() {
 
 type visibilityWrites struct {
 	cache.Database
-	ids []string
+	ids    []string
+	failID string
 }
 
 func (c *visibilityWrites) UpdateScores(ctx context.Context, collections []string, subset *string, id string, patch cache.ScorePatch) error {
 	c.ids = append(c.ids, id)
+	if id == c.failID {
+		return errors.New("injected cache failure")
+	}
 	return c.Database.UpdateScores(ctx, collections, subset, id, patch)
+}
+
+func (suite *ServerTestSuite) TestBulkRefreshContinuesAfterCacheFailure() {
+	suite.enableIncrementalItemToItem()
+	original := suite.CacheClient
+	defer func() { suite.CacheClient = original }()
+	writes := &visibilityWrites{Database: original, failID: "b"}
+	suite.CacheClient = writes
+	ids := []string{"a", "b", "c"}
+	items := make([]Item, len(ids))
+	for i, id := range ids {
+		items[i] = Item{ItemId: id, Labels: map[string]any{"embedding": []float64{1, float64(i)}}}
+	}
+	response := apitest.New().Handler(suite.handler).Post("/api/items").Header("X-API-Key", apiKey).
+		JSON(items).Expect(suite.T()).Status(http.StatusInternalServerError).End()
+	body, err := io.ReadAll(response.Response.Body)
+	suite.Require().NoError(err)
+	suite.Contains(string(body), "injected cache failure")
+	suite.Equal(ids, writes.ids)
+	ctx := suite.T().Context()
+	stored, err := suite.VectorClient.GetVectors(ctx, vectors.ItemToItemCollection("neighbors"), ids)
+	suite.Require().NoError(err)
+	suite.Len(stored, 3)
+	for _, id := range ids {
+		_, err := original.Get(ctx, cache.Key(cache.LastModifyItemTime, id)).Time()
+		suite.NoError(err)
+	}
+}
+
+func TestItemWritesReserveOnlyOverlappingIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var writes itemWrites
+		release, err := writes.acquire(t.Context(), "a", "b", "a")
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		waiter := make(chan error, 1)
+		go func() {
+			unlock, err := writes.acquire(ctx, "c", "b", "a")
+			if err == nil {
+				unlock()
+			}
+			waiter <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, waiter)
+		disjoint, err := writes.acquire(t.Context(), "c")
+		require.NoError(t, err)
+		disjoint()
+		cancel()
+		require.ErrorIs(t, <-waiter, context.Canceled)
+		release()
+		require.Empty(t, writes.active)
+	})
+}
+
+func (suite *ServerTestSuite) TestConcurrentItemPatchAfterBulkCommit() {
+	suite.enableIncrementalItemToItem()
+	suite.Config.VideoHub.LabelPatch = true
+	original, originalVectors := suite.DataClient, suite.VectorClient
+	defer func() { suite.DataClient, suite.VectorClient = original, originalVectors }()
+	synctest.Test(suite.T(), func(t *testing.T) {
+		store, err := vectors.Open("hnsw://"+t.TempDir(), "")
+		require.NoError(t, err)
+		require.NoError(t, store.Init())
+		defer store.Close()
+		suite.VectorClient = store
+		committed, resume := make(chan struct{}), make(chan struct{})
+		suite.DataClient = &projectionRecorder{Database: original, afterWrite: func() {
+			close(committed)
+			<-resume
+		}}
+		send := func(method, path, body string) <-chan *httptest.ResponseRecorder {
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				request := httptest.NewRequest(method, path, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("X-API-Key", apiKey)
+				recorder := httptest.NewRecorder()
+				suite.handler.ServeHTTP(recorder, request)
+				done <- recorder
+			}()
+			return done
+		}
+		bulk := send(http.MethodPost, "/api/items", `[{"ItemId":"a","Labels":{"embedding":[1,0]}},{"ItemId":"b"}]`)
+		<-committed
+		patch := send(http.MethodPatch, "/api/item/a/labels", `{"embedding":[0,1]}`)
+		synctest.Wait()
+		waiting := len(patch) == 0
+		close(resume)
+		for _, response := range []*httptest.ResponseRecorder{<-bulk, <-patch} {
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		}
+		require.True(t, waiting, "patch must wait for publication of the committed batch")
+		stored, err := store.GetVectors(t.Context(), vectors.ItemToItemCollection("neighbors"), []string{"a"})
+		require.NoError(t, err)
+		require.Len(t, stored, 1)
+		require.Equal(t, []float32{0, 1}, stored[0].Values)
+	})
 }
 
 func (suite *ServerTestSuite) TestBulkItemVisibilityFollowsPersistence() {

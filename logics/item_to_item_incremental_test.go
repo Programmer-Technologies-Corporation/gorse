@@ -461,7 +461,8 @@ func TestEmbeddingCacheBoundDuringRecovery(t *testing.T) {
 		for i := range feedback {
 			feedback[i].ItemId = fmt.Sprint(64*user + i)
 		}
-		for range QueryFeedbackNeighbors(ctx, store, cfg, feedback, nil, 1, f) {
+		for _, err := range QueryFeedbackNeighbors(ctx, store, cfg, feedback, nil, 1, f) {
+			require.NoError(t, err)
 			t.Fatal("pending embeddings have no candidates")
 		}
 	}
