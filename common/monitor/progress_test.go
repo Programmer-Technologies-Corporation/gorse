@@ -15,6 +15,7 @@
 package monitor
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +45,32 @@ func TestEncodeDecode(t *testing.T) {
 	}
 	pb := EncodeProgress(progressList)
 	assert.Equal(t, progressList, DecodeProgress(pb))
+}
+
+func TestConcurrentSpanUpdates(t *testing.T) {
+	tracer := NewTracer(t.Name())
+	ctx, parent := tracer.Start(t.Context(), "parent", 1)
+	_, child := Start(ctx, "index", 4000)
+	var group sync.WaitGroup
+	for range 4 {
+		group.Go(func() {
+			for range 1000 {
+				child.Add(1)
+			}
+		})
+	}
+	group.Go(func() {
+		for range 100 {
+			_ = tracer.List()
+			_ = child.Count()
+		}
+	})
+	group.Wait()
+	assert.Equal(t, 4000, child.Count())
+	assert.Equal(t, 4000, parent.Progress().Count)
+	child.End()
+	parent.End()
+	assert.Equal(t, StatusComplete, tracer.List()[0].Status)
 }
 
 func TestProgress(t *testing.T) {
