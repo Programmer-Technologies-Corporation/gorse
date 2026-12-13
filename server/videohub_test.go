@@ -299,6 +299,11 @@ func (suite *ServerTestSuite) TestEmbeddingDimensionsValidation() {
 	}).Expect(suite.T()).Status(http.StatusBadRequest).End()
 	_, err := suite.DataClient.GetItem(suite.T().Context(), "bad")
 	suite.Error(err, "rejected items must not reach the data store")
+	apitest.New().Handler(suite.handler).Post("/api/item").Header("X-API-Key", apiKey).
+		JSON(Item{ItemId: "overflow", Labels: map[string]any{"embedding": []float64{1, 1e6}}}).
+		Expect(suite.T()).Status(http.StatusBadRequest).End()
+	_, err = suite.DataClient.GetItem(suite.T().Context(), "overflow")
+	suite.Error(err, "an embedding outside the FP16 range must not reach the data store")
 
 	apitest.New().Handler(suite.handler).Post("/api/item").Header("X-API-Key", apiKey).
 		JSON(Item{ItemId: "bad", Labels: map[string]any{"embedding": []float64{1}}}).

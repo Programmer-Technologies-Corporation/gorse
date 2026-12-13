@@ -44,10 +44,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// ErrEmbeddingDimensionMismatch is returned when an item embedding does not
-// match the dimension of an existing item-to-item collection.
-var ErrEmbeddingDimensionMismatch = errors.New("embedding dimension mismatch")
-
 var itemColumnPrograms sync.Map // column expression -> *vm.Program
 
 func compileItemColumn(column string) (*vm.Program, error) {
@@ -91,68 +87,110 @@ func ItemEmbedding(cfg config.ItemToItemConfig, item *data.Item) (embedding []ui
 	if len(values) == 0 {
 		return nil, false, nil
 	}
+	if !vectors.FiniteFloat16(values) {
+		return nil, true, errors.Errorf("column %s of item %s contains a non-finite FP16 value", cfg.Column, item.ItemId)
+	}
 	return values, true, nil
 }
 
-// IndexItemVector upserts the embedding-based item-to-item vector of an item.
-// It creates the collection on first use and refuses vectors whose dimension
-// differs from an existing collection with ErrEmbeddingDimensionMismatch. The
-// returned flag reports whether a vector was written; items without an
-// embedding and non-embedding recommenders are skipped without error.
-func IndexItemVector(
-	ctx context.Context,
-	client vectors.Database,
-	cfg config.ItemToItemConfig,
-	vectorConfig vectors.VectorConfig,
-	item *data.Item,
-	timestamp time.Time,
-) (bool, error) {
-	embedding, present, err := ItemEmbedding(cfg, item)
-	if err != nil || !present {
-		return false, err
-	}
-	collection := vectors.ItemToItemCollection(cfg.Name)
-	if err = ensureDenseCollection(ctx, client, collection, len(embedding), vectorConfig); err != nil {
-		return false, err
-	}
-	if err = client.AddVectors(ctx, collection, []vectors.Vector{{
-		Id:         item.ItemId,
-		HValues:    embedding,
-		IsHidden:   item.IsHidden,
-		Categories: item.Categories,
-		Timestamp:  timestamp,
-	}}); err != nil {
-		return false, errors.WithStack(err)
-	}
-	return true, nil
+// ItemVectorBatch holds the validated embeddings for one recommender. Prepare
+// before persistence and publish only after the data write succeeds.
+type ItemVectorBatch struct {
+	Name             string
+	Vectors          []vectors.Vector
+	Skipped, Invalid int
 }
 
-func ensureDenseCollection(ctx context.Context, client vectors.Database, collection string, dimension int, vectorConfig vectors.VectorConfig) error {
-	checkCollection := func(info *vectors.CollectionInfo) error {
-		if info.Distance != vectors.Euclidean {
-			return errors.Errorf("collection %s must use Euclidean distance for embedding neighbors", collection)
+func PrepareItemVectors(cfg config.ItemToItemConfig, items []data.Item, expected int) (ItemVectorBatch, error) {
+	batch := ItemVectorBatch{Name: cfg.Name}
+	for i := range items {
+		item := &items[i]
+		embedding, present, err := ItemEmbedding(cfg, item)
+		if err != nil {
+			if expected > 0 {
+				return ItemVectorBatch{}, err
+			}
+			// Validation is opt-in. Isolate invalid values from the rest of
+			// the batch even when they are allowed in the data store.
+			batch.Invalid++
+			log.Logger().Warn("invalid item embedding", zap.String("item_id", item.ItemId), zap.Error(err))
+			continue
 		}
-		if info.Dimension != dimension {
-			return errors.Wrapf(ErrEmbeddingDimensionMismatch,
-				"collection %s expects %d dimensions, got %d", collection, info.Dimension, dimension)
+		if !present {
+			batch.Skipped++
+			continue
 		}
-		return nil
+		if expected > 0 && len(embedding) != expected {
+			return ItemVectorBatch{}, errors.Errorf("item %s: column %s has %d dimensions, expected %d",
+				item.ItemId, cfg.Column, len(embedding), expected)
+		}
+		batch.Vectors = append(batch.Vectors, vectors.Vector{
+			Id: item.ItemId, HValues: embedding, IsHidden: item.IsHidden, Categories: item.Categories,
+		})
 	}
+	return batch, nil
+}
+
+// Index writes compatible vectors in bounded RPCs. Only the master may
+// recreate an existing collection. A failed chunk does not block later ones.
+func (b ItemVectorBatch) Index(ctx context.Context, client vectors.Database, vectorConfig vectors.VectorConfig, timestamp time.Time) (indexed, mismatched int, err error) {
+	if len(b.Vectors) == 0 {
+		return 0, 0, nil
+	}
+	collection := vectors.ItemToItemCollection(b.Name)
+	dim, err := ensureDenseCollection(ctx, client, collection, b.Vectors[0].Len(), vectorConfig)
+	if err != nil {
+		return 0, 0, err
+	}
+	const batchSize = 256
+	chunk := make([]vectors.Vector, 0, min(batchSize, len(b.Vectors)))
+	for group := range slices.Chunk(b.Vectors, batchSize) {
+		if err := ctx.Err(); err != nil {
+			return indexed, mismatched, err
+		}
+		chunk = chunk[:0]
+		for _, v := range group {
+			if v.Len() != dim {
+				mismatched++
+				continue
+			}
+			v.Timestamp = timestamp
+			chunk = append(chunk, v)
+		}
+		if len(chunk) == 0 {
+			continue
+		}
+		if writeErr := client.AddVectors(ctx, collection, chunk); writeErr != nil {
+			if err == nil {
+				err = errors.WithStack(writeErr)
+			}
+			continue
+		}
+		indexed += len(chunk)
+	}
+	return indexed, mismatched, err
+}
+
+func ensureDenseCollection(ctx context.Context, client vectors.Database, collection string, dimension int, vectorConfig vectors.VectorConfig) (int, error) {
 	info, err := client.DescribeCollection(ctx, collection)
-	if err == nil {
-		return checkCollection(info)
-	}
-	if !errors.Is(err, storage.ErrNotFound) {
-		return errors.WithStack(err)
-	}
-	if err = client.AddCollection(ctx, collection, dimension, vectors.Euclidean, vectorConfig); err != nil {
-		// A concurrent writer may have created the collection first.
-		if info, describeErr := client.DescribeCollection(ctx, collection); describeErr == nil {
-			return checkCollection(info)
+	if errors.Is(err, storage.ErrNotFound) {
+		createErr := client.AddCollection(ctx, collection, dimension, vectors.Euclidean, vectorConfig)
+		if createErr == nil {
+			return dimension, nil
 		}
-		return errors.WithStack(err)
+		// A concurrent writer may have created the collection first.
+		info, err = client.DescribeCollection(ctx, collection)
+		if err != nil {
+			return 0, errors.WithStack(createErr)
+		}
 	}
-	return nil
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	if info.Distance != vectors.Euclidean {
+		return 0, errors.Errorf("collection %s must use Euclidean distance for embedding neighbors", collection)
+	}
+	return info.Dimension, nil
 }
 
 // QueryItemToItemWithFallback only consults the data store if the source

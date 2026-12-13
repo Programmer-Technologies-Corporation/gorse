@@ -16,6 +16,7 @@ package vectors
 
 import (
 	"context"
+	"encoding/binary"
 	"net/url"
 	"strconv"
 	"strings"
@@ -166,6 +167,27 @@ func Float16Bytes(values []uint16) []byte {
 // Float16Values reinterprets bytes as IEEE 754 FP16 bits.
 func Float16Values(values []byte) []uint16 {
 	return unsafe.Slice((*uint16)(unsafe.Pointer(unsafe.SliceData(values))), len(values)/2)
+}
+
+// FiniteFloat16 reports whether every FP16 value is finite.
+func FiniteFloat16(values []uint16) bool {
+	// Check four exponents per word, ignoring signs and mantissas. Adding
+	// one to a five-bit exponent sets its sign bit only for Inf/NaN. The
+	// largest sum is 0x8000 per lane, so no carry can cross into the next.
+	buf := Float16Bytes(values)
+	for len(buf) >= 8 {
+		exponents := binary.NativeEndian.Uint64(buf) & 0x7c007c007c007c00
+		if (exponents+0x0400040004000400)&0x8000800080008000 != 0 {
+			return false
+		}
+		buf = buf[8:]
+	}
+	for _, bits := range values[len(values)/4*4:] {
+		if bits&0x7c00 == 0x7c00 {
+			return false
+		}
+	}
+	return true
 }
 
 // ScoredVector uses larger scores for nearer neighbors. Score is the inner

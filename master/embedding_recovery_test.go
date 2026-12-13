@@ -74,11 +74,12 @@ func TestMasterRepairsRolledBackItemEmbeddings(t *testing.T) {
 	// The server inserted one item and patched another after the scan started.
 	cycle := start.Add(2 * time.Minute)
 	newer := cycle.Add(time.Second)
-	for _, v := range []data.Item{item("fresh", 8), item("patched", 9)} {
-		indexed, err := logics.IndexItemVector(ctx, m.VectorClient, cfg, vectors.VectorConfig{}, &v, newer)
-		require.NoError(t, err)
-		require.True(t, indexed)
-	}
+	batch, err := logics.PrepareItemVectors(cfg, []data.Item{item("fresh", 8), item("patched", 9)}, 2)
+	require.NoError(t, err)
+	indexed, mismatched, err := batch.Index(ctx, m.VectorClient, vectors.VectorConfig{}, newer)
+	require.NoError(t, err)
+	require.Equal(t, 2, indexed)
+	require.Zero(t, mismatched)
 	refresh(cycle, current...)
 	require.Empty(t, read("deleted", "removed"))
 	require.Equal(t, []vectors.Vector{

@@ -136,56 +136,63 @@ func (s *RestServer) QueryLimitFilter(req *restful.Request, resp *restful.Respon
 	chain.ProcessFilter(req, resp)
 }
 
-// validateItemEmbeddings enforces [videohub].embedding_dimensions on the
-// embedding columns of all embedding-based item-to-item recommenders.
-func (s *RestServer) validateItemEmbeddings(items []data.Item) error {
-	expected := s.Config.VideoHub.EmbeddingDimensions
-	if expected <= 0 {
-		return nil
+// prepareItemVectors evaluates each configured embedding once. A positive
+// expected size enables strict validation before the database write.
+func (s *RestServer) prepareItemVectors(items []data.Item, expected int) ([]logics.ItemVectorBatch, error) {
+	if !s.Config.VideoHub.IncrementalItemToItem && expected <= 0 {
+		return nil, nil
 	}
+	var batches []logics.ItemVectorBatch
 	for _, cfg := range s.embeddingItemToItemConfigs() {
-		for i := range items {
-			embedding, present, err := logics.ItemEmbedding(cfg, &items[i])
-			if err != nil {
-				RejectedEmbeddingsTotal.WithLabelValues(cfg.Name).Inc()
-				return err
-			}
-			if present && len(embedding) != expected {
-				RejectedEmbeddingsTotal.WithLabelValues(cfg.Name).Inc()
-				return errors.Errorf("item %s: column %s has %d dimensions, expected %d",
-					items[i].ItemId, cfg.Column, len(embedding), expected)
-			}
+		batch, err := logics.PrepareItemVectors(cfg, items, expected)
+		if err != nil {
+			RejectedEmbeddingsTotal.WithLabelValues(cfg.Name).Inc()
+			return nil, err
 		}
+		if s.Config.VideoHub.IncrementalItemToItem {
+			batches = append(batches, batch)
+		}
+	}
+	return batches, nil
+}
+
+func (s *RestServer) validateItemEmbeddings(items []data.Item) error {
+	if expected := s.Config.VideoHub.EmbeddingDimensions; expected > 0 {
+		_, err := s.prepareItemVectors(items, expected)
+		return err
 	}
 	return nil
 }
 
-// indexItemVectors writes the embedding vectors of items into the item-to-item
-// collections when [videohub].incremental_item_to_item is enabled. Failures are
-// logged and counted but never fail the request: the item is already persisted
-// and the next master job re-indexes it.
+// Index committed data best-effort. The next master cycle reconciles failed
+// writes. PATCH and Twitch projections can preserve independent label changes,
+// so they must evaluate the committed representation.
 func (s *RestServer) indexItemVectors(ctx context.Context, items []data.Item) {
-	if !s.Config.VideoHub.IncrementalItemToItem {
-		return
-	}
+	batches, _ := s.prepareItemVectors(items, 0)
+	s.publishItemVectors(ctx, batches)
+}
+
+func (s *RestServer) publishItemVectors(ctx context.Context, batches []logics.ItemVectorBatch) {
 	now := time.Now()
-	for _, cfg := range s.embeddingItemToItemConfigs() {
-		for i := range items {
-			indexed, err := logics.IndexItemVector(ctx, s.VectorClient, cfg, s.vectorConfig(), &items[i], now)
-			switch {
-			case errors.Is(err, logics.ErrEmbeddingDimensionMismatch):
-				ItemVectorIndexTotal.WithLabelValues(cfg.Name, "dimension_mismatch").Inc()
-				log.Logger().Warn("skip indexing item vector",
-					zap.String("item_id", items[i].ItemId), zap.String("recommender", cfg.Name), zap.Error(err))
-			case err != nil:
-				ItemVectorIndexTotal.WithLabelValues(cfg.Name, "error").Inc()
-				log.Logger().Error("failed to index item vector",
-					zap.String("item_id", items[i].ItemId), zap.String("recommender", cfg.Name), zap.Error(err))
-			case indexed:
-				ItemVectorIndexTotal.WithLabelValues(cfg.Name, "indexed").Inc()
-			default:
-				ItemVectorIndexTotal.WithLabelValues(cfg.Name, "skipped").Inc()
+	for _, batch := range batches {
+		indexed, mismatched, err := batch.Index(ctx, s.VectorClient, s.vectorConfig(), now)
+		failed := batch.Invalid + len(batch.Vectors) - indexed - mismatched
+		count := func(outcome string, n int) {
+			if n > 0 {
+				ItemVectorIndexTotal.WithLabelValues(batch.Name, outcome).Add(float64(n))
 			}
+		}
+		count("indexed", indexed)
+		count("dimension_mismatch", mismatched)
+		count("skipped", batch.Skipped)
+		count("error", failed)
+		if mismatched > 0 {
+			log.Logger().Warn("skipped item vectors with mismatched dimensions",
+				zap.String("recommender", batch.Name), zap.Int("count", mismatched))
+		}
+		if err != nil {
+			log.Logger().Error("failed to index item vectors",
+				zap.String("recommender", batch.Name), zap.Int("count", failed), zap.Error(err))
 		}
 	}
 }

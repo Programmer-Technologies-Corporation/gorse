@@ -803,10 +803,8 @@ func validateDense(vector Vector, dim int) error {
 		return errors.Errorf("vector %s has dimension %d, collection expects %d", vector.Id, vector.Len(), dim)
 	}
 	if len(vector.HValues) > 0 {
-		for _, bits := range vector.HValues {
-			if bits&0x7c00 == 0x7c00 { // FP16 exponent all ones: Inf or NaN
-				return errors.Errorf("vector %s contains a non-finite value", vector.Id)
-			}
+		if !FiniteFloat16(vector.HValues) {
+			return errors.Errorf("vector %s contains a non-finite value", vector.Id)
 		}
 		return nil
 	}
