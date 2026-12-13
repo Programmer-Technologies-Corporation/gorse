@@ -65,22 +65,14 @@ func queryItemNeighbors(ctx context.Context, vectorClient vectors.Database, item
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	distance := vectors.Dot
-	if itemToItemConfig.Type == "embedding" {
-		distance = vectors.Euclidean
-	}
-	scoreScale := 1.0
-	if itemToItemConfig.Type == "auto" {
-		scoreScale = .5
-	}
 	scores := make([]cache.Score, 0, min(n, len(neighbors)))
 	for _, neighbor := range neighbors {
-		if neighbor.Id == query.Id || distance == vectors.Dot && neighbor.Score <= 0 {
+		if neighbor.Id == query.Id {
 			continue
 		}
-		score := float64(neighbor.Score) * scoreScale
-		if distance == vectors.Euclidean {
-			score = 1 / (1 - score)
+		score := similarityScore(itemToItemConfig.Type, neighbor.Score)
+		if score <= 0 {
+			continue
 		}
 		scores = append(scores, cache.Score{Id: neighbor.Id, Score: score, Categories: neighbor.Categories})
 		if len(scores) == n {
