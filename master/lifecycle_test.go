@@ -16,12 +16,14 @@ package master
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/storage/meta"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +39,7 @@ func TestMasterShutdownDuringStartup(t *testing.T) {
 	cfg.Blob.URI = filepath.Join(dir, "blob")
 	m := NewMaster(cfg, dir, false, "")
 	go m.Serve()
+	require.Eventually(t, m.started.Load, time.Second, time.Millisecond)
 	returned := make(chan struct{})
 	go func() {
 		m.Shutdown()
@@ -49,4 +52,25 @@ func TestMasterShutdownDuringStartup(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("shutdown did not join startup and both listeners")
 	}
+}
+
+func TestStoredOverrideIsValidatedBeforePublication(t *testing.T) {
+	m := newMockMasterRPC(t)
+	defer m.metaStore.Close()
+	cfg := config.GetDefaultConfig()
+	for _, raw := range []string{
+		`{"Ranker":{"Recommenders":["invalid"]},"CacheSize":"wrong-type"}`,
+		`{"Ranker":{"Recommenders":["invalid"]}}`,
+	} {
+		require.NoError(t, m.metaStore.Put(meta.RECOMMEND_CONFIG, raw))
+		require.Error(t, m.applyRecommendOverride(cfg))
+		require.Equal(t, config.GetDefaultConfig(), cfg)
+	}
+	override := cfg.Recommend
+	override.CacheSize = 211
+	raw, err := json.Marshal(override)
+	require.NoError(t, err)
+	require.NoError(t, m.metaStore.Put(meta.RECOMMEND_CONFIG, string(raw)))
+	require.NoError(t, m.applyRecommendOverride(cfg))
+	require.Equal(t, 211, cfg.Recommend.CacheSize)
 }
