@@ -858,7 +858,7 @@ func (s *RestServer) SearchItemToItem(itemToItemConfig config.ItemToItemConfig, 
 		}
 	}
 	queryN := max(offset+n+readItems.Cardinality(), s.Config.Recommend.CacheSize)
-	results, err := s.queryItemToItem(ctx, itemToItemConfig, itemId, queryN)
+	results, err := s.QueryItemToItem(ctx, itemToItemConfig, itemId, queryN)
 	if err != nil {
 		InternalServerError(response, err)
 		return
@@ -1025,7 +1025,7 @@ func (s *RestServer) getRecommend(request *restful.Request, response *restful.Re
 		return
 	}
 	// online recommendation
-	recommender, err := logics.NewRecommender(ctx, s.Config.Recommend, s.CacheClient, s.DataClient, s.VectorClient, true, userId, categories)
+	recommender, err := logics.NewRecommender(ctx, s.Config, s.CacheClient, s.DataClient, s.VectorClient, true, userId, categories)
 	if err != nil {
 		InternalServerError(response, err)
 		return
@@ -1126,9 +1126,7 @@ func (s *RestServer) sessionRecommend(request *restful.Request, response *restfu
 	// collect candidates
 	candidates := make(map[string]float64)
 	usedFeedbackCount := 0
-	for _, feedback := range userFeedback {
-		// load similar items
-		similarItems, err := logics.QueryItemToItem(ctx, s.VectorClient, itemToItemConfig, feedback.ItemId, nil, s.Config.Recommend.CacheSize)
+	for similarItems, err := range logics.QueryFeedbackNeighbors(ctx, s.VectorClient, s.DataClient, itemToItemConfig, userFeedback, nil, s.Config.Recommend.CacheSize, s.Config.VideoHub.IncrementalItemToItem) {
 		if err != nil {
 			BadRequest(response, err)
 			return

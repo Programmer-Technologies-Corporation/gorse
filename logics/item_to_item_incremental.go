@@ -26,18 +26,22 @@ package logics
 
 import (
 	"context"
+	"iter"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/vm"
 	"github.com/gorse-io/gorse/common/floats"
+	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/storage"
 	"github.com/gorse-io/gorse/storage/cache"
 	"github.com/gorse-io/gorse/storage/data"
 	"github.com/gorse-io/gorse/storage/vectors"
 	"github.com/pkg/errors"
+	"go.uber.org/zap"
 )
 
 // ErrEmbeddingDimensionMismatch is returned when an item embedding does not
@@ -148,62 +152,131 @@ func ensureDenseCollection(ctx context.Context, client vectors.Database, collect
 	return nil
 }
 
-// QueryItemToItemWithFallback returns the indexed neighbors of an item. When
-// nothing is indexed for the item, fallback is enabled and the recommender is
-// embedding-based, the item's stored embedding is used as the query vector so
-// that newly ingested content has neighbors before the next master job. The
-// second result reports whether the fallback path produced the scores.
-func QueryItemToItemWithFallback(
-	ctx context.Context,
-	client vectors.Database,
-	dataClient data.Database,
-	cfg config.ItemToItemConfig,
-	itemId string,
-	categories []string,
-	n int,
-	fallback bool,
-) ([]cache.Score, bool, error) {
-	scores, err := QueryItemToItem(ctx, client, cfg, itemId, categories, n)
-	if fallback && errors.Is(err, storage.ErrNotFound) {
-		// The collection does not exist yet (no master job has run): treat it
-		// as empty instead of failing the request.
-		scores, err = nil, nil
+// QueryItemToItemWithFallback only consults the data store if the source
+// vector is missing. An empty category-filtered result is already definitive.
+// The second result identifies fallback attempts, including misses and errors.
+func QueryItemToItemWithFallback(ctx context.Context, client vectors.Database, dataClient data.Database, cfg config.ItemToItemConfig, itemId string, categories []string, n int, fallback bool) ([]cache.Score, bool, error) {
+	collection := vectors.ItemToItemCollection(cfg.Name)
+	indexed, err := client.GetVectors(ctx, collection, []string{itemId})
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, false, nil
 	}
-	if err != nil || len(scores) > 0 || !fallback || cfg.Type != "embedding" {
+	if err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	if len(indexed) > 0 {
+		scores, err := queryItemNeighbors(ctx, client, cfg, indexed[0], categories, n)
 		return scores, false, err
 	}
+	if !fallback || cfg.Type != "embedding" {
+		return nil, false, nil
+	}
 	item, err := dataClient.GetItem(ctx, itemId)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, true, nil
+	}
 	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return nil, true, nil
-		}
 		return nil, true, errors.WithStack(err)
 	}
 	embedding, present, err := ItemEmbedding(cfg, &item)
 	if err != nil || !present {
 		return nil, true, err
 	}
-	neighbors, err := client.QueryVectors(ctx, vectors.ItemToItemCollection(cfg.Name), vectors.Vector{HValues: embedding}, categories, n+1)
+	scores, err := queryItemNeighbors(ctx, client, cfg, vectors.Vector{Id: itemId, HValues: embedding}, categories, n)
+	return scores, true, err
+}
+
+// QueryFeedbackNeighbors yields neighbors in feedback order. Bound the amount
+// of data read ahead for session requests that stop at the context limit.
+// Multiple positive signals on an item still contribute independently.
+func QueryFeedbackNeighbors(ctx context.Context, client vectors.Database, dataClient data.Database, cfg config.ItemToItemConfig, feedback []data.Feedback, categories []string, n int, fallback bool) iter.Seq2[[]cache.Score, error] {
+	return func(yield func([]cache.Score, error) bool) {
+		for batch := range slices.Chunk(feedback, 64) {
+			if err := ctx.Err(); err != nil {
+				yield(nil, err)
+				return
+			}
+			ids := make([]string, 0, len(batch))
+			counts := make(map[string]int, len(batch))
+			for _, f := range batch {
+				if counts[f.ItemId] == 0 {
+					ids = append(ids, f.ItemId)
+				}
+				counts[f.ItemId]++
+			}
+			indexed, err := client.GetVectors(ctx, vectors.ItemToItemCollection(cfg.Name), ids)
+			if errors.Is(err, storage.ErrNotFound) {
+				return // No collection exists to search, even with a stored source.
+			}
+			if err != nil {
+				yield(nil, errors.WithStack(err))
+				return
+			}
+			queries := make(map[string]vectors.Vector, len(ids))
+			for _, v := range indexed {
+				queries[v.Id] = v
+			}
+			var stored map[string][]uint16
+			if fallback && cfg.Type == "embedding" && len(queries) < len(ids) {
+				stored = missingItemEmbeddings(ctx, dataClient, cfg, ids, queries)
+			}
+			repeated := make(map[string][]cache.Score)
+			for _, f := range batch {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
+				id := f.ItemId
+				if scores, ok := repeated[id]; ok {
+					if !yield(scores, nil) {
+						return
+					}
+					continue
+				}
+				query, indexed := queries[id]
+				if !indexed {
+					if stored[id] == nil {
+						continue
+					}
+					query = vectors.Vector{Id: id, HValues: stored[id]}
+				}
+				scores, err := queryItemNeighbors(ctx, client, cfg, query, categories, n)
+				if err != nil && !indexed && ctx.Err() == nil {
+					// A stale or malformed stored vector must not discard indexed candidates.
+					log.Logger().Warn("item embedding fallback failed", zap.String("item_id", id), zap.Error(err))
+					continue
+				}
+				if counts[id] > 1 {
+					repeated[id] = scores
+				}
+				if !yield(scores, err) || err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+func missingItemEmbeddings(ctx context.Context, client data.Database, cfg config.ItemToItemConfig, ids []string, indexed map[string]vectors.Vector) map[string][]uint16 {
+	missing := make([]string, 0, len(ids)-len(indexed))
+	for _, id := range ids {
+		if _, found := indexed[id]; !found {
+			missing = append(missing, id)
+		}
+	}
+	items, err := client.BatchGetItems(ctx, missing, data.GetOptions{})
 	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return nil, true, nil
-		}
-		return nil, true, errors.WithStack(err)
+		log.Logger().Warn("failed to load missing item embeddings", zap.String("recommender", cfg.Name), zap.Error(err))
+		return nil
 	}
-	scores = make([]cache.Score, 0, min(n, len(neighbors)))
-	for _, neighbor := range neighbors {
-		if neighbor.Id == itemId {
-			continue
-		}
-		// Mirrors QueryItemToItem: Euclidean stores report negated distances.
-		scores = append(scores, cache.Score{
-			Id:         neighbor.Id,
-			Score:      1 / (1 - float64(neighbor.Score)),
-			Categories: neighbor.Categories,
-		})
-		if len(scores) == n {
-			break
+	embeddings := make(map[string][]uint16, len(items))
+	for i := range items {
+		embedding, present, err := ItemEmbedding(cfg, &items[i])
+		if err != nil {
+			log.Logger().Warn("invalid stored embedding", zap.String("item_id", items[i].ItemId), zap.Error(err))
+		} else if present {
+			embeddings[items[i].ItemId] = embedding
 		}
 	}
-	return scores, true, nil
+	return embeddings
 }

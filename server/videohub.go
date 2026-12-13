@@ -207,10 +207,10 @@ func (s *RestServer) reindexItem(ctx context.Context, itemId string, patch data.
 	s.indexItemVectors(ctx, []data.Item{item})
 }
 
-// queryItemToItem wraps logics.QueryItemToItem with the stored-embedding
+// QueryItemToItem wraps logics.QueryItemToItem with the stored-embedding
 // fallback. A failing fallback degrades to "no neighbors" because the primary
 // path already answered that nothing is indexed.
-func (s *RestServer) queryItemToItem(ctx context.Context, cfg config.ItemToItemConfig, itemId string, n int) ([]cache.Score, error) {
+func (s *RestServer) QueryItemToItem(ctx context.Context, cfg config.ItemToItemConfig, itemId string, n int) ([]cache.Score, error) {
 	scores, usedFallback, err := logics.QueryItemToItemWithFallback(ctx, s.VectorClient, s.DataClient, cfg, itemId, nil, n,
 		s.Config.VideoHub.IncrementalItemToItem)
 	if !usedFallback {

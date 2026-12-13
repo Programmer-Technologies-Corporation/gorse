@@ -43,10 +43,11 @@ const (
 )
 
 type Recommender struct {
-	config       config.RecommendConfig
-	cacheClient  cache.Database
-	dataClient   data.Database
-	vectorClient vectors.Database
+	config                config.RecommendConfig
+	cacheClient           cache.Database
+	dataClient            data.Database
+	vectorClient          vectors.Database
+	itemEmbeddingFallback bool
 
 	online       bool
 	coldstart    bool
@@ -58,7 +59,8 @@ type Recommender struct {
 
 type RecommenderFunc func(ctx context.Context) ([]cache.Score, string, error)
 
-func NewRecommender(ctx context.Context, config config.RecommendConfig, cacheClient cache.Database, dataClient data.Database, vectorClient vectors.Database, online bool, userId string, categories []string) (*Recommender, error) {
+func NewRecommender(ctx context.Context, cfg *config.Config, cacheClient cache.Database, dataClient data.Database, vectorClient vectors.Database, online bool, userId string, categories []string) (*Recommender, error) {
+	recommend := cfg.Recommend
 	// Load user feedback
 	userFeedback, err := dataClient.GetUserFeedback(ctx, userId, new(time.Now()))
 	if err != nil {
@@ -71,27 +73,28 @@ func NewRecommender(ctx context.Context, config config.RecommendConfig, cacheCli
 	coldstart := true
 	for _, feedback := range userFeedback {
 		// Negative feedback items should always be excluded (highest priority)
-		if expression.MatchFeedbackTypeExpressions(config.DataSource.NegativeFeedbackTypes, feedback.FeedbackType, feedback.Value) {
+		if expression.MatchFeedbackTypeExpressions(recommend.DataSource.NegativeFeedbackTypes, feedback.FeedbackType, feedback.Value) {
 			excludeSet.Add(feedback.ItemId)
-		} else if !config.Replacement.EnableReplacement || !online {
+		} else if !recommend.Replacement.EnableReplacement || !online {
 			// Other feedback items are excluded unless replacement is enabled
 			excludeSet.Add(feedback.ItemId)
 		}
-		if expression.MatchFeedbackTypeExpressions(config.DataSource.PositiveFeedbackTypes, feedback.FeedbackType, feedback.Value) {
+		if expression.MatchFeedbackTypeExpressions(recommend.DataSource.PositiveFeedbackTypes, feedback.FeedbackType, feedback.Value) {
 			coldstart = false
 		}
 	}
 	return &Recommender{
-		config:       config,
-		cacheClient:  cacheClient,
-		dataClient:   dataClient,
-		vectorClient: vectorClient,
-		userId:       userId,
-		userFeedback: userFeedback,
-		online:       online,
-		coldstart:    coldstart,
-		categories:   categories,
-		excludeSet:   excludeSet,
+		config:                recommend,
+		cacheClient:           cacheClient,
+		dataClient:            dataClient,
+		vectorClient:          vectorClient,
+		itemEmbeddingFallback: cfg.VideoHub.IncrementalItemToItem,
+		userId:                userId,
+		userFeedback:          userFeedback,
+		online:                online,
+		coldstart:             coldstart,
+		categories:            categories,
+		excludeSet:            excludeSet,
 	}, nil
 }
 
@@ -262,8 +265,7 @@ func (r *Recommender) recommendItemToItem(name string) RecommenderFunc {
 		}
 		scores := make(map[string]float64)
 		categories := make(map[string][]string)
-		for _, feedback := range userFeedback {
-			neighbors, err := QueryItemToItem(ctx, r.vectorClient, *itemToItemConfig, feedback.ItemId, r.categories, r.config.CacheSize)
+		for neighbors, err := range QueryFeedbackNeighbors(ctx, r.vectorClient, r.dataClient, *itemToItemConfig, userFeedback, r.categories, r.config.CacheSize, r.itemEmbeddingFallback) {
 			if err != nil {
 				return nil, "", errors.WithStack(err)
 			}

@@ -61,7 +61,7 @@ func TestNewRecommenderFeedbackCancellation(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				recommender, err := NewRecommender(ctx, config.RecommendConfig{}, nil, store, nil, true, "user", nil)
+				recommender, err := NewRecommender(ctx, &config.Config{Recommend: config.RecommendConfig{}}, nil, store, nil, true, "user", nil)
 				done <- result{recommender, err}
 			}()
 			defer close(release)
@@ -120,7 +120,7 @@ func TestNewRecommenderFullFeedback(t *testing.T) {
 			cfg.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{{FeedbackType: "click"}}
 			cfg.DataSource.NegativeFeedbackTypes = []expression.FeedbackTypeExpression{{FeedbackType: "dislike"}}
 			cfg.Replacement.EnableReplacement = test.replacement
-			recommender, err := NewRecommender(ctx, cfg, nil, store, nil, test.online, "user", []string{"movie"})
+			recommender, err := NewRecommender(ctx, &config.Config{Recommend: cfg}, nil, store, nil, test.online, "user", []string{"movie"})
 			require.NoError(t, err)
 			require.Equal(t, 1, calls)
 			require.Equal(t, test.feedback, recommender.UserFeedback(), "feedback must not be limited by cache/context sizes")

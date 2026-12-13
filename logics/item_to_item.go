@@ -49,21 +49,19 @@ type ItemToItem interface {
 }
 
 func QueryItemToItem(ctx context.Context, vectorClient vectors.Database, itemToItemConfig config.ItemToItemConfig, itemId string, categories []string, n int) ([]cache.Score, error) {
-	collection := vectors.ItemToItemCollection(itemToItemConfig.Name)
-	queries, err := vectorClient.GetVectors(ctx, collection, []string{itemId})
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			// VideoHub fork: a recommender whose collection has not been
-			// built yet (no item had a vector) has no neighbors; failing
-			// here aborted every offline recommendation that used it.
-			return nil, nil
-		}
-		return nil, errors.WithStack(err)
-	}
-	if len(queries) == 0 {
+	scores, _, err := QueryItemToItemWithFallback(ctx, vectorClient, nil, itemToItemConfig, itemId, categories, n, false)
+	return scores, err
+}
+
+func queryItemNeighbors(ctx context.Context, vectorClient vectors.Database, itemToItemConfig config.ItemToItemConfig, query vectors.Vector, categories []string, n int) ([]cache.Score, error) {
+	if n <= 0 {
 		return nil, nil
 	}
-	neighbors, err := vectorClient.QueryVectors(ctx, collection, queries[0], categories, n+1)
+	collection := vectors.ItemToItemCollection(itemToItemConfig.Name)
+	neighbors, err := vectorClient.QueryVectors(ctx, collection, query, categories, n+1)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -77,7 +75,7 @@ func QueryItemToItem(ctx context.Context, vectorClient vectors.Database, itemToI
 	}
 	scores := make([]cache.Score, 0, min(n, len(neighbors)))
 	for _, neighbor := range neighbors {
-		if neighbor.Id == itemId || distance == vectors.Dot && neighbor.Score <= 0 {
+		if neighbor.Id == query.Id || distance == vectors.Dot && neighbor.Score <= 0 {
 			continue
 		}
 		score := float64(neighbor.Score) * scoreScale

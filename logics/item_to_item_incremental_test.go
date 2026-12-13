@@ -15,11 +15,14 @@
 package logics
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/common/floats"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/storage/cache"
@@ -205,7 +208,7 @@ func TestQueryItemToItemWithFallback(t *testing.T) {
 	scores, usedFallback, err = QueryItemToItemWithFallback(ctx, vectorClient, dataClient,
 		config.ItemToItemConfig{Name: "other", Type: "embedding", Column: "item.Labels.embedding"}, "new", nil, 10, true)
 	require.NoError(t, err)
-	assert.True(t, usedFallback)
+	assert.False(t, usedFallback, "there is no collection to search")
 	assert.Empty(t, scores)
 	scores, _, err = QueryItemToItemWithFallback(ctx, vectorClient, dataClient,
 		config.ItemToItemConfig{Name: "other", Type: "embedding", Column: "item.Labels.embedding"}, "new", nil, 10, false)
@@ -218,6 +221,126 @@ func TestQueryItemToItemWithFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, usedFallback)
 	assert.Empty(t, scores)
+}
+
+type countedItemReads struct {
+	data.Database
+	batches [][]string
+	err     error
+}
+
+func (s *countedItemReads) BatchGetItems(ctx context.Context, ids []string, opts data.GetOptions) ([]data.Item, error) {
+	s.batches = append(s.batches, ids)
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.Database.BatchGetItems(ctx, ids, opts)
+}
+
+type countedVectorReads struct {
+	vectors.Database
+	reads, searches int
+}
+
+func (s *countedVectorReads) GetVectors(ctx context.Context, name string, ids []string) ([]vectors.Vector, error) {
+	s.reads++
+	return s.Database.GetVectors(ctx, name, ids)
+}
+
+func (s *countedVectorReads) QueryVectors(ctx context.Context, name string, query vectors.Vector, categories []string, n int) ([]vectors.ScoredVector, error) {
+	s.searches++
+	return s.Database.QueryVectors(ctx, name, query, categories, n)
+}
+
+func TestFeedbackEmbeddingFallback(t *testing.T) {
+	ctx := t.Context()
+	_, db := newIncrementalFixture(t)
+	store := openHNSWStore(t)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	cfg := config.GetDefaultConfig()
+	cfg.VideoHub.IncrementalItemToItem = true
+	cfg.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{{FeedbackType: "like"}, {FeedbackType: "save"}}
+	source := config.ItemToItemConfig{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}
+	cfg.Recommend.ItemToItem = []config.ItemToItemConfig{source}
+	collection := vectors.ItemToItemCollection(source.Name)
+	require.NoError(t, store.AddCollection(ctx, collection, 2, vectors.Euclidean, vectors.VectorConfig{}))
+	require.NoError(t, store.AddVectors(ctx, collection, []vectors.Vector{
+		{Id: "indexed", Values: []float32{0, 0}},
+		{Id: "movie", Values: []float32{1, 0}, Categories: []string{"movie"}},
+		{Id: "other", Values: []float32{0, 0}, Categories: []string{"other"}},
+		{Id: "hidden", Values: []float32{0, 0}, IsHidden: true, Categories: []string{"movie"}},
+	}))
+	require.NoError(t, db.BatchInsertItems(ctx, []data.Item{
+		{ItemId: "new", Labels: map[string]any{"embedding": []float32{0, 0}}},
+		{ItemId: "bad", Labels: map[string]any{"embedding": []float32{1}}},
+		{ItemId: "plain"},
+	}))
+	var feedback []data.Feedback
+	for _, id := range []string{"indexed", "new", "bad", "plain"} {
+		feedback = append(feedback, data.Feedback{FeedbackKey: data.FeedbackKey{UserId: "u", ItemId: id, FeedbackType: "like"}})
+	}
+	feedback = append(feedback, data.Feedback{FeedbackKey: data.FeedbackKey{UserId: "u", ItemId: "new", FeedbackType: "save"}})
+	require.NoError(t, db.BatchInsertFeedback(ctx, feedback, true, true, false))
+	items := &countedItemReads{Database: db}
+	index := &countedVectorReads{Database: store}
+	recommend := func(want float64) {
+		t.Helper()
+		r, err := NewRecommender(ctx, cfg, nil, items, index, false, "u", []string{"movie"})
+		require.NoError(t, err)
+		scores, _, err := r.recommendItemToItem(source.Name)(ctx)
+		require.NoError(t, err)
+		require.Len(t, scores, 1)
+		require.Equal(t, "movie", scores[0].Id)
+		require.InDelta(t, want, scores[0].Score, 1e-6)
+	}
+	recommend(1.5) // indexed like plus like and save on the unindexed source
+	require.Len(t, items.batches, 1)
+	require.ElementsMatch(t, []string{"new", "bad", "plain"}, items.batches[0])
+	require.Equal(t, 1, index.reads)
+	require.Equal(t, 3, index.searches, "one search per distinct source with an embedding")
+
+	items.err = errors.New("unavailable")
+	recommend(0.5) // a failed fallback must not lose an indexed candidate
+	cfg.VideoHub.IncrementalItemToItem = false
+	recommend(0.5)
+	require.Len(t, items.batches, 2, "disabled fallback cannot read item labels")
+
+	// Indexed vectors need no data reads, even when filters yield nothing.
+	for scores, err := range QueryFeedbackNeighbors(ctx, index, items, source, feedback[:1], []string{"absent"}, 2, true) {
+		require.NoError(t, err)
+		require.Empty(t, scores)
+	}
+	require.Len(t, items.batches, 2)
+	_, used, err := QueryItemToItemWithFallback(ctx, index, nil, source, "indexed", []string{"absent"}, 2, true)
+	require.NoError(t, err)
+	require.False(t, used)
+}
+
+func TestFeedbackNeighborsRespectCancellationAndEarlyStop(t *testing.T) {
+	client := openHNSWStore(t)
+	defer client.Close()
+	cfg := config.ItemToItemConfig{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}
+	name := vectors.ItemToItemCollection(cfg.Name)
+	require.NoError(t, client.AddCollection(t.Context(), name, 2, vectors.Euclidean, vectors.VectorConfig{}))
+	require.NoError(t, client.AddVectors(t.Context(), name, []vectors.Vector{{Id: "seed", Values: []float32{1, 0}}}))
+	index := &countedVectorReads{Database: client}
+	feedback := make([]data.Feedback, 130)
+	for i := range feedback {
+		feedback[i].ItemId = "seed"
+	}
+	for _, err := range QueryFeedbackNeighbors(t.Context(), index, nil, cfg, feedback, nil, 1, true) {
+		require.NoError(t, err)
+		break
+	}
+	require.Equal(t, 1, index.reads)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var result error
+	for _, err := range QueryFeedbackNeighbors(ctx, index, nil, cfg, feedback, nil, 1, true) {
+		result = err
+	}
+	require.ErrorIs(t, result, context.Canceled)
+	require.Equal(t, 1, index.reads)
 }
 
 func TestVectorWriterStats(t *testing.T) {
