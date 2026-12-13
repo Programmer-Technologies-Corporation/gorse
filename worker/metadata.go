@@ -95,6 +95,8 @@ func (w *Worker) applyMeta(meta *protocol.Meta) error {
 		w.stores, w.blobStore = stores, blobs
 		w.DataClient, w.CacheClient, w.VectorClient = stores.Data, stores.Cache, stores.Vectors
 	}
+	indexReady := w.itemIndexBuilding && !meta.ItemIndexBuilding
+	w.itemIndexBuilding = meta.ItemIndexBuilding
 	w.me, w.peers = meta.Me, meta.Workers
 	w.latestCollaborativeFilteringModelId = meta.CollaborativeFilteringModelId
 	w.latestClickThroughRateModelId = meta.ClickThroughRateModelId
@@ -109,6 +111,8 @@ func (w *Worker) applyMeta(meta *protocol.Meta) error {
 		case w.syncedChan <- struct{}{}:
 		default:
 		}
+	} else if indexReady {
+		w.scheduleRecommendation()
 	}
 	return nil
 }
@@ -123,7 +127,7 @@ type recommendationRun struct {
 func (w *Worker) startRun() *recommendationRun {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.stores == nil || w.me == "" || !slices.Contains(w.peers, w.me) {
+	if w.stores == nil || w.itemIndexBuilding || w.me == "" || !slices.Contains(w.peers, w.me) {
 		return nil
 	}
 	users, id := w.GetMatrixFactorization()
@@ -155,11 +159,15 @@ func (w *Worker) Pull() {
 		case <-w.syncedChan:
 		}
 		if w.pullModels() {
-			select {
-			case w.pulledChan <- struct{}{}:
-			default:
-			}
+			w.scheduleRecommendation()
 		}
+	}
+}
+
+func (w *Worker) scheduleRecommendation() {
+	select {
+	case w.recommendChan <- struct{}{}:
+	default:
 	}
 }
 

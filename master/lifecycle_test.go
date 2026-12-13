@@ -26,6 +26,7 @@ import (
 
 	"github.com/emicklei/go-restful/v3"
 	"github.com/gorse-io/gorse/common/log"
+	"github.com/gorse-io/gorse/common/monitor"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/protocol"
 	"github.com/gorse-io/gorse/storage/meta"
@@ -78,6 +79,62 @@ func TestStoredOverrideIsValidatedBeforePublication(t *testing.T) {
 	require.NoError(t, m.metaStore.Put(meta.RECOMMEND_CONFIG, string(raw)))
 	require.NoError(t, m.applyRecommendOverride(cfg))
 	require.Equal(t, 211, cfg.Recommend.CacheSize)
+}
+
+func TestInitialEmbeddingIndexFailureAllowsOtherSources(t *testing.T) {
+	log.SetTestLogger(t)
+	m := newMockMasterRPC(t)
+	defer m.metaStore.Close()
+	defer m.backgroundWaitGroup.Wait()
+	m.tracer = monitor.NewTracer(t.Name())
+	m.Config.VideoHub.IncrementalItemToItem = true
+	rec := config.ItemToItemConfig{Name: "neighbors", Type: "embedding", Column: "item.Labels.embedding"}
+	m.Config.Recommend.ItemToItem = []config.ItemToItemConfig{rec}
+	m.Config.Recommend.Ranker.Recommenders = []string{rec.FullName(), "latest"}
+	m.Config.Recommend.NonPersonalized = []config.NonPersonalizedConfig{{Name: "broken", Score: "invalid("}}
+	require.True(t, m.buildingRankerIndex())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, m.runLoadDatasetTask(ctx))
+	require.True(t, m.buildingRankerIndex(), "a canceled cycle has a replacement scheduled")
+	require.Error(t, m.runLoadDatasetTask(t.Context()))
+	require.False(t, m.buildingRankerIndex(), "the worker must still be able to use latest")
+}
+
+func TestInitialEmbeddingIndexReadiness(t *testing.T) {
+	m := newMockMasterRPC(t)
+	defer m.metaStore.Close()
+	m.Config.VideoHub.IncrementalItemToItem = true
+	rec := config.ItemToItemConfig{Name: "neighbors", Type: "embedding", Column: "item.Labels.embedding"}
+	m.Config.Recommend.ItemToItem = []config.ItemToItemConfig{rec}
+	pending := func() bool {
+		msg, err := m.GetMeta(t.Context(), &protocol.NodeInfo{Uuid: "a", NodeType: protocol.NodeType_Worker})
+		require.NoError(t, err)
+		return msg.ItemIndexBuilding
+	}
+	require.False(t, pending(), "latest-only ranking does not require the index")
+	m.Config.Recommend.Ranker.Recommenders = []string{rec.FullName()}
+	require.True(t, pending())
+	m.WebService = new(restful.WebService)
+	m.handler = m.newHandler()
+	m.active.Store(&m.Master)
+	m.initialItemRefreshDone.Store(true)
+	require.False(t, pending())
+
+	next := *m.Config
+	next.Server.DefaultN++
+	m.configMu.Lock()
+	m.publishConfig(&next)
+	m.configMu.Unlock()
+	require.False(t, pending(), "unrelated edits must preserve readiness")
+	changed := next
+	rec.Column = "item.Labels.replacement"
+	changed.Recommend.ItemToItem = []config.ItemToItemConfig{rec}
+	m.configMu.Lock()
+	m.publishConfig(&changed)
+	m.configMu.Unlock()
+	require.True(t, pending(), "an embedding source change requires another build")
+	require.False(t, m.buildingRankerIndex(), "an old cycle cannot signal completion for the new index")
 }
 
 func TestMasterConfigPublication(t *testing.T) {

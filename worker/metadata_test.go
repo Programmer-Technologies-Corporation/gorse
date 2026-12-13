@@ -38,6 +38,24 @@ func newReloadWorker(t *testing.T) *Worker {
 	return w
 }
 
+func TestWorkerWaitsForInitialEmbeddingIndex(t *testing.T) {
+	w := newReloadWorker(t)
+	meta := &protocol.Meta{Me: "a", Workers: []string{"a"}, Config: marshal(t, config.GetDefaultConfig()), ItemIndexBuilding: true, ClickThroughRateModelId: 2}
+	require.NoError(t, w.applyMeta(meta))
+	require.Nil(t, w.startRun())
+	require.Len(t, w.syncedChan, 1, "download the new model during indexing")
+	w.clickThroughRateModelId = 2
+	meta.ItemIndexBuilding = false
+	require.NoError(t, w.applyMeta(meta))
+	require.Len(t, w.recommendChan, 1)
+	<-w.recommendChan
+	job := w.startRun()
+	require.NotNil(t, job)
+	job.stores.Release()
+	require.NoError(t, w.applyMeta(meta))
+	require.Empty(t, w.recommendChan, "ordinary heartbeats must not schedule extra work")
+}
+
 func TestWorkerRegistrationAndReload(t *testing.T) {
 	w := newReloadWorker(t)
 	require.Nil(t, w.startRun())

@@ -81,18 +81,19 @@ type Worker struct {
 	randGenerator                       *rand.Rand
 
 	// peers
-	peers []string
-	me    string
+	peers             []string
+	me                string
+	itemIndexBuilding bool
 
 	// events
-	tickDuration time.Duration
-	ticker       *time.Ticker
-	syncedChan   chan struct{} // meta synced events
-	pulledChan   chan struct{} // model pulled events
-	done         chan struct{}
-	shutdown     sync.Once
-	syncWait     sync.WaitGroup
-	httpServer   *http.Server
+	tickDuration  time.Duration
+	ticker        *time.Ticker
+	syncedChan    chan struct{} // meta synced events
+	recommendChan chan struct{} // model or index ready
+	done          chan struct{}
+	shutdown      sync.Once
+	syncWait      sync.WaitGroup
+	httpServer    *http.Server
 }
 
 // NewWorker creates a new worker node.
@@ -123,11 +124,11 @@ func NewWorker(
 		httpHost:   httpHost,
 		httpPort:   httpPort,
 		// events
-		tickDuration: interval,
-		ticker:       time.NewTicker(interval),
-		syncedChan:   make(chan struct{}, 1),
-		pulledChan:   make(chan struct{}, 1),
-		done:         make(chan struct{}),
+		tickDuration:  interval,
+		ticker:        time.NewTicker(interval),
+		syncedChan:    make(chan struct{}, 1),
+		recommendChan: make(chan struct{}, 1),
+		done:          make(chan struct{}),
 	}
 }
 
@@ -219,7 +220,7 @@ func (w *Worker) Serve() {
 			if time.Since(tick) <= w.tickDuration {
 				w.run()
 			}
-		case <-w.pulledChan:
+		case <-w.recommendChan:
 			w.run()
 		}
 	}

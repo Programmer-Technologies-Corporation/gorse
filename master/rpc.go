@@ -17,6 +17,7 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/gorse-io/gorse/common/monitor"
@@ -24,6 +25,21 @@ import (
 	"github.com/gorse-io/gorse/storage/meta"
 	"github.com/pkg/errors"
 )
+
+// Avoid caching neighbors from a partially populated index on cold start.
+// Online traffic, model downloads and unrelated rankers can proceed normally.
+func (m *Master) buildingRankerIndex() bool {
+	if m.initialItemRefreshDone.Load() || !m.Config.VideoHub.IncrementalItemToItem {
+		return false
+	}
+	names := m.Config.Recommend.Ranker.Recommenders
+	for _, rec := range m.Config.Recommend.ItemToItem {
+		if rec.Type == "embedding" && (len(names) == 0 || slices.Contains(names, rec.FullName())) {
+			return true
+		}
+	}
+	return false
+}
 
 // GetMeta returns latest configuration.
 func (m *Master) GetMeta(ctx context.Context, nodeInfo *protocol.NodeInfo) (*protocol.Meta, error) {
@@ -39,7 +55,8 @@ func (m *Master) GetMeta(ctx context.Context, nodeInfo *protocol.NodeInfo) (*pro
 		return nil, err
 	}
 	// marshall config
-	s, err := json.Marshal(m.current().Config)
+	current := m.current()
+	s, err := json.Marshal(current.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -68,6 +85,7 @@ func (m *Master) GetMeta(ctx context.Context, nodeInfo *protocol.NodeInfo) (*pro
 	}
 	return &protocol.Meta{
 		Config:                        string(s),
+		ItemIndexBuilding:             current.buildingRankerIndex(),
 		CollaborativeFilteringModelId: collaborativeFilteringModelId,
 		ClickThroughRateModelId:       clickThroughRateModelId,
 		Me:                            nodeInfo.Uuid,

@@ -256,6 +256,11 @@ func (m *Master) runLoadDatasetTask(ctx context.Context) error {
 		return err
 	})
 	if err != nil {
+		// A failed initial attempt must not disable other candidate sources
+		// for the entire training interval. A canceled cycle is rescheduled.
+		if ctx.Err() == nil {
+			m.initialItemRefreshDone.Store(true)
+		}
 		return errors.WithStack(err)
 	}
 	useCollaborativeFilteringTasks := !strings.EqualFold(m.Config.Recommend.Collaborative.Type, "none")
@@ -265,6 +270,9 @@ func (m *Master) runLoadDatasetTask(ctx context.Context) error {
 	}
 	if err = m.runTask("item_to_item", func() error { return m.updateItemToItem(ctx, datasets.rankingDataset) }); err != nil {
 		log.Logger().Error("failed to update item-to-item recommendation", zap.Error(err))
+	}
+	if ctx.Err() == nil {
+		m.initialItemRefreshDone.Store(true)
 	}
 	if useCollaborativeFilteringTasks {
 		if err = m.runTask("train_collaborative_filtering", func() error {
