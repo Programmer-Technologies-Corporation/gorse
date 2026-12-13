@@ -132,7 +132,6 @@ func (s *Server) Serve() {
 		Addr:    net.JoinHostPort(s.HttpHost, strconv.Itoa(s.HttpPort)),
 		Handler: http.HandlerFunc(s.serveHTTP),
 	}
-	s.HttpServer = httpServer
 	s.syncWait.Go(s.Sync)
 	s.syncWait.Go(func() {
 		if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {

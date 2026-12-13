@@ -92,7 +92,6 @@ type RestServer struct {
 	OnRequest  func(RequestEvent)
 	DisableLog bool
 	WebService *restful.WebService
-	HttpServer *http.Server
 }
 
 type countingReadCloser struct {
@@ -106,15 +105,12 @@ func (r *countingReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// StartHttpServer starts the REST-ful API server.
-func (s *RestServer) StartHttpServer(container *restful.Container) {
+// NewHTTPServer configures the REST API before the serving goroutines start.
+func (s *RestServer) NewHTTPServer(container *restful.Container) *http.Server {
 	s.registerRoutes(container)
-	s.HttpServer = &http.Server{
+	return &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", s.HttpHost, s.HttpPort),
 		Handler: container,
-	}
-	if err := s.HttpServer.ListenAndServe(); err != http.ErrServerClosed {
-		log.Logger().Fatal("failed to start http server", zap.Error(err))
 	}
 }
 

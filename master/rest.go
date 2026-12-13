@@ -265,7 +265,7 @@ func (fs *SinglePageAppFileSystem) Open(name string) (http.File, error) {
 	return f, err
 }
 
-func (m *Master) StartHttpServer() {
+func (m *Master) newHTTPServer() *http.Server {
 	m.CreateWebService()
 	container := restful.NewContainer()
 	container.Handle("/", http.HandlerFunc(m.dashboard))
@@ -279,7 +279,7 @@ func (m *Master) StartHttpServer() {
 	container.Handle("/api/dump", http.HandlerFunc(m.dump))
 	container.Handle("/api/restore", http.HandlerFunc(m.restore))
 	container.Handle("/api/chat/completions", http.HandlerFunc(m.chatCompletions))
-	m.RestServer.StartHttpServer(container)
+	return m.RestServer.NewHTTPServer(container)
 }
 
 var (
@@ -584,11 +584,7 @@ func (m *Master) postConfig(request *restful.Request, response *restful.Response
 	m.Config.Recommend = newConfig.Recommend
 	m.ConfigMutex.Unlock()
 
-	m.cancel()
-	select {
-	case m.scheduled <- struct{}{}:
-	default:
-	}
+	m.reschedule()
 	if dashboardRedacted {
 		maskedConfig, err := newConfig.Redacted()
 		if err != nil {
@@ -639,11 +635,7 @@ func (m *Master) deleteConfig(_request *restful.Request, response *restful.Respo
 	m.Config.Recommend = newConfig.Recommend
 	m.ConfigMutex.Unlock()
 
-	m.cancel()
-	select {
-	case m.scheduled <- struct{}{}:
-	default:
-	}
+	m.reschedule()
 	server.Ok(response, struct{}{})
 }
 
@@ -1459,11 +1451,7 @@ func (m *Master) importExportUsers(response http.ResponseWriter, request *http.R
 			}
 		}
 
-		m.cancel()
-		select {
-		case m.scheduled <- struct{}{}:
-		default:
-		}
+		m.reschedule()
 
 		timeUsed := time.Since(timeStart)
 		log.Logger().Info("complete import users",
@@ -1582,11 +1570,7 @@ func (m *Master) importExportItems(response http.ResponseWriter, request *http.R
 			}
 		}
 
-		m.cancel()
-		select {
-		case m.scheduled <- struct{}{}:
-		default:
-		}
+		m.reschedule()
 
 		timeUsed := time.Since(timeStart)
 		log.Logger().Info("complete import items",
@@ -1710,11 +1694,7 @@ func (m *Master) importExportFeedback(response http.ResponseWriter, request *htt
 			}
 		}
 
-		m.cancel()
-		select {
-		case m.scheduled <- struct{}{}:
-		default:
-		}
+		m.reschedule()
 
 		timeUsed := time.Since(timeStart)
 		log.Logger().Info("complete import feedback",
@@ -2079,11 +2059,7 @@ func (m *Master) restore(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	m.cancel()
-	select {
-	case m.scheduled <- struct{}{}:
-	default:
-	}
+	m.reschedule()
 
 	stats.Duration = time.Since(start)
 	log.Logger().Info("complete restore",
