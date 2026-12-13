@@ -112,7 +112,7 @@ jobs:
         unzip ~/.gorse/download/criteo.zip -d ~/.gorse/dataset
         unzip ~/.gorse/download/mnist.zip -d ~/.gorse/dataset
 
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v5
     - uses: actions/setup-go@v5
       with:
         go-version-file: ./go.mod
@@ -130,25 +130,25 @@ jobs:
       run: go test -timeout 30m ./... -coverprofile=coverage.txt -covermode=atomic -coverpkg=./...
       env:
         # MySQL
-        MYSQL_URI: mysql://root:password@tcp(localhost:${{ job.services.mysql.ports[3306] }})/
+        MYSQL_URI: mysql://root:password@tcp(localhost:${{ job.services.mysql.ports['3306'] }})/
         # Postgres
-        POSTGRES_URI: postgres://gorse:gorse_pass@localhost:${{ job.services.postgres.ports[5432] }}/
+        POSTGRES_URI: postgres://gorse:gorse_pass@localhost:${{ job.services.postgres.ports['5432'] }}/
         # MongoDB
-        MONGO_URI: mongodb://root:password@localhost:${{ job.services.mongo.ports[27017] }}/
+        MONGO_URI: mongodb://root:password@localhost:${{ job.services.mongo.ports['27017'] }}/
         # ClickHouse
-        CLICKHOUSE_URI: clickhouse://gorse:gorse_pass@localhost:${{ job.services.clickhouse.ports[8123] }}/
+        CLICKHOUSE_URI: clickhouse://gorse:gorse_pass@localhost:${{ job.services.clickhouse.ports['8123'] }}/
         # Redis
-        REDIS_URI: redis://localhost:${{ job.services.redis.ports[6379] }}/
+        REDIS_URI: redis://localhost:${{ job.services.redis.ports['6379'] }}/
         # S3
-        S3_ENDPOINT: localhost:${{ job.services.rustfs.ports[9000] }}
+        S3_ENDPOINT: localhost:${{ job.services.rustfs.ports['9000'] }}
         S3_ACCESS_KEY_ID: rustfsadmin
         S3_SECRET_ACCESS_KEY: rustfsadmin
         # Azure Blob (Azurite)
         AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;
         # Qdrant
-        QDRANT_URI: qdrant://localhost:${{ job.services.qdrant.ports[6334] }}/
+        QDRANT_URI: qdrant://localhost:${{ job.services.qdrant.ports['6334'] }}/
         # Weaviate
-        WEAVIATE_URI: weaviate://localhost:${{ job.services.weaviate.ports[8080] }}/
+        WEAVIATE_URI: weaviate://localhost:${{ job.services.weaviate.ports['8080'] }}/
 
     - name: Test XLA
       if: runner.arch == 'X64' || runner.arch == 'ARM64'
@@ -187,7 +187,7 @@ jobs:
         unzip ~/.gorse/download/criteo.zip -d ~/.gorse/dataset
         unzip ~/.gorse/download/mnist.zip -d ~/.gorse/dataset
 
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v5
     - uses: actions/setup-go@v5
       with:
         go-version-file: ./go.mod
@@ -227,7 +227,7 @@ jobs:
         Expand-Archive ~/.gorse/download/criteo.zip -DestinationPath ~/.gorse/dataset
         Expand-Archive ~/.gorse/download/mnist.zip -DestinationPath ~/.gorse/dataset
 
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v5
     - uses: actions/setup-go@v5
       with:
         go-version-file: ./go.mod
@@ -325,7 +325,7 @@ jobs:
       - name: Setup Redis cluster
         uses: gorse-io/redis-cluster@v1.0.1
 
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
         with:
           go-version-file: ./go.mod
@@ -343,12 +343,12 @@ jobs:
       - name: Test MariaDB
         run: go test ./storage/data ./storage/cache -run TestMySQL
         env:
-          MYSQL_URI: mysql://root:password@tcp(localhost:${{ job.services.mariadb.ports[3306] }})/
+          MYSQL_URI: mysql://root:password@tcp(localhost:${{ job.services.mariadb.ports['3306'] }})/
 
       - name: Test Kvrocks
         run: go test ./storage/cache -run ^TestRedis
         env:
-          REDIS_URI: redis://localhost:${{ job.services.kvrocks.ports[6666] }}/
+          REDIS_URI: redis://localhost:${{ job.services.kvrocks.ports['6666'] }}/
 
       - name: Test Redis cluster (1 address)
         run: go test ./storage/cache -run ^TestRedis
@@ -364,7 +364,7 @@ jobs:
     name: playground
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v5
       - name: Build Docker image
         run: docker build -t zhenghaoz/gorse-in-one -f ./cmd/gorse-in-one/Dockerfile .
       - name: Run playground
@@ -381,7 +381,7 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
         with:
           go-version-file: ./go.mod
