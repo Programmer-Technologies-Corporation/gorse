@@ -329,6 +329,37 @@ func (suite *ServerTestSuite) TestModifyItemReindexes() {
 	suite.Empty(suite.neighborIds("/api/item-to-item/neighbors/source"))
 }
 
+func (suite *ServerTestSuite) TestCategoryChangesKeepEmbeddingAndVisibility() {
+	suite.enableIncrementalItemToItem()
+	ctx := suite.T().Context()
+	apitest.New().Handler(suite.handler).Post("/api/item").Header("X-API-Key", apiKey).
+		JSON(Item{ItemId: "a", IsHidden: true, Labels: map[string]any{"embedding": []float64{0, 1}, "title": "keep"}}).
+		Expect(suite.T()).Status(http.StatusOK).End()
+	check := func(categories ...string) {
+		item, err := suite.DataClient.GetItem(ctx, "a")
+		suite.Require().NoError(err)
+		suite.True(item.IsHidden)
+		suite.Equal("keep", item.Labels.(map[string]any)["title"])
+		suite.ElementsMatch(categories, item.Categories)
+		stored, err := suite.VectorClient.GetVectors(ctx, vectors.ItemToItemCollection("neighbors"), []string{"a"})
+		suite.Require().NoError(err)
+		suite.Require().Len(stored, 1)
+		suite.True(stored[0].IsHidden)
+		suite.Equal([]float32{0, 1}, stored[0].Values)
+		suite.ElementsMatch(categories, stored[0].Categories)
+	}
+	for range 2 {
+		apitest.New().Handler(suite.handler).Put("/api/item/a/category/movie").Header("X-API-Key", apiKey).
+			Expect(suite.T()).Status(http.StatusOK).End()
+		check("movie")
+	}
+	apitest.New().Handler(suite.handler).Delete("/api/item/a/category/movie").Header("X-API-Key", apiKey).
+		Expect(suite.T()).Status(http.StatusOK).End()
+	check()
+	apitest.New().Handler(suite.handler).Put("/api/item/missing/category/movie").Header("X-API-Key", apiKey).
+		Expect(suite.T()).Status(http.StatusNotFound).End()
+}
+
 func (suite *ServerTestSuite) TestPatchItemLabels() {
 	ctx := suite.T().Context()
 	suite.enableIncrementalItemToItem()

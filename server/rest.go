@@ -1720,8 +1720,12 @@ func (s *RestServer) modifyItem(request *restful.Request, response *restful.Resp
 		return
 	}
 	defer release()
-	// Apply the patch before touching derived state. A missing item must not
-	// leave a cache update behind.
+	s.applyItemPatch(ctx, response, itemId, patch)
+}
+
+// The caller holds the item reservation through persistence and publication.
+func (s *RestServer) applyItemPatch(ctx context.Context, response *restful.Response, itemId string, patch data.ItemPatch) {
+	// A missing item must not leave a cache update behind.
 	if err := s.DataClient.ModifyItem(ctx, itemId, patch); err != nil {
 		writePatchError(response, err)
 		return
@@ -1729,16 +1733,12 @@ func (s *RestServer) modifyItem(request *restful.Request, response *restful.Resp
 	ctx, cancelRefresh := committedItemContext(ctx)
 	defer cancelRefresh()
 	s.reindexItem(ctx, itemId, patch)
-	// remove hidden item from cache
-	if patch.IsHidden != nil {
-		if err := s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, itemId, cache.ScorePatch{IsHidden: patch.IsHidden}); err != nil {
-			InternalServerError(response, err)
-			return
+	if patch.IsHidden != nil || patch.Categories != nil {
+		visibility := cache.ScorePatch{IsHidden: patch.IsHidden}
+		if patch.Categories != nil {
+			visibility.Categories = withWildCard(patch.Categories)
 		}
-	}
-	// update categories in cache
-	if patch.Categories != nil {
-		if err := s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, itemId, cache.ScorePatch{Categories: withWildCard(patch.Categories)}); err != nil {
+		if err := s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, itemId, visibility); err != nil {
 			InternalServerError(response, err)
 			return
 		}
@@ -1818,12 +1818,18 @@ func (s *RestServer) deleteItem(request *restful.Request, response *restful.Resp
 		ctx = request.Request.Context()
 	}
 	itemId := request.PathParameter("item-id")
-	// delete item from database
+	release, err := s.itemWrites.acquire(ctx, itemId)
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	defer release()
 	if err := s.DataClient.DeleteItem(ctx, itemId); err != nil {
 		InternalServerError(response, err)
 		return
 	}
-	// delete item from cache
+	ctx, cancelRefresh := committedItemContext(ctx)
+	defer cancelRefresh()
 	if err := s.CacheClient.DeleteScores(ctx, cache.ItemCache, cache.ScoreCondition{Id: &itemId}); err != nil {
 		InternalServerError(response, err)
 		return
@@ -1832,71 +1838,41 @@ func (s *RestServer) deleteItem(request *restful.Request, response *restful.Resp
 }
 
 func (s *RestServer) insertItemCategory(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
-	// fetch item id and category
-	itemId := request.PathParameter("item-id")
-	category := request.PathParameter("category")
-	// fetch item
-	item, err := s.DataClient.GetItem(ctx, itemId)
-	if err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	if !lo.Contains(item.Categories, category) {
-		item.Categories = append(item.Categories, category)
-	}
-	if err = s.checkItemSize(item); err != nil {
-		TooManyRequests(response, err)
-		return
-	}
-	// insert category to database
-	if err = s.DataClient.BatchInsertItems(ctx, []data.Item{item}); err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	// insert category to cache
-	if err = s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, itemId, cache.ScorePatch{Categories: withWildCard(item.Categories)}); err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	Ok(response, Success{RowAffected: 1})
+	s.changeItemCategory(request, response, true)
 }
 
 func (s *RestServer) deleteItemCategory(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
-	// fetch item id and category
+	s.changeItemCategory(request, response, false)
+}
+
+func (s *RestServer) changeItemCategory(request *restful.Request, response *restful.Response, add bool) {
+	ctx := request.Request.Context()
 	itemId := request.PathParameter("item-id")
 	category := request.PathParameter("category")
-	// fetch item
-	item, err := s.DataClient.GetItem(ctx, itemId)
+	release, err := s.itemWrites.acquire(ctx, itemId)
 	if err != nil {
 		InternalServerError(response, err)
 		return
 	}
-	categories := make([]string, 0, len(item.Categories))
-	for _, cat := range item.Categories {
-		if cat != category {
-			categories = append(categories, cat)
+	defer release()
+	item, err := s.DataClient.GetItem(ctx, itemId)
+	if err != nil {
+		writePatchError(response, err)
+		return
+	}
+	categories := item.Categories
+	if add {
+		if !lo.Contains(categories, category) {
+			categories = append(categories, category)
 		}
+		if err = s.checkCategoriesSize(categories); err != nil {
+			TooManyRequests(response, err)
+			return
+		}
+	} else {
+		categories = lo.Filter(categories, func(value string, _ int) bool { return value != category })
 	}
-	item.Categories = categories
-	// delete category from cache
-	if err = s.CacheClient.UpdateScores(ctx, cache.ItemCache, nil, itemId, cache.ScorePatch{Categories: withWildCard(categories)}); err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	// delete category from database
-	if err = s.DataClient.BatchInsertItems(ctx, []data.Item{item}); err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	Ok(response, Success{RowAffected: 1})
+	s.applyItemPatch(ctx, response, itemId, data.ItemPatch{Categories: categories})
 }
 
 // Feedback is the data structure for the feedback but stores the timestamp using string.
