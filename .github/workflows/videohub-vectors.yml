@@ -14,6 +14,13 @@ on:
       - master/**
       - worker/**
       - common/floats/**
+      - common/monitor/**
+      - common/nn/**
+      - common/parallel/**
+      - cmd/gorse-bench/**
+      - dataset/**
+      - internal/cluster/**
+      - protocol/**
       - go.mod
       - go.sum
       - .github/workflows/videohub-vectors.yml
@@ -30,6 +37,13 @@ on:
       - master/**
       - worker/**
       - common/floats/**
+      - common/monitor/**
+      - common/nn/**
+      - common/parallel/**
+      - cmd/gorse-bench/**
+      - dataset/**
+      - internal/cluster/**
+      - protocol/**
       - go.mod
       - go.sum
       - .github/workflows/videohub-vectors.yml
@@ -51,22 +65,21 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Test HNSW, feedback cancellation and dataset retention including race detection
+      - name: Race-test request handling, worker reloads and embedding comparisons
         run: >-
-          go test -race ./storage/vectors ./logics ./server ./master ./worker
-          -run '^(TestHNSW.*|TestDatasetRetentionLoader|TestNewRecommender(FeedbackCancellation|FullFeedback)|TestGetRecommendFeedback(Cancellation|Success))$'
+          go test -race ./internal/cluster ./common/monitor ./common/parallel
+          ./cmd/gorse-bench ./logics ./server ./worker
           -count=1 -timeout=10m
-      # The legacy parallel loader has baseline races; see dataset-retention.md.
-      # Keep its functional coverage separate from the focused race gate above.
-      - name: Test SQLite dataset loader invariants
+      - name: Race-test master startup, parallel dataset loading and optimization cadence
         run: >-
-          go test ./master
-          -run '^TestMaster$/(TestLoadDataFromDatabase.*|TestNonPersonalizedRecommend|TestEmitSnapshot)$'
+          go test -race ./master ./dataset
+          -skip '^(TestMasterAPI|TestDatasetRetentionMemoryExperiment|TestDataset_LoadMovieLens1M)$'
           -count=1 -timeout=10m
-      - name: Test optimization cadence and refresh independence with controlled time
-        run: |
-          go test -race ./master -run '^TestOptimization' -count=1 -timeout=5m
-          go test -race ./master -run '^TestMaster$/TestOptimization' -count=1 -timeout=5m
+      - name: Test HNSW refresh and numerical regressions with race detection
+        run: >-
+          go test -race ./storage/vectors ./common/nn ./model/ctr
+          -run '^(TestHNSW.*|TestCollectionDistanceRefresh|TestFiniteFloat16|TestBatchMatMulRanges|TestLoadMalformedLibFMFile)$'
+          -count=1 -timeout=10m
       - name: Build deployed components
         env:
           CGO_ENABLED: '0'
