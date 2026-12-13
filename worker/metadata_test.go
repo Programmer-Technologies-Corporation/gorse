@@ -1,0 +1,170 @@
+// Copyright 2026 gorse Project Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package worker
+
+import (
+	"bytes"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorse-io/gorse/common/expression"
+	"github.com/gorse-io/gorse/common/log"
+	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/protocol"
+	"github.com/gorse-io/gorse/storage/blob"
+	"github.com/stretchr/testify/require"
+)
+
+func newReloadWorker(t *testing.T) *Worker {
+	t.Helper()
+	log.SetTestLogger(t)
+	w := NewWorker("", 0, "", 0, 1, "", nil, time.Minute)
+	t.Cleanup(func() { w.Shutdown(); w.stores.Release() })
+	return w
+}
+
+func TestWorkerRegistrationAndReload(t *testing.T) {
+	w := newReloadWorker(t)
+	require.Nil(t, w.startRun())
+	cfg := config.GetDefaultConfig()
+	cfg.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{{FeedbackType: "view"}}
+	meta := &protocol.Meta{Me: "a", Workers: []string{"b"}, Config: marshal(t, cfg)}
+	require.NoError(t, w.applyMeta(meta))
+	require.Nil(t, w.startRun())
+	old := w.Config
+	meta.Workers = []string{"a", "b"}
+	require.NoError(t, w.applyMeta(meta))
+	job := w.startRun()
+	require.NotNil(t, job)
+	defer job.stores.Release()
+	require.Same(t, old, job.Config)
+	require.Equal(t, []string{"a", "b"}, job.peers)
+
+	cfg.Recommend.DataSource.PositiveFeedbackTypes[0].FeedbackType = "like"
+	meta.Config = marshal(t, cfg)
+	meta.Workers = []string{"a", "c"}
+	require.NoError(t, w.applyMeta(meta))
+	next := w.startRun()
+	require.NotNil(t, next)
+	defer next.stores.Release()
+	require.Same(t, job.stores, next.stores)
+	require.Equal(t, "view", job.Config.Recommend.DataSource.PositiveFeedbackTypes[0].FeedbackType)
+	require.Equal(t, "like", next.Config.Recommend.DataSource.PositiveFeedbackTypes[0].FeedbackType)
+	require.Equal(t, []string{"a", "b"}, job.peers)
+	require.Equal(t, []string{"a", "c"}, next.peers)
+
+	cfg.Blob.URI = "bad://bucket"
+	cfg.Database.DataTablePrefix = "other"
+	require.Error(t, w.applyMeta(&protocol.Meta{Config: marshal(t, cfg)}))
+	require.Same(t, next.Config, w.Config)
+	require.Same(t, job.stores, w.stores)
+	require.Equal(t, next.peers, w.peers)
+}
+
+type blockingModelStore struct {
+	blob.Store
+	entered chan struct{}
+	resume  chan struct{}
+	data    []byte
+	closed  atomic.Int32
+}
+type modelReader struct {
+	*bytes.Reader
+	store *blockingModelStore
+}
+
+func (r *modelReader) Close() error {
+	r.store.closed.Add(1)
+	return nil
+}
+
+func (s *blockingModelStore) Open(name string) (io.ReadCloser, error) {
+	if name == "1" {
+		close(s.entered)
+		<-s.resume
+	}
+	if name == "3" {
+		return &modelReader{bytes.NewReader(nil), s}, nil
+	}
+	return &modelReader{bytes.NewReader(s.data), s}, nil
+}
+
+func TestWorkerRejectsSupersededDownloads(t *testing.T) {
+	w := newReloadWorker(t)
+	master := newMockMaster(t)
+	meta := &protocol.Meta{Config: master.meta.Config, Me: "worker", Workers: []string{"worker"}, ClickThroughRateModelId: 1}
+	require.NoError(t, w.applyMeta(meta))
+	blobs := &blockingModelStore{entered: make(chan struct{}), resume: make(chan struct{}), data: master.clickModel}
+	w.blobStore = blobs
+	before := w.startRun()
+	require.NotNil(t, before)
+	defer before.stores.Release()
+	result := make(chan bool, 1)
+	go func() { result <- w.pullModels() }()
+	<-blobs.entered
+	meta.ClickThroughRateModelId = 2
+	require.NoError(t, w.applyMeta(meta))
+	close(blobs.resume)
+	require.False(t, <-result)
+	require.Zero(t, w.clickThroughRateModelId)
+	require.True(t, w.pullModels())
+	after := w.startRun()
+	require.NotNil(t, after)
+	defer after.stores.Release()
+	require.Nil(t, before.ClickThroughRateModel)
+	require.NotNil(t, after.ClickThroughRateModel)
+	require.EqualValues(t, 2, w.clickThroughRateModelId)
+	meta.ClickThroughRateModelId = 3
+	require.NoError(t, w.applyMeta(meta))
+	require.False(t, w.pullModels())
+	require.EqualValues(t, 2, w.clickThroughRateModelId)
+	require.Same(t, after.ClickThroughRateModel, w.ClickThroughRateModel)
+	require.EqualValues(t, 3, blobs.closed.Load())
+}
+
+func TestWorkerSnapshotsDuringHeartbeats(t *testing.T) {
+	w := newReloadWorker(t)
+	cfg := config.GetDefaultConfig()
+	state := func(name string, n int) *protocol.Meta {
+		cfg.Recommend.ContextSize = n
+		return &protocol.Meta{Config: marshal(t, cfg), Me: name, Workers: []string{name}}
+	}
+	a, b := state("a", 1), state("b", 2)
+	require.NoError(t, w.applyMeta(a))
+	var wg sync.WaitGroup
+	wg.Go(w.Pull)
+	wg.Go(func() {
+		for range 200 {
+			job := w.startRun()
+			if job == nil {
+				t.Error("lost worker registration")
+				return
+			}
+			if job.peers[0] != job.me || (job.me == "a") != (job.Config.Recommend.ContextSize == 1) {
+				t.Error("observed mixed settings and membership")
+			}
+			job.stores.Release()
+		}
+	})
+	for range 5 {
+		require.NoError(t, w.applyMeta(b))
+		require.NoError(t, w.applyMeta(a))
+	}
+	w.Shutdown()
+	wg.Wait()
+}

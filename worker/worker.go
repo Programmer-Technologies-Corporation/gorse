@@ -19,7 +19,6 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -29,15 +28,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/monitor"
 	"github.com/gorse-io/gorse/common/util"
 	"github.com/gorse-io/gorse/config"
-	"github.com/gorse-io/gorse/logics"
-	"github.com/gorse-io/gorse/model/ctr"
+	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/protocol"
-	"github.com/gorse-io/gorse/storage"
 	"github.com/gorse-io/gorse/storage/blob"
 	"github.com/gorse-io/gorse/storage/cache"
 	"github.com/gorse-io/gorse/storage/data"
@@ -69,17 +65,12 @@ type Worker struct {
 	tlsConfig  *util.TLSConfig
 	cacheFile  string
 
-	// database connection path
-	cachePath    string
-	cachePrefix  string
-	dataPath     string
-	dataPrefix   string
-	vectorPath   string
-	vectorPrefix string
-
-	blobConfig  string
-	blobStore   blob.Store
-	vectorStore vectors.Database
+	// Sync publishes settings and membership under mu. Each job retains its
+	// own stores and immutable settings while the master keeps polling.
+	mu         sync.Mutex
+	configJSON string
+	stores     *cluster.Stores
+	blobStore  blob.Store
 
 	// master connection
 	conn         *grpc.ClientConn
@@ -123,7 +114,6 @@ func NewWorker(
 			VectorClient: vectors.NoDatabase{},
 			Jobs:         jobs,
 		},
-		vectorStore:   vectors.NoDatabase{},
 		randGenerator: util.NewRand(time.Now().UTC().UnixNano()),
 		// config
 		cacheFile:  cacheFile,
@@ -138,205 +128,6 @@ func NewWorker(
 		syncedChan:   make(chan struct{}, 1),
 		pulledChan:   make(chan struct{}, 1),
 		done:         make(chan struct{}),
-	}
-}
-
-// Sync this worker to the master.
-func (w *Worker) Sync() {
-	var nextBlobConfig config.BlobConfig
-	log.Logger().Info("start meta sync", zap.Duration("meta_timeout", w.Config.Master.MetaTimeout))
-	for {
-		var meta *protocol.Meta
-		var err error
-		if meta, err = w.masterClient.GetMeta(context.Background(),
-			&protocol.NodeInfo{
-				NodeType:      protocol.NodeType_Worker,
-				Uuid:          w.workerName,
-				BinaryVersion: version.Version,
-				Hostname:      lo.Must(os.Hostname()),
-			}); err != nil {
-			log.Logger().Error("failed to get meta", zap.Error(err))
-			goto sleep
-		}
-
-		// load master config
-		err = json.Unmarshal([]byte(meta.Config), &w.Config)
-		if err != nil {
-			log.Logger().Error("failed to parse master config", zap.Error(err))
-			goto sleep
-		}
-
-		// connect to data store
-		if w.dataPath != w.Config.Database.DataStore || w.dataPrefix != w.Config.Database.DataTablePrefix {
-			if strings.HasPrefix(w.Config.Database.DataStore, storage.SQLitePrefix) {
-				log.Logger().Info("connect data store via master")
-				w.DataClient = data.NewProxyClient(w.conn)
-			} else {
-				log.Logger().Info("connect data store",
-					zap.String("database", log.RedactDBURL(w.Config.Database.DataStore)))
-				dataOpts := w.Config.Database.StorageOptions(w.Config.Database.DataStore)
-				if w.DataClient, err = data.Open(w.Config.Database.DataStore, w.Config.Database.DataTablePrefix, dataOpts...); err != nil {
-					log.Logger().Error("failed to connect data store", zap.Error(err))
-					goto sleep
-				}
-			}
-			w.dataPath = w.Config.Database.DataStore
-			w.dataPrefix = w.Config.Database.DataTablePrefix
-		}
-
-		// connect to cache store
-		if w.cachePath != w.Config.Database.CacheStore || w.cachePrefix != w.Config.Database.CacheTablePrefix {
-			if strings.HasPrefix(w.Config.Database.CacheStore, storage.SQLitePrefix) {
-				log.Logger().Info("connect cache store via master")
-				w.CacheClient = cache.NewProxyClient(w.conn)
-			} else {
-				log.Logger().Info("connect cache store",
-					zap.String("database", log.RedactDBURL(w.Config.Database.CacheStore)))
-				cacheOpts := w.Config.Database.StorageOptions(w.Config.Database.CacheStore)
-				if w.CacheClient, err = cache.Open(w.Config.Database.CacheStore, w.Config.Database.CacheTablePrefix, cacheOpts...); err != nil {
-					log.Logger().Error("failed to connect cache store", zap.Error(err))
-					goto sleep
-				}
-			}
-			w.cachePath = w.Config.Database.CacheStore
-			w.cachePrefix = w.Config.Database.CacheTablePrefix
-		}
-
-		// connect to blob store
-		nextBlobConfig = w.Config.Blob
-		if w.blobConfig != nextBlobConfig.URI {
-			w.blobStore, err = blob.NewStore(w.Config.Blob, w.conn)
-			if err != nil {
-				log.Logger().Error("failed to connect blob store", zap.Error(err))
-				goto sleep
-			}
-			w.blobConfig = nextBlobConfig.URI
-		}
-
-		// connect to vector store
-		if w.vectorPath != w.Config.Database.VectorStore || w.vectorPrefix != w.Config.Database.VectorTablePrefix {
-			if storage.IsEmbeddedVectorStore(w.Config.Database.VectorStore) {
-				log.Logger().Info("connect vector store via master")
-				w.vectorStore = vectors.NewProxyClient(w.conn)
-			} else {
-				if w.vectorStore, err = vectors.Open(w.Config.Database.VectorStore, w.Config.Database.VectorTablePrefix); err != nil {
-					log.Logger().Error("failed to connect vector store", zap.Error(err))
-					goto sleep
-				}
-			}
-			w.vectorPath = w.Config.Database.VectorStore
-			w.vectorPrefix = w.Config.Database.VectorTablePrefix
-			w.VectorClient = w.vectorStore
-		}
-
-		// synchronize collaborative filtering model
-		w.latestCollaborativeFilteringModelId = meta.CollaborativeFilteringModelId
-		if w.latestCollaborativeFilteringModelId > w.GetMatrixFactorizationId() {
-			log.Logger().Info("new ranking model found",
-				zap.Int64("old_version", w.GetMatrixFactorizationId()),
-				zap.Int64("new_version", w.latestCollaborativeFilteringModelId))
-
-			select {
-			case w.syncedChan <- struct{}{}:
-			default:
-			}
-		}
-
-		// synchronize click-through rate model
-		w.latestClickThroughRateModelId = meta.ClickThroughRateModelId
-		if w.latestClickThroughRateModelId > w.clickThroughRateModelId {
-			log.Logger().Info("new click model found",
-				zap.Int64("old_version", w.clickThroughRateModelId),
-				zap.Int64("new_version", w.latestClickThroughRateModelId))
-
-			select {
-			case w.syncedChan <- struct{}{}:
-			default:
-			}
-		}
-
-		w.peers = meta.Workers
-		w.me = meta.Me
-	sleep:
-		if w.testMode {
-			return
-		}
-		select {
-		case <-time.After(w.Config.Master.MetaTimeout):
-		case <-w.done:
-			return
-		}
-	}
-}
-
-// Pull user index and ranking model from master.
-func (w *Worker) Pull() {
-	for range w.syncedChan {
-		pulled := false
-
-		// pull ranking model
-		if w.latestCollaborativeFilteringModelId > w.GetMatrixFactorizationId() {
-			log.Logger().Info("start pull collaborative filtering model")
-			r, err := w.blobStore.Open(strconv.FormatInt(w.latestCollaborativeFilteringModelId, 10))
-			if err != nil {
-				log.Logger().Error("failed to open collaborative filtering model", zap.Error(err))
-			} else {
-				users := logics.NewMatrixFactorizationUsers()
-				if err = users.Unmarshal(r); err != nil {
-					log.Logger().Error("failed to unmarshal matrix factorization users", zap.Error(err))
-				} else if err := w.UpdateMatrixFactorization(context.Background(), w.latestCollaborativeFilteringModelId, users); err != nil {
-					log.Logger().Error("failed to install collaborative filtering model", zap.Error(err))
-				} else {
-					log.Logger().Info("synced collaborative filtering model",
-						zap.Int64("id", w.GetMatrixFactorizationId()))
-					ModelIdVec.WithLabelValues("collaborative_filtering").Set(float64(w.GetMatrixFactorizationId()))
-					pulled = true
-				}
-			}
-		}
-
-		// pull click model
-		if w.latestClickThroughRateModelId > w.clickThroughRateModelId {
-			log.Logger().Info("start pull click model")
-			r, err := w.blobStore.Open(strconv.FormatInt(w.latestClickThroughRateModelId, 10))
-			if err != nil {
-				log.Logger().Error("failed to open click-through rate model", zap.Error(err))
-			} else {
-				model, err := ctr.UnmarshalModel(r)
-				if err != nil {
-					log.Logger().Error("failed to unmarshal click-through rate model", zap.Error(err))
-				} else {
-					w.ClickThroughRateModel = model
-					w.clickThroughRateModelId = w.latestClickThroughRateModelId
-					log.Logger().Info("synced click-through rate model",
-						zap.Int64("version", w.clickThroughRateModelId))
-					ModelIdVec.WithLabelValues("click_through_rate").Set(float64(w.clickThroughRateModelId))
-					pulled = true
-				}
-			}
-		}
-
-		if w.testMode {
-			return
-		}
-		if pulled {
-			select {
-			case w.pulledChan <- struct{}{}:
-			default:
-			}
-		}
-	}
-}
-
-// ServeHTTP serves Prometheus metrics and API.
-func (w *Worker) ServeHTTP() {
-	http.Handle("/metrics", promhttp.Handler())
-	http.HandleFunc("/api/health/live", w.checkLive)
-	http.HandleFunc("/api/health/ready", w.checkReady)
-	w.httpServer = &http.Server{Addr: fmt.Sprintf("%s:%d", w.httpHost, w.httpPort)}
-	err := w.httpServer.ListenAndServe()
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Logger().Fatal("failed to start http server", zap.Error(err))
 	}
 }
 
@@ -359,15 +150,7 @@ func (w *Worker) close() {
 		}
 	}
 	w.syncWait.Wait()
-	if err := w.DataClient.Close(); err != nil {
-		log.Logger().Error("failed to close data database", zap.Error(err))
-	}
-	if err := w.CacheClient.Close(); err != nil {
-		log.Logger().Error("failed to close cache database", zap.Error(err))
-	}
-	if err := w.vectorStore.Close(); err != nil {
-		log.Logger().Error("failed to close vector database", zap.Error(err))
-	}
+	w.stores.Release()
 }
 
 func writeJSON(w http.ResponseWriter, content any) {
@@ -415,27 +198,18 @@ func (w *Worker) Serve() {
 	w.masterClient = protocol.NewMasterClient(w.conn)
 	defer w.close()
 
-	w.syncWait.Add(1)
-	go func() {
-		defer w.syncWait.Done()
-		w.Sync()
-	}()
-	go w.Pull()
-	go w.ServeHTTP()
-
-	loop := func() {
-		// pull users
-		workingUsers, err := w.pullUsers(w.peers, w.me)
-		if err != nil {
-			log.Logger().Error("failed to split users", zap.Error(err),
-				zap.String("me", w.me),
-				zap.Strings("workers", w.peers))
-			return
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	mux.HandleFunc("/api/health/live", w.checkLive)
+	mux.HandleFunc("/api/health/ready", w.checkReady)
+	w.httpServer = &http.Server{Addr: net.JoinHostPort(w.httpHost, strconv.Itoa(w.httpPort)), Handler: mux}
+	w.syncWait.Go(w.Sync)
+	w.syncWait.Go(w.Pull)
+	w.syncWait.Go(func() {
+		if err := w.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Logger().Fatal("failed to start http server", zap.Error(err))
 		}
-
-		// recommendation
-		w.Recommend(context.Background(), workingUsers, w.reportProgress)
-	}
+	})
 
 	for {
 		select {
@@ -443,12 +217,27 @@ func (w *Worker) Serve() {
 			return
 		case tick := <-w.ticker.C:
 			if time.Since(tick) <= w.tickDuration {
-				loop()
+				w.run()
 			}
 		case <-w.pulledChan:
-			loop()
+			w.run()
 		}
 	}
+}
+
+func (w *Worker) run() {
+	job := w.startRun()
+	if job == nil {
+		return
+	}
+	defer job.stores.Release()
+	workingUsers, err := job.pullUsers(job.peers, job.me)
+	if err != nil {
+		log.Logger().Error("failed to split users", zap.Error(err),
+			zap.String("me", job.me), zap.Strings("workers", job.peers))
+		return
+	}
+	job.Recommend(context.Background(), workingUsers, w.reportProgress)
 }
 
 // reportProgress runs on each tick and once after the final span ends. Bound
@@ -460,7 +249,10 @@ func (w *Worker) reportProgress(completed, throughput int) {
 	if w.masterClient == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), w.Config.Master.MetaTimeout)
+	w.mu.Lock()
+	timeout := w.Config.Master.MetaTimeout
+	w.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if _, err := w.masterClient.PushProgress(ctx, monitor.EncodeProgress(w.Tracer.List())); err != nil {
 		log.Logger().Error("failed to report update task", zap.Error(err))
@@ -480,7 +272,7 @@ func (w *Worker) WorkerName() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func (w *Worker) pullUsers(peers []string, me string) ([]data.User, error) {
+func (w *Pipeline) pullUsers(peers []string, me string) ([]data.User, error) {
 	ctx := context.Background()
 	// locate me
 	if !lo.Contains(peers, me) {
@@ -520,9 +312,15 @@ type HealthStatus struct {
 }
 
 func (w *Worker) checkHealth() HealthStatus {
+	w.mu.Lock()
+	dataClient, cacheClient := w.DataClient, w.CacheClient
+	if w.stores != nil {
+		defer w.stores.Acquire().Release()
+	}
+	w.mu.Unlock()
 	healthStatus := HealthStatus{}
-	healthStatus.DataStoreError = w.DataClient.Ping()
-	healthStatus.CacheStoreError = w.CacheClient.Ping()
+	healthStatus.DataStoreError = dataClient.Ping()
+	healthStatus.CacheStoreError = cacheClient.Ping()
 	healthStatus.DataStoreConnected = healthStatus.DataStoreError == nil
 	healthStatus.CacheStoreConnected = healthStatus.CacheStoreError == nil
 	healthStatus.Ready = healthStatus.DataStoreConnected && healthStatus.CacheStoreConnected
