@@ -27,6 +27,7 @@ package logics
 import (
 	"context"
 	"iter"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -313,6 +314,10 @@ func NewEmbeddingFallback(client data.Database, cfg config.VideoHubConfig) Embed
 	return EmbeddingFallback{client: client, dimensions: cfg.EmbeddingDimensions}
 }
 
+// Limit retained vector payloads to 8 MiB at VideoHub's 256 dimensions when
+// a recovering collection is nearly empty. Excess misses still participate.
+const maxCachedEmbeddings = 16 * 1024
+
 // EmbeddingCache retains just the FP16 embedding or a negative lookup, never
 // the item's other labels. Its zero value is ready to use for one worker run.
 type EmbeddingCache struct {
@@ -339,7 +344,10 @@ func (f EmbeddingFallback) missing(ctx context.Context, cfg config.ItemToItemCon
 	if f.Cache == nil {
 		return f.load(ctx, cfg, missing)
 	}
+	return f.cached(ctx, cfg, missing, true)
+}
 
+func (f EmbeddingFallback) cached(ctx context.Context, cfg config.ItemToItemConfig, missing []string, retry bool) map[string][]uint16 {
 	// Reserve the whole batch at once. Fetch our rows before waiting for
 	// overlapping loads. Never hold the cache lock during a database call.
 	c := f.Cache
@@ -349,10 +357,14 @@ func (f EmbeddingFallback) missing(ctx context.Context, cfg config.ItemToItemCon
 	}
 	pending := make([]*embeddingBatch, len(missing))
 	var batch *embeddingBatch
-	var owned []string
+	var owned, uncached []string
 	for i, id := range missing {
 		key := embeddingKey{cfg.Column, id}
 		if c.entries[key] == nil {
+			if len(c.entries) >= maxCachedEmbeddings {
+				uncached = append(uncached, id)
+				continue
+			}
 			if batch == nil {
 				batch = &embeddingBatch{ready: make(chan struct{})}
 				owned = make([]string, 0, len(missing))
@@ -368,13 +380,30 @@ func (f EmbeddingFallback) missing(ctx context.Context, cfg config.ItemToItemCon
 	}
 
 	result := make(map[string][]uint16, len(pending))
+	if len(uncached) > 0 {
+		maps.Copy(result, f.load(ctx, cfg, uncached))
+	}
+	var failed []string
 	for i, id := range missing {
+		entry := pending[i]
+		if entry == nil {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-pending[i].ready:
-			result[id] = pending[i].values[id]
+		case <-entry.ready:
+			if retry && entry != batch && entry.values == nil {
+				failed = append(failed, id)
+			} else {
+				result[id] = entry.values[id]
+			}
 		}
+	}
+	// A waiter may outlive the original reader's request. Coalesce one
+	// retry for these IDs without replaying successful or negative reads.
+	if len(failed) > 0 && ctx.Err() == nil {
+		maps.Copy(result, f.cached(ctx, cfg, failed, false))
 	}
 	return result
 }

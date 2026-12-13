@@ -407,6 +407,75 @@ func TestEmbeddingCacheOverlappingBatches(t *testing.T) {
 	})
 }
 
+func TestEmbeddingCacheWaitersRetryFailedLoadOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		attempts := 0
+		client := fallbackFixture{read: func(ids []string) ([]data.Item, error) {
+			attempts++
+			if attempts == 1 {
+				<-release
+				return nil, errors.New("unavailable")
+			}
+			return []data.Item{{ItemId: "a", Labels: map[string]any{"embedding": []float32{1, 0}}}}, nil
+		}}
+		f := NewEmbeddingFallback(client, config.VideoHubConfig{IncrementalItemToItem: true})
+		f.Cache = &EmbeddingCache{}
+		cfg := config.ItemToItemConfig{Type: "embedding", Column: "item.Labels.embedding"}
+		read := func() []uint16 { return f.missing(t.Context(), cfg, []string{"a"}, nil)["a"] }
+		first := make(chan []uint16, 1)
+		go func() { first <- read() }()
+		synctest.Wait()
+		waiters := make(chan []uint16, 8)
+		for range cap(waiters) {
+			go func() { waiters <- read() }()
+		}
+		synctest.Wait()
+		close(release)
+		require.Nil(t, <-first)
+		for range cap(waiters) {
+			require.Equal(t, floats.FromFloat32([]float32{1, 0}), <-waiters)
+		}
+		require.Equal(t, 2, attempts)
+	})
+}
+
+func TestEmbeddingCacheBoundDuringRecovery(t *testing.T) {
+	ctx := t.Context()
+	store := openHNSWStore(t)
+	defer store.Close()
+	cfg := config.ItemToItemConfig{Name: "related", Type: "embedding", Column: "item.Labels.embedding"}
+	require.NoError(t, store.AddCollection(ctx, vectors.ItemToItemCollection(cfg.Name), 2, vectors.Euclidean, vectors.VectorConfig{}))
+	reads := 0
+	client := fallbackFixture{read: func(ids []string) ([]data.Item, error) {
+		reads += len(ids)
+		if ids[0] == "new" {
+			return []data.Item{{ItemId: "new", Labels: map[string]any{"embedding": []float32{1, 0}}}}, nil
+		}
+		return nil, nil
+	}}
+	f := NewEmbeddingFallback(client, config.VideoHubConfig{IncrementalItemToItem: true})
+	f.Cache = &EmbeddingCache{}
+	for user := range maxCachedEmbeddings/64 + 1 {
+		feedback := make([]data.Feedback, 64)
+		for i := range feedback {
+			feedback[i].ItemId = fmt.Sprint(64*user + i)
+		}
+		for range QueryFeedbackNeighbors(ctx, store, cfg, feedback, nil, 1, f) {
+			t.Fatal("pending embeddings have no candidates")
+		}
+	}
+	require.Len(t, f.Cache.entries, maxCachedEmbeddings)
+	require.Equal(t, maxCachedEmbeddings+64, reads)
+	for range 2 {
+		got := f.missing(ctx, cfg, []string{"0", "new"}, nil)
+		require.Nil(t, got["0"])
+		require.NotNil(t, got["new"])
+	}
+	require.Equal(t, maxCachedEmbeddings+66, reads, "only the excess positive lookup is uncached")
+	require.Len(t, f.Cache.entries, maxCachedEmbeddings)
+}
+
 func TestEmbeddingCacheRetriesFailedLoads(t *testing.T) {
 	attempt := 0
 	client := fallbackFixture{read: func(ids []string) ([]data.Item, error) {
