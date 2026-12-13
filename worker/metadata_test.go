@@ -25,6 +25,7 @@ import (
 	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/logics"
 	"github.com/gorse-io/gorse/protocol"
 	"github.com/gorse-io/gorse/storage/blob"
 	"github.com/stretchr/testify/require"
@@ -96,6 +97,7 @@ func TestWorkerRegistrationAndReload(t *testing.T) {
 
 type blockingModelStore struct {
 	blob.Store
+	block   string
 	entered chan struct{}
 	resume  chan struct{}
 	data    []byte
@@ -112,7 +114,7 @@ func (r *modelReader) Close() error {
 }
 
 func (s *blockingModelStore) Open(name string) (io.ReadCloser, error) {
-	if name == "1" {
+	if name == s.block {
 		close(s.entered)
 		<-s.resume
 	}
@@ -127,7 +129,7 @@ func TestWorkerRejectsSupersededDownloads(t *testing.T) {
 	master := newMockMaster(t)
 	meta := &protocol.Meta{Config: master.meta.Config, Me: "worker", Workers: []string{"worker"}, ClickThroughRateModelId: 1}
 	require.NoError(t, w.applyMeta(meta))
-	blobs := &blockingModelStore{entered: make(chan struct{}), resume: make(chan struct{}), data: master.clickModel}
+	blobs := &blockingModelStore{block: "1", entered: make(chan struct{}), resume: make(chan struct{}), data: master.clickModel}
 	w.blobStore = blobs
 	before := w.startRun()
 	require.NotNil(t, before)
@@ -153,6 +155,57 @@ func TestWorkerRejectsSupersededDownloads(t *testing.T) {
 	require.EqualValues(t, 2, w.clickThroughRateModelId)
 	require.Same(t, after.ClickThroughRateModel, w.ClickThroughRateModel)
 	require.EqualValues(t, 3, blobs.closed.Load())
+}
+
+func TestWorkerReplacesModelStoresDuringDownload(t *testing.T) {
+	for _, source := range []string{"database", "blob"} {
+		t.Run(source, func(t *testing.T) {
+			w := newReloadWorker(t)
+			cfg := config.GetDefaultConfig()
+			meta := &protocol.Meta{Config: marshal(t, cfg), Me: "a", Workers: []string{"a"}, ClickThroughRateModelId: 2}
+			require.NoError(t, w.applyMeta(meta))
+			blobs := &blockingModelStore{block: "4", entered: make(chan struct{}), resume: make(chan struct{}), data: newMockMaster(t).clickModel}
+			w.blobStore = blobs
+			require.True(t, w.pullModels())
+			users := logics.NewMatrixFactorizationUsers()
+			w.setMatrixFactorization(1, users)
+			old := w.startRun()
+			require.NotNil(t, old)
+			defer old.stores.Release()
+
+			meta.ClickThroughRateModelId = 4
+			require.NoError(t, w.applyMeta(meta))
+			result := make(chan bool, 1)
+			go func() { result <- w.pullModels() }()
+			select {
+			case <-blobs.entered:
+			case <-time.After(5 * time.Second):
+				close(blobs.resume)
+				t.Fatal("the download never started")
+			}
+			// The replacement advertises the same numeric ID as the pending download.
+			if source == "database" {
+				cfg.Database.DataTablePrefix = "replacement"
+			} else {
+				cfg.Blob.URI = t.TempDir()
+			}
+			meta.Config = marshal(t, cfg)
+			err := w.applyMeta(meta)
+			close(blobs.resume)
+			require.NoError(t, err)
+			require.False(t, <-result)
+			require.EqualValues(t, 2, blobs.closed.Load())
+			require.Zero(t, w.GetMatrixFactorizationId())
+			require.Zero(t, w.clickThroughRateModelId)
+			next := w.startRun()
+			require.NotNil(t, next)
+			defer next.stores.Release()
+			require.Nil(t, next.MatrixFactorizationUsers)
+			require.Nil(t, next.ClickThroughRateModel)
+			require.Same(t, users, old.MatrixFactorizationUsers)
+			require.NotNil(t, old.ClickThroughRateModel)
+		})
+	}
 }
 
 func TestWorkerSnapshotsDuringHeartbeats(t *testing.T) {

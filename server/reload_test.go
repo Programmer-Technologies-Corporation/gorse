@@ -18,11 +18,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/storage/data"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,6 +34,16 @@ func TestServerShutdownBeforeServing(t *testing.T) {
 	s.Serve()
 	s.Shutdown()
 	require.Nil(t, s.conn)
+}
+
+type retiringDatabase struct {
+	data.Database
+	closed atomic.Int32
+}
+
+func (db *retiringDatabase) Close() error {
+	db.closed.Add(1)
+	return db.Database.Close()
 }
 
 func TestServerReloadWhileServing(t *testing.T) {
@@ -77,6 +89,8 @@ func TestServerReloadWhileServing(t *testing.T) {
 	}
 	require.NoError(t, s.applyConfig(marshal()))
 	old, stores, writes := s.Config, s.stores, s.itemWrites
+	retiring := &retiringDatabase{Database: stores.Data}
+	stores.Data = retiring
 	require.NoError(t, s.applyConfig(marshal()))
 	require.Same(t, old, s.Config)
 	done := make(chan int, 1)
@@ -119,6 +133,8 @@ func TestServerReloadWhileServing(t *testing.T) {
 	require.NoError(t, s.applyConfig(marshal()))
 	require.NotSame(t, stores, s.stores)
 	require.Same(t, writes, s.itemWrites)
+	require.Zero(t, retiring.closed.Load(), "the original handler is still running")
 	close(release)
 	require.Equal(t, http.StatusNotFound, <-done)
+	require.EqualValues(t, 1, retiring.closed.Load(), "the last request must release the retired stores")
 }
