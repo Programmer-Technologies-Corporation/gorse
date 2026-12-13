@@ -901,7 +901,7 @@ func (m *Master) getRecommend(request *restful.Request, response *restful.Respon
 		return
 	}
 
-	recommender, err := logics.NewRecommender(ctx, m.Config.Recommend, m.CacheClient, m.DataClient, m.VectorClient, true, userId, categories)
+	recommender, err := logics.NewRecommender(ctx, m.Config, m.CacheClient, m.DataClient, m.VectorClient, true, userId, categories)
 	if err != nil {
 		server.InternalServerError(response, err)
 		return
@@ -1147,7 +1147,7 @@ func (m *Master) getItemToItem(request *restful.Request, response *restful.Respo
 	}
 	ctx := request.Request.Context()
 	categories := request.QueryParameters("category")
-	scores, err := logics.QueryItemToItem(ctx, m.VectorClient, *itemToItemConfig, itemId, nil, max(offset+n, m.Config.Recommend.CacheSize))
+	scores, err := m.QueryItemToItem(ctx, *itemToItemConfig, itemId, max(offset+n, m.Config.Recommend.CacheSize))
 	if err != nil {
 		server.InternalServerError(response, err)
 		return

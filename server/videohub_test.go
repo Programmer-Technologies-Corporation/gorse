@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"time"
 
+	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/storage/cache"
 	"github.com/gorse-io/gorse/storage/data"
@@ -106,6 +107,32 @@ func (suite *ServerTestSuite) TestItemToItemFallbackFromStoredEmbedding() {
 
 	suite.Config.VideoHub.IncrementalItemToItem = false
 	suite.Empty(suite.neighborIds("/api/item-to-item/neighbors/new"))
+}
+
+func (suite *ServerTestSuite) TestSessionRecommendUsesMissingEmbeddings() {
+	suite.enableIncrementalItemToItem()
+	ctx := suite.T().Context()
+	suite.Config.Recommend.ContextSize = 1
+	suite.Config.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{{FeedbackType: "like"}}
+	collection := vectors.ItemToItemCollection("neighbors")
+	suite.Require().NoError(suite.VectorClient.AddCollection(ctx, collection, 2, vectors.Euclidean, vectors.VectorConfig{}))
+	suite.Require().NoError(suite.VectorClient.AddVectors(ctx, collection, []vectors.Vector{
+		{Id: "movie", Values: []float32{1, 0}},
+		{Id: "hidden", Values: []float32{0, 0}},
+	}))
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{
+		{ItemId: "new", Labels: map[string]any{"embedding": []float32{0, 0}}},
+		{ItemId: "movie", Categories: []string{"film"}},
+		{ItemId: "hidden", Categories: []string{"film"}, IsHidden: true},
+	}))
+	feedback := []data.Feedback{{FeedbackKey: data.FeedbackKey{FeedbackType: "like", ItemId: "new"}}}
+	session := func(want []cache.Score) {
+		apitest.New().Handler(suite.handler).Post("/api/session/recommend/film").Header("X-API-Key", apiKey).
+			JSON(feedback).Expect(suite.T()).Status(http.StatusOK).Body(suite.marshal(want)).End()
+	}
+	session([]cache.Score{{Id: "movie", Score: 0.5}})
+	suite.Config.VideoHub.IncrementalItemToItem = false
+	session(nil)
 }
 
 func (suite *ServerTestSuite) TestModifyItemReindexes() {
