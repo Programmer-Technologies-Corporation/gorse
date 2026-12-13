@@ -27,7 +27,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorse-io/gorse/common/event"
 	"github.com/gorse-io/gorse/dataset"
 	"github.com/gorse-io/gorse/model/ctr"
 	"github.com/gorse-io/gorse/storage/cache"
@@ -77,13 +76,15 @@ func TestDatasetRetentionMemoryExperiment(t *testing.T) {
 	type loadResult struct {
 		click    *ctr.Dataset
 		ranking  *dataset.Dataset
-		snapshot event.Snapshot
+		snapshot DatasetSnapshot
 		err      error
 	}
 	done := make(chan loadResult, 1)
 	started := time.Now()
 	go func() {
-		click, ranking, snapshot, err := m.LoadDataFromDatabase(context.Background(), store, retentionTypes("positive"), retentionTypes("negative"), retentionTypes("read"), 0, 0, NewOnlineEvaluator(nil, nil), recommenders)
+		var snapshot DatasetSnapshot
+		m.OnSnapshot = func(s DatasetSnapshot) { snapshot = s }
+		click, ranking, err := m.LoadDataFromDatabase(context.Background(), store, retentionTypes("positive"), retentionTypes("negative"), retentionTypes("read"), 0, 0, NewOnlineEvaluator(nil, nil), recommenders)
 		done <- loadResult{click, ranking, snapshot, err}
 	}()
 	select {
@@ -171,7 +172,7 @@ func TestDatasetRetentionMemoryExperiment(t *testing.T) {
 		GCCount                                                                            uint32
 		ElapsedNanoseconds                                                                 int64
 		Digest                                                                             string
-		Snapshot                                                                           event.Snapshot
+		Snapshot                                                                           DatasetSnapshot
 	}{n, nonempty, diagnostic, before.HeapAlloc, phase.HeapAlloc, phase.HeapAlloc - before.HeapAlloc, peak.Load(), after.TotalAlloc - before.TotalAlloc, phase.TotalAlloc - before.TotalAlloc, after.NumGC - before.NumGC, elapsed.Nanoseconds(), fmt.Sprintf("%x", hash.Sum(nil)), snapshot}
 	encoded, err := json.Marshal(measurement)
 	require.NoError(t, err)
