@@ -212,12 +212,15 @@ func (x *UserPatch) GetSubscribe() []string {
 }
 
 type ItemPatch struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	IsHidden      *bool                  `protobuf:"varint,1,opt,name=is_hidden,json=isHidden,proto3,oneof" json:"is_hidden,omitempty"`
-	Categories    []string               `protobuf:"bytes,2,rep,name=categories,proto3" json:"categories,omitempty"`
-	Timestamp     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=timestamp,proto3,oneof" json:"timestamp,omitempty"`
-	Labels        []byte                 `protobuf:"bytes,4,opt,name=labels,proto3" json:"labels,omitempty"`
-	Comment       *string                `protobuf:"bytes,5,opt,name=comment,proto3,oneof" json:"comment,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	IsHidden   *bool                  `protobuf:"varint,1,opt,name=is_hidden,json=isHidden,proto3,oneof" json:"is_hidden,omitempty"`
+	Categories []string               `protobuf:"bytes,2,rep,name=categories,proto3" json:"categories,omitempty"`
+	Timestamp  *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=timestamp,proto3,oneof" json:"timestamp,omitempty"`
+	Labels     []byte                 `protobuf:"bytes,4,opt,name=labels,proto3" json:"labels,omitempty"`
+	Comment    *string                `protobuf:"bytes,5,opt,name=comment,proto3,oneof" json:"comment,omitempty"`
+	// A repeated field alone cannot distinguish clearing all categories from
+	// leaving the existing categories unchanged.
+	CategoriesSet bool `protobuf:"varint,6,opt,name=categories_set,json=categoriesSet,proto3" json:"categories_set,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -285,6 +288,13 @@ func (x *ItemPatch) GetComment() string {
 		return *x.Comment
 	}
 	return ""
+}
+
+func (x *ItemPatch) GetCategoriesSet() bool {
+	if x != nil {
+		return x.CategoriesSet
+	}
+	return false
 }
 
 type ScanOptions struct {
@@ -2813,7 +2823,7 @@ const file_data_store_proto_rawDesc = "" +
 	"\acomment\x18\x02 \x01(\tH\x00R\acomment\x88\x01\x01\x12\x1c\n" +
 	"\tsubscribe\x18\x03 \x03(\tR\tsubscribeB\n" +
 	"\n" +
-	"\b_comment\"\xeb\x01\n" +
+	"\b_comment\"\x92\x02\n" +
 	"\tItemPatch\x12 \n" +
 	"\tis_hidden\x18\x01 \x01(\bH\x00R\bisHidden\x88\x01\x01\x12\x1e\n" +
 	"\n" +
@@ -2821,7 +2831,8 @@ const file_data_store_proto_rawDesc = "" +
 	"categories\x12=\n" +
 	"\ttimestamp\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampH\x01R\ttimestamp\x88\x01\x01\x12\x16\n" +
 	"\x06labels\x18\x04 \x01(\fR\x06labels\x12\x1d\n" +
-	"\acomment\x18\x05 \x01(\tH\x02R\acomment\x88\x01\x01B\f\n" +
+	"\acomment\x18\x05 \x01(\tH\x02R\acomment\x88\x01\x01\x12%\n" +
+	"\x0ecategories_set\x18\x06 \x01(\bR\rcategoriesSetB\f\n" +
 	"\n" +
 	"_is_hiddenB\f\n" +
 	"\n" +
