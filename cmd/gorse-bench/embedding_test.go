@@ -20,11 +20,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorse-io/gorse/common/floats"
+	"github.com/gorse-io/gorse/common/parallel"
 	"github.com/gorse-io/gorse/config"
 	"github.com/gorse-io/gorse/dataset"
 	"github.com/gorse-io/gorse/model/cf"
@@ -33,7 +35,7 @@ import (
 )
 
 func TestEmbeddingComparison(t *testing.T) {
-	d := dataset.NewDataset(time.Time{}, 2, 7)
+	d := dataset.NewDataset(time.Time{}, 3, 7)
 	for _, item := range []struct {
 		id     string
 		values any
@@ -50,6 +52,9 @@ func TestEmbeddingComparison(t *testing.T) {
 	}
 	d.AddUser(data.User{UserId: "u"})
 	d.AddUser(data.User{UserId: "no-history"})
+	d.AddUser(data.User{UserId: "missing-target"})
+	d.AddFeedback("missing-target", "x", time.Unix(1, 0))
+	d.AddFeedback("missing-target", "missing", time.Unix(2, 0))
 	for i, id := range []string{"x", "y", "missing", "target"} {
 		d.AddFeedback("u", id, time.Unix(int64(i), 0))
 	}
@@ -57,7 +62,7 @@ func TestEmbeddingComparison(t *testing.T) {
 	d.AddFeedback("no-history", "target", time.Unix(2, 0))
 	train, test := d.SplitLatest(3)
 	require.IsType(t, []uint16{}, test.GetItems()[0].Labels.(map[string]any)["embedding"])
-	set, err := loadEmbeddings(t.Context(), nil, config.OpenAIConfig{}, test, "item.Labels.embedding", "", 4)
+	set, err := storedEmbeddings(t.Context(), test.GetItems(), "item.Labels.embedding", 4)
 	require.NoError(t, err)
 	require.Equal(t, 2, set.dim)
 	require.Equal(t, 5, set.usable)
@@ -71,14 +76,43 @@ func TestEmbeddingComparison(t *testing.T) {
 
 	// The sum of the two positive weights favors an exact match to one
 	// shot. Cosine favors the diagonal between the two shots.
-	negatives := test.SampleUserNegatives(d, 99)
+	samples := sampleEmbeddings(d, train, test, func(i int) bool { return set.items[i].values != nil })
+	require.ElementsMatch(t, []int32{2, 5, 6}, samples[0].candidates)
 	for _, jobs := range []int{1, 4} {
-		scores, n, err := compareEmbeddings(t.Context(), set.items, train, test, negatives, 1, jobs)
+		result, err := compareEmbeddings(t.Context(), set.items, samples, 1, jobs)
 		require.NoError(t, err)
-		require.Equal(t, 1, n)
-		require.Equal(t, cf.Score{NDCG: 1, Precision: 1, Recall: 1}, scores[0])
-		require.Equal(t, cf.Score{}, scores[1])
+		require.Equal(t, 1, result.users)
+		require.Equal(t, 1, result.missingTargets)
+		require.Equal(t, 3, result.minCandidates)
+		require.Equal(t, 3, result.maxCandidates)
+		require.Equal(t, cf.Score{NDCG: 1, Precision: 1, Recall: 1}, result.scores[0])
+		require.Equal(t, cf.Score{}, result.scores[1])
 	}
+}
+
+func TestEmbeddingSamplingExcludesTruncatedHistoryAndMissingItems(t *testing.T) {
+	d := dataset.NewDataset(time.Time{}, 1, 1000)
+	d.AddUser(data.User{UserId: "u"})
+	for i := range 1000 {
+		d.AddItem(data.Item{ItemId: strconv.Itoa(i)})
+	}
+	for i, id := range []string{"0", "1", "2", "2"} {
+		d.AddFeedback("u", id, time.Unix(int64(i), 0))
+	}
+	train, test := d.SplitLatest(1)
+	available := func(i int) bool { return i < 200 }
+	samples := sampleEmbeddings(d, train, test, available)
+	require.Equal(t, samples, sampleEmbeddings(d, train, test, available))
+	require.Equal(t, []int32{1}, samples[0].history)
+	require.Len(t, samples[0].candidates, 100)
+	seen := map[int32]bool{}
+	for _, id := range samples[0].candidates {
+		require.GreaterOrEqual(t, id, int32(2))
+		require.Less(t, id, int32(200))
+		require.False(t, seen[id])
+		seen[id] = true
+	}
+	require.True(t, seen[2])
 }
 
 func TestEmbeddingInputErrors(t *testing.T) {
@@ -93,15 +127,19 @@ func TestEmbeddingInputErrors(t *testing.T) {
 	d := dataset.NewDataset(time.Time{}, 0, 2)
 	d.AddItem(data.Item{ItemId: "a", Labels: map[string]any{"x": []any{1., 2.}}})
 	d.AddItem(data.Item{ItemId: "b", Labels: map[string]any{"x": []any{1.}}})
-	load := func(column string) error {
-		_, err := loadEmbeddings(t.Context(), nil, config.OpenAIConfig{}, d, column, "", 2)
-		return err
-	}
-	require.ErrorContains(t, load("item.Labels.missing"), "no usable")
-	require.ErrorContains(t, load("item.Labels.x"), "expected 2")
-	d.GetItems()[1].Labels = map[string]any{"x": []float32{70000, 0}}
-	require.ErrorContains(t, load("item.Labels.x"), "non-finite")
-	_, _, err := compareEmbeddings(t.Context(), nil, d, d, nil, 1, 1)
+	_, err := storedEmbeddings(t.Context(), d.GetItems(), "item.Labels.missing", 2)
+	require.ErrorContains(t, err, "no usable")
+	_, err = storedEmbeddings(t.Context(), d.GetItems(), "invalid !!!", 2)
+	require.Error(t, err)
+	d.AddItem(data.Item{ItemId: "c", Labels: map[string]any{"x": []any{1., 0.}}})
+	d.AddItem(data.Item{ItemId: "d", Labels: map[string]any{"x": []float32{70000, 0}}})
+	d.AddItem(data.Item{ItemId: "e", Labels: map[string]any{"x": "invalid"}})
+	set, err := storedEmbeddings(t.Context(), d.GetItems(), "item.Labels.x", 2)
+	require.NoError(t, err)
+	require.Equal(t, 2, set.dim)
+	require.Equal(t, 2, set.usable)
+	require.Equal(t, 3, set.invalid)
+	_, err = compareEmbeddings(t.Context(), nil, nil, 1, 1)
 	require.ErrorContains(t, err, "no users")
 }
 
@@ -123,15 +161,21 @@ func TestEmbeddingComparisonGeneratesOnce(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Input string }
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Input != "raw title" {
-			http.Error(w, "wrong text", 400)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
 			return
 		}
+		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		if calls.Add(1) == 1 {
+		switch req.Input {
+		case "raw title":
 			_, _ = w.Write([]byte(`{"data":[{"embedding":[1,0]}]}`))
-		} else {
+		case "failed":
+			http.Error(w, "temporarily unavailable", http.StatusTooManyRequests)
+		case "incomplete":
 			_, _ = w.Write([]byte(`{"data":[]}`))
+		default:
+			t.Errorf("unexpected request for %q", req.Input)
 		}
 	}))
 	defer server.Close()
@@ -139,16 +183,38 @@ func TestEmbeddingComparisonGeneratesOnce(t *testing.T) {
 		{ItemId: "x", Labels: map[string]any{"title": "raw title"}},
 		{ItemId: "empty", Labels: map[string]any{"title": " "}},
 		{ItemId: "excluded", Labels: map[string]any{"title": "excluded"}},
+		{ItemId: "failed", Labels: map[string]any{"title": "failed"}},
+		{ItemId: "incomplete", Labels: map[string]any{"title": "incomplete"}},
 	}}
-	d := dataset.NewDataset(time.Time{}, 0, 2)
-	d.AddItem(db.rows[0])
-	d.AddItem(db.rows[1])
-	cfg := config.OpenAIConfig{BaseURL: server.URL, EmbeddingModel: "test"}
-	set, err := loadEmbeddings(t.Context(), db, cfg, d, "", "item.Labels.title", 2)
+	src, err := newTextSource(db, "item.Labels.title")
 	require.NoError(t, err)
-	require.Equal(t, int32(1), calls.Load())
-	require.Equal(t, 1, set.usable)
-	require.Equal(t, []float32{1, 0}, set.items[0].values)
-	_, err = loadEmbeddings(t.Context(), db, cfg, d, "", "item.Labels.title", 2)
+	items, errs := src.GetItemStream(t.Context(), 256, nil)
+	var collected []data.Item
+	for batch := range items {
+		collected = append(collected, batch...)
+	}
+	require.NoError(t, <-errs)
+	require.Equal(t, db.rows, collected)
+	require.Equal(t, []string{"raw title", "", "excluded", "failed", "incomplete"}, src.texts)
+	cfg := config.OpenAIConfig{BaseURL: server.URL, EmbeddingModel: "test"}
+	bits, n, err := src.generate(t.Context(), cfg, []embeddingSample{{history: []int32{0}, candidates: []int32{3, 4}}, {history: []int32{0}, candidates: []int32{3, 4}}}, 2)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.Equal(t, int32(3), calls.Load())
+	require.Equal(t, []float32{1, 0}, floats.ToFloat32(bits[0]))
+	for _, v := range bits[1:] {
+		require.Empty(t, v)
+	}
+	_, _, err = src.generate(t.Context(), cfg, []embeddingSample{{candidates: []int32{4}}}, 2)
 	require.ErrorContains(t, err, "missing embedding")
+}
+
+func TestEmbeddingRequestQuotaCanBeCanceled(t *testing.T) {
+	parallel.InitEmbeddingLimiters(1, 60)
+	defer parallel.InitEmbeddingLimiters(0, 0)
+	require.Zero(t, parallel.EmbeddingRequestsLimiter.Take(1))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := requestEmbedding(ctx, nil, config.OpenAIConfig{}, "title")
+	require.ErrorIs(t, err, context.Canceled)
 }
