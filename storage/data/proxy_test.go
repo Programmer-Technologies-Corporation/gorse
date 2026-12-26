@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/gorse-io/gorse/common/log"
+	"github.com/gorse-io/gorse/protocol"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,8 +29,9 @@ import (
 type ProxyTestSuite struct {
 	baseTestSuite
 	sqlite     Database
-	server     *ProxyServer
+	server     *grpc.Server
 	clientConn *grpc.ClientConn
+	serveErr   chan error
 }
 
 func (suite *ProxyTestSuite) SetupSuite() {
@@ -45,11 +47,10 @@ func (suite *ProxyTestSuite) SetupSuite() {
 	// start server
 	lis, err := net.Listen("tcp", "localhost:0")
 	suite.NoError(err)
-	suite.server = NewProxyServer(suite.sqlite)
-	go func() {
-		err = suite.server.Serve(lis)
-		suite.NoError(err)
-	}()
+	suite.server = grpc.NewServer()
+	protocol.RegisterDataStoreServer(suite.server, NewProxyServer(suite.sqlite))
+	suite.serveErr = make(chan error, 1)
+	go func() { suite.serveErr <- suite.server.Serve(lis) }()
 	// create proxy client
 	suite.clientConn, err = grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	suite.NoError(err)
@@ -58,6 +59,7 @@ func (suite *ProxyTestSuite) SetupSuite() {
 
 func (suite *ProxyTestSuite) TearDownSuite() {
 	suite.server.Stop()
+	suite.NoError(<-suite.serveErr)
 	suite.NoError(suite.clientConn.Close())
 	suite.NoError(suite.sqlite.Close())
 }

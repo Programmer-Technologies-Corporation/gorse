@@ -123,16 +123,8 @@ func orderedKeys(keys []string, priority ...string) []string {
 }
 
 func printObjectField(output io.Writer, key string, value any) {
-	if summary, ok := formatArraySummary(value); ok {
-		fmt.Fprintf(output, "%s: %s\n", key, summary)
-		return
-	}
 	if isObjectValue(value) {
 		fmt.Fprintf(output, "%s:\n%s\n", key, formatPrettyJSON(value))
-		return
-	}
-	if _, ok := sliceValues(value); ok {
-		fmt.Fprintf(output, "%s: %s\n", key, formatTableValue(value))
 		return
 	}
 	fmt.Fprintf(output, "%s: %s\n", key, formatTableValue(value))
@@ -160,10 +152,10 @@ func summarizeLongArrays(value any) any {
 }
 
 func summarizeLongArraysWithLimit(value any, maxValues int) any {
-	if summary, ok := formatArraySummaryWithLimit(value, maxValues); ok {
-		return summary
-	}
 	if array, ok := sliceValues(value); ok {
+		if summary, ok := formatArraySummary(array, maxValues); ok {
+			return summary
+		}
 		values := make([]any, len(array))
 		for i, element := range array {
 			values[i] = summarizeLongArraysWithLimit(element, maxValues)
@@ -180,16 +172,8 @@ func summarizeLongArraysWithLimit(value any, maxValues int) any {
 	return value
 }
 
-func formatArraySummary(value any) (string, bool) {
-	return formatArraySummaryWithLimit(value, maxInlineArrayValues)
-}
-
-func formatArraySummaryWithLimit(value any, maxValues int) (string, bool) {
-	array, ok := sliceValues(value)
-	if maxValues < 1 {
-		maxValues = 1
-	}
-	if !ok || len(array) <= maxValues || !isScalarArray(array) {
+func formatArraySummary(array []any, maxValues int) (string, bool) {
+	if len(array) <= maxValues || !isScalarArray(array) {
 		return "", false
 	}
 	values := make([]string, 0, maxValues)
@@ -330,9 +314,6 @@ func formatProgressBar(count, total int) string {
 	if count < 0 {
 		count = 0
 	}
-	if total < 0 {
-		total = 0
-	}
 	if total > 0 && count > total {
 		count = total
 	}
@@ -341,9 +322,6 @@ func formatProgressBar(count, total int) string {
 		ratio = float64(count) / float64(total)
 	}
 	filled := int(ratio*width + 0.5)
-	if filled > width {
-		filled = width
-	}
 	percent := int(ratio*100 + 0.5)
 	return fmt.Sprintf("[%s%s] %d%%",
 		strings.Repeat("#", filled),
@@ -398,18 +376,11 @@ func formatTableValue(value any) string {
 	case time.Time:
 		return typed.Format(time.RFC3339)
 	}
-	if _, ok := sliceValues(value); ok {
-		if summary, ok := formatArraySummary(value); ok {
-			return summary
-		}
-		encoded, err := json.Marshal(summarizeLongArrays(value))
-		if err != nil {
-			return fmt.Sprint(value)
-		}
-		return string(encoded)
-	}
-	if isObjectValue(value) {
-		encoded, err := json.Marshal(summarizeLongArrays(value))
+	switch summarized := summarizeLongArrays(value).(type) {
+	case string:
+		return summarized
+	case []any, map[string]any:
+		encoded, err := json.Marshal(summarized)
 		if err != nil {
 			return fmt.Sprint(value)
 		}
@@ -451,11 +422,6 @@ func objectFieldsFromValue(v reflect.Value) (map[string]any, bool) {
 	v = indirectValue(v)
 	if !v.IsValid() {
 		return nil, false
-	}
-	if v.CanInterface() {
-		if _, ok := v.Interface().(time.Time); ok {
-			return nil, false
-		}
 	}
 	if v.Type() == reflect.TypeOf(time.Time{}) {
 		return nil, false

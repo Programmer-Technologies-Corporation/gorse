@@ -27,15 +27,19 @@ const randomEpsilon = 0.1
 func TestRandomGenerator_MakeNormalMatrix(t *testing.T) {
 	rng := NewRandomGenerator(0)
 	vec := rng.NormalMatrix(1, 1000, 1, 2)[0]
-	assert.False(t, math32.Abs(mean(vec)-1) > randomEpsilon)
-	assert.False(t, math32.Abs(stdDev(vec)-2) > randomEpsilon)
+	assert.Len(t, vec, 1000)
+	assert.InDelta(t, 1, mean(vec), randomEpsilon)
+	assert.InDelta(t, 2, stdDev(vec), randomEpsilon)
 }
 
 func TestRandomGenerator_MakeUniformMatrix(t *testing.T) {
 	rng := NewRandomGenerator(0)
 	vec := rng.UniformMatrix(1, 1000, 1, 2)[0]
-	assert.False(t, lo.Min(vec) < 1)
-	assert.False(t, lo.Max(vec) > 2)
+	assert.Len(t, vec, 1000)
+	assert.GreaterOrEqual(t, lo.Min(vec), float32(1))
+	assert.LessOrEqual(t, lo.Max(vec), float32(2))
+	assert.InDelta(t, 1.5, mean(vec), 0.04)
+	assert.InDelta(t, 1/math32.Sqrt(12), stdDev(vec), 0.02)
 }
 
 func TestRandomGenerator_Sample(t *testing.T) {
@@ -43,8 +47,10 @@ func TestRandomGenerator_Sample(t *testing.T) {
 	rng := NewRandomGenerator(0)
 	for i := 1; i <= 10; i++ {
 		sampled := rng.Sample(0, 10, i, excludeSet)
-		for j := range sampled {
-			assert.False(t, excludeSet.Contains(sampled[j]))
+		assert.Len(t, sampled, min(i, 5))
+		assert.Equal(t, len(sampled), mapset.NewSet(sampled...).Cardinality())
+		for _, v := range sampled {
+			assert.True(t, v >= 5 && v < 10)
 		}
 	}
 }
@@ -54,8 +60,10 @@ func TestRandomGenerator_SampleInt32(t *testing.T) {
 	rng := NewRandomGenerator(0)
 	for i := 1; i <= 10; i++ {
 		sampled := rng.SampleInt32(0, 10, i, excludeSet)
-		for j := range sampled {
-			assert.False(t, excludeSet.Contains(sampled[j]))
+		assert.Len(t, sampled, min(i, 5))
+		assert.Equal(t, len(sampled), mapset.NewSet(sampled...).Cardinality())
+		for _, v := range sampled {
+			assert.True(t, v >= 5 && v < 10)
 		}
 	}
 }
@@ -71,21 +79,12 @@ func stdDev(x []float32) float32 {
 	return math32.Sqrt(variance)
 }
 
-// meanVariance computes the sample mean and unbiased variance, where the mean and variance are
-//
-//	\sum_i w_i * x_i / (sum_i w_i)
-//	\sum_i w_i (x_i - mean)^2 / (sum_i w_i - 1)
-//
-// respectively.
-// If weights is nil then all of the weights are 1. If weights is not nil, then
-// len(x) must equal len(weights).
-// When weights sum to 1 or less, a biased variance estimator should be used.
+// meanVariance returns the sample mean and unbiased sample variance.
 func meanVariance(x []float32) (m, variance float32) {
 	// This uses the corrected two-pass algorithm (1.7), from "Algorithms for computing
 	// the sample variance: Analysis and recommendations" by Chan, Tony F., Gene H. Golub,
 	// and Randall J. LeVeque.
 
-	// note that this will panic if the slice lengths do not match
 	m = mean(x)
 	var (
 		ss           float32

@@ -17,6 +17,7 @@ package master
 import (
 	"context"
 	stderrors "errors"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,6 +76,30 @@ func countFeedback(feedback []data.Feedback, excluded ...[]expression.FeedbackTy
 	return
 }
 
+func (m *Master) publishNonPersonalized(ctx context.Context, recommenders []*logics.NonPersonalized) error {
+	var failures []error
+	for i, recommender := range recommenders {
+		name, timestamp := recommender.Name(), recommender.Timestamp()
+		if err := m.CacheClient.AddScores(ctx, cache.NonPersonalized, name, recommender.PopAll()); err != nil {
+			failures = append(failures, errors.Wrapf(err, "write scores for %s", name))
+			continue
+		}
+		if err := m.CacheClient.DeleteScores(ctx, []string{cache.NonPersonalized}, cache.ScoreCondition{
+			Subset: &name, Before: &timestamp,
+		}); err != nil {
+			failures = append(failures, errors.Wrapf(err, "reclaim stale scores for %s", name))
+			continue
+		}
+		if err := m.CacheClient.Set(ctx,
+			cache.Time(cache.Key(cache.NonPersonalizedUpdateTime, name), timestamp),
+			cache.String(cache.Key(cache.NonPersonalizedDigest, name), m.Config.Recommend.NonPersonalized[i].Hash()),
+		); err != nil {
+			failures = append(failures, errors.Wrapf(err, "write metadata for %s", name))
+		}
+	}
+	return stderrors.Join(failures...)
+}
+
 func (m *Master) loadDataset(parent context.Context) (datasets Datasets, err error) {
 	ctx, span := m.tracer.Start(parent, "Load Dataset", 1)
 	defer span.End()
@@ -123,24 +148,12 @@ func (m *Master) loadDataset(parent context.Context) (datasets Datasets, err err
 		return Datasets{}, errors.WithStack(err)
 	}
 
-	// save non-personalized recommenders to cache
-	for i, recommender := range nonPersonalizedRecommenders {
-		scores := recommender.PopAll()
-		if err = m.CacheClient.AddScores(ctx, cache.NonPersonalized, recommender.Name(), scores); err != nil {
-			log.Logger().Error("failed to cache non-personalized recommenders", zap.Error(err))
-		}
-		if err = m.CacheClient.DeleteScores(ctx, []string{cache.NonPersonalized},
-			cache.ScoreCondition{
-				Subset: new(recommender.Name()),
-				Before: new(recommender.Timestamp()),
-			}); err != nil {
-			log.Logger().Error("failed to reclaim outdated items", zap.Error(err))
-		}
-		if err = m.CacheClient.Set(ctx,
-			cache.Time(cache.Key(cache.NonPersonalizedUpdateTime, recommender.Name()), recommender.Timestamp()),
-			cache.String(cache.Key(cache.NonPersonalizedDigest, recommender.Name()), m.Config.Recommend.NonPersonalized[i].Hash()),
-		); err != nil {
-			log.Logger().Error("failed to write meta", zap.Error(err))
+	// A failed cache refresh must not prevent training on a valid dataset.
+	if len(nonPersonalizedRecommenders) > 0 {
+		if err := m.runTask("publish_non_personalized", func() error {
+			return m.publishNonPersonalized(ctx, nonPersonalizedRecommenders)
+		}); err != nil {
+			log.Logger().Error("failed to publish non-personalized recommenders", zap.Error(err))
 		}
 	}
 
@@ -174,7 +187,6 @@ func (m *Master) loadDataset(parent context.Context) (datasets Datasets, err err
 	if err = m.CacheClient.Set(ctx, cache.Integer(cache.Key(cache.GlobalMeta, cache.NumItemLabels), int(datasets.clickDataset.Index.CountItemLabels()))); err != nil {
 		log.Logger().Error("failed to write number of item labels", zap.Error(err))
 	}
-	ImplicitFeedbacksTotal.Set(float64(datasets.rankingDataset.CountFeedback()))
 	PositiveFeedbacksTotal.Set(float64(datasets.clickDataset.PositiveCount))
 	if err = m.CacheClient.Set(ctx, cache.Integer(cache.Key(cache.GlobalMeta, cache.NumValidPosFeedbacks), datasets.clickDataset.PositiveCount)); err != nil {
 		log.Logger().Error("failed to write number of positive feedbacks", zap.Error(err))
@@ -303,25 +315,65 @@ func (m *Master) runLoadDatasetTask(ctx context.Context) error {
 	if err = m.runTask("cache_stats", func() error { return m.collectCacheStats(ctx) }); err != nil {
 		log.Logger().Error("failed to collect cache statistics", zap.Error(err))
 	}
-	collaborativeOptimizePeriod := m.Config.Recommend.Collaborative.OptimizePeriod
-	rankerOptimizePeriod := m.Config.Recommend.Ranker.OptimizePeriod
-	if useCollaborativeFilteringTasks {
-		if err = m.runOptimizationTask(ctx, "optimize_collaborative_filtering", collaborativeOptimizePeriod,
+	m.runModelOptimizations(ctx, datasets, useCollaborativeFilteringTasks, useClickThroughRateTasks)
+	return nil
+}
+
+func (m *Master) runModelOptimizations(ctx context.Context, datasets Datasets, collaborative, ranker bool) {
+	if collaborative {
+		if err := m.runOptimizationTask(ctx, "optimize_collaborative_filtering", m.Config.Recommend.Collaborative.OptimizePeriod,
 			&m.collaborativeFilteringLastOptimize, func() (bool, error) {
 				return m.optimizeCollaborativeFiltering(ctx, datasets.rankingTrainSet, datasets.rankingTestSet)
 			}); err != nil {
 			log.Logger().Error("failed to optimize collaborative filtering model", zap.Error(err))
 		}
 	}
-	if useClickThroughRateTasks {
-		if err = m.runOptimizationTask(ctx, "optimize_click_through_rate", rankerOptimizePeriod,
+	if ranker {
+		if err := m.runOptimizationTask(ctx, "optimize_click_through_rate", m.Config.Recommend.Ranker.OptimizePeriod,
 			&m.clickThroughRateLastOptimize, func() (bool, error) {
 				return m.optimizeClickThroughRatePrediction(ctx, datasets.clickTrainSet, datasets.clickTestSet)
 			}); err != nil {
 			log.Logger().Error("failed to optimize click-through rate prediction model", zap.Error(err))
 		}
 	}
-	return nil
+}
+
+type labelRows struct {
+	index   *dataset.Index
+	rows    [][]lo.Tuple2[int32, float32]
+	pending map[string]lo.Tuple2[int32, float32]
+}
+
+func newLabelRows(capacity int) labelRows {
+	return labelRows{
+		index:   dataset.NewMapIndex(),
+		rows:    make([][]lo.Tuple2[int32, float32], 0, capacity),
+		pending: make(map[string]lo.Tuple2[int32, float32]),
+	}
+}
+
+// Keep singleton features out of the model. Once a name repeats, restore
+// the first row with its own value before indexing each later occurrence.
+func (l *labelRows) add(row int32, features []ctr.Label) {
+	if len(l.rows) == int(row) {
+		l.rows = append(l.rows, nil)
+	}
+	l.rows[row] = make([]lo.Tuple2[int32, float32], 0, len(features))
+	for _, feature := range features {
+		id := l.index.ToNumber(feature.Name)
+		if id == dataset.NotId {
+			first, found := l.pending[feature.Name]
+			if !found {
+				l.pending[feature.Name] = lo.T2(row, feature.Value)
+				continue
+			}
+			delete(l.pending, feature.Name)
+			l.index.Add(feature.Name)
+			id = l.index.ToNumber(feature.Name)
+			l.rows[first.A] = append(l.rows[first.A], lo.T2(id, first.B))
+		}
+		l.rows[row] = append(l.rows[row], lo.T2(id, feature.Value))
+	}
 }
 
 // LoadDataFromDatabase loads dataset from data store.
@@ -368,10 +420,7 @@ func (m *Master) LoadDataFromDatabase(
 	var snapshot DatasetSnapshot
 
 	// STEP 1: pull users
-	userLabelCount := make(map[string]int)
-	userLabelFirst := make(map[string]int32)
-	userLabelIndex := dataset.NewMapIndex()
-	userLabels := make([][]lo.Tuple2[int32, float32], 0, estimatedNumUsers)
+	userLabels := newLabelRows(estimatedNumUsers)
 	start := time.Now()
 	userChan, errChan := database.GetUserStream(newCtx, batchSize)
 	for users := range userChan {
@@ -382,34 +431,7 @@ func (m *Master) LoadDataFromDatabase(
 		for _, user := range users {
 			dataSet.AddUser(user)
 			userIndex := dataSet.GetUserDict().Id(user.UserId)
-			if len(userLabels) == int(userIndex) {
-				userLabels = append(userLabels, nil)
-			}
-			features := ctr.ConvertLabels(user.Labels)
-			userLabels[userIndex] = make([]lo.Tuple2[int32, float32], 0, len(features))
-			for _, feature := range features {
-				userLabelCount[feature.Name]++
-				// Memorize the first occurrence.
-				if userLabelCount[feature.Name] == 1 {
-					userLabelFirst[feature.Name] = userIndex
-				}
-				// Add the label to the index in second occurrence.
-				if userLabelCount[feature.Name] == 2 {
-					userLabelIndex.Add(feature.Name)
-					firstUserIndex := userLabelFirst[feature.Name]
-					userLabels[firstUserIndex] = append(userLabels[firstUserIndex], lo.Tuple2[int32, float32]{
-						A: userLabelIndex.ToNumber(feature.Name),
-						B: feature.Value,
-					})
-				}
-				// Add the label to the user.
-				if userLabelCount[feature.Name] > 1 {
-					userLabels[userIndex] = append(userLabels[userIndex], lo.Tuple2[int32, float32]{
-						A: userLabelIndex.ToNumber(feature.Name),
-						B: feature.Value,
-					})
-				}
-			}
+			userLabels.add(userIndex, ctr.ConvertLabels(user.Labels))
 		}
 		span.Add(len(users))
 	}
@@ -418,16 +440,13 @@ func (m *Master) LoadDataFromDatabase(
 	}
 	log.Logger().Debug("pulled users from database",
 		zap.Int("n_users", dataSet.CountUsers()),
-		zap.Int32("n_user_labels", userLabelIndex.Len()),
+		zap.Int32("n_user_labels", userLabels.index.Len()),
 		zap.Duration("used_time", time.Since(start)))
 	LoadDatasetStepSecondsVec.WithLabelValues("load_users").Set(time.Since(start).Seconds())
 
 	// STEP 2: pull items
 	items := make([]data.Item, 0, estimatedNumItems)
-	itemLabelCount := make(map[string]int)
-	itemLabelFirst := make(map[string]int32)
-	itemLabelIndex := dataset.NewMapIndex()
-	itemLabels := make([][]lo.Tuple2[int32, float32], 0, estimatedNumItems)
+	itemLabels := newLabelRows(estimatedNumItems)
 	itemEmbeddingIndexer := dataset.NewMapIndex()
 	itemEmbeddingDimension := make([]map[int]int, 0)
 	itemEmbeddings := make([][][]uint16, 0, estimatedNumItems)
@@ -450,36 +469,9 @@ func (m *Master) LoadDataFromDatabase(
 			embeddings := ctr.ConvertEmbeddings(item.Labels)
 			dataSet.AddItem(item)
 			itemIndex := dataSet.GetItemDict().Id(item.ItemId)
-			if len(itemLabels) == int(itemIndex) {
-				itemLabels = append(itemLabels, nil)
-			}
+			itemLabels.add(itemIndex, labels)
 			if len(itemEmbeddings) == int(itemIndex) {
 				itemEmbeddings = append(itemEmbeddings, nil)
-			}
-			// load labels
-			itemLabels[itemIndex] = make([]lo.Tuple2[int32, float32], 0, len(labels))
-			for _, feature := range labels {
-				itemLabelCount[feature.Name]++
-				// Memorize the first occurrence.
-				if itemLabelCount[feature.Name] == 1 {
-					itemLabelFirst[feature.Name] = itemIndex
-				}
-				// Add the label to the index in second occurrence.
-				if itemLabelCount[feature.Name] == 2 {
-					itemLabelIndex.Add(feature.Name)
-					firstItemIndex := itemLabelFirst[feature.Name]
-					itemLabels[firstItemIndex] = append(itemLabels[firstItemIndex], lo.Tuple2[int32, float32]{
-						A: itemLabelIndex.ToNumber(feature.Name),
-						B: feature.Value,
-					})
-				}
-				// Add the label to the item.
-				if itemLabelCount[feature.Name] > 1 {
-					itemLabels[itemIndex] = append(itemLabels[itemIndex], lo.Tuple2[int32, float32]{
-						A: itemLabelIndex.ToNumber(feature.Name),
-						B: feature.Value,
-					})
-				}
 			}
 			// load embeddings
 			itemEmbeddings[itemIndex] = make([][]uint16, 0, len(embeddings))
@@ -508,7 +500,7 @@ func (m *Master) LoadDataFromDatabase(
 	}
 	log.Logger().Debug("pulled items from database",
 		zap.Int("n_items", dataSet.CountItems()),
-		zap.Int32("n_item_labels", itemLabelIndex.Len()),
+		zap.Int32("n_item_labels", itemLabels.index.Len()),
 		zap.Duration("used_time", time.Since(start)))
 	LoadDatasetStepSecondsVec.WithLabelValues("load_items").Set(time.Since(start).Seconds())
 
@@ -761,12 +753,12 @@ func (m *Master) LoadDataFromDatabase(
 	unifiedIndex := dataset.NewUnifiedMapIndexBuilder()
 	unifiedIndex.ItemIndex = dataSet.GetItemDict().ToIndex()
 	unifiedIndex.UserIndex = dataSet.GetUserDict().ToIndex()
-	unifiedIndex.ItemLabelIndex = itemLabelIndex
-	unifiedIndex.UserLabelIndex = userLabelIndex
+	unifiedIndex.ItemLabelIndex = itemLabels.index
+	unifiedIndex.UserLabelIndex = userLabels.index
 	ctrDataset = &ctr.Dataset{
 		Index:      unifiedIndex.Build(),
-		UserLabels: userLabels,
-		ItemLabels: itemLabels,
+		UserLabels: userLabels.rows,
+		ItemLabels: itemLabels.rows,
 		Users:      make([]int32, 0, estimatedNumFeedbacks),
 		Items:      make([]int32, 0, estimatedNumFeedbacks),
 		Target:     make([]float32, 0, estimatedNumFeedbacks),
@@ -1056,23 +1048,9 @@ func (m *Master) trainCollaborativeFiltering(parent context.Context, trainSet, t
 	}
 
 	// upload model
-	w, done, err := m.blobStore.Create(strconv.FormatInt(collaborativeFilteringModelId, 10))
-	if err != nil {
-		log.Logger().Error("failed to create blob for collaborative filtering model",
-			zap.Int64("id", collaborativeFilteringModelId), zap.Error(err))
+	if err := m.uploadModel(collaborativeFilteringModelId, matrixFactorizationUsers.Marshal); err != nil {
 		return err
 	}
-	if err = matrixFactorizationUsers.Marshal(w); err != nil {
-		log.Logger().Error("failed to matrix factorization users",
-			zap.Int64("id", collaborativeFilteringModelId), zap.Error(err))
-		return err
-	}
-	if err = w.Close(); err != nil {
-		log.Logger().Error("failed to close blob for collaborative filtering model",
-			zap.Int64("id", collaborativeFilteringModelId), zap.Error(err))
-		return err
-	}
-	<-done
 
 	// update meta
 	collaborativeFilteringMeta := meta.Model[cf.Score]{
@@ -1081,7 +1059,7 @@ func (m *Master) trainCollaborativeFiltering(parent context.Context, trainSet, t
 		Params: collaborativeFilteringParams,
 		Score:  score,
 	}
-	if err = m.metaStore.Put(meta.COLLABORATIVE_FILTERING_MODEL, collaborativeFilteringMeta.ToJSON()); err != nil {
+	if err := m.metaStore.Put(meta.COLLABORATIVE_FILTERING_MODEL, collaborativeFilteringMeta.ToJSON()); err != nil {
 		log.Logger().Error("failed to write collaborative filtering model meta", zap.Error(err))
 		return err
 	}
@@ -1097,7 +1075,7 @@ func (m *Master) trainCollaborativeFiltering(parent context.Context, trainSet, t
 		zap.Float32("precision", score.Precision))
 
 	// update statistics
-	if err = m.CacheClient.AddTimeSeriesPoints(ctx, []cache.TimeSeriesPoint{
+	if err := m.CacheClient.AddTimeSeriesPoints(ctx, []cache.TimeSeriesPoint{
 		{Name: cache.CFNDCG, Value: float64(score.NDCG), Timestamp: time.Now()},
 		{Name: cache.CFPrecision, Value: float64(score.Precision), Timestamp: time.Now()},
 		{Name: cache.CFRecall, Value: float64(score.Recall), Timestamp: time.Now()},
@@ -1121,6 +1099,21 @@ func (m *Master) newCollaborativeFilteringModel(modelType string, params model.P
 	}
 }
 
+func (m *Master) uploadModel(id int64, marshal func(io.Writer) error) (err error) {
+	w, done, err := m.blobStore.Create(strconv.FormatInt(id, 10))
+	if err != nil {
+		return errors.Wrapf(err, "create model blob %d", id)
+	}
+	defer func() {
+		closeErr := w.Close()
+		if closeErr == nil {
+			<-done
+		}
+		err = errors.Wrapf(stderrors.Join(err, closeErr), "upload model %d", id)
+	}()
+	return marshal(w)
+}
+
 func (m *Master) trainClickThroughRatePrediction(parent context.Context, trainSet, testSet *ctr.Dataset) error {
 	ctx, span := m.tracer.Start(parent, "Train Click-Through Rate Prediction Model", 1)
 	defer span.End()
@@ -1134,12 +1127,17 @@ func (m *Master) trainClickThroughRatePrediction(parent context.Context, trainSe
 	} else if trainSet.Count() == 0 {
 		span.Fail(errors.New("No feedback found."))
 		return nil
-	} else if trainSet.Count() == m.clickThroughRateTrainSetSize {
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.clickThroughRateModelMutex.RLock()
+	if trainSet.Count() == m.clickThroughRateTrainSetSize {
+		m.clickThroughRateModelMutex.RUnlock()
 		log.Logger().Info("click dataset not changed")
 		return nil
 	}
-
-	m.clickThroughRateModelMutex.Lock()
 	clickThroughRateType := m.clickThroughRateMeta.Type
 	clickThroughRateParams := m.clickThroughRateMeta.Params
 	if m.clickThroughRateTarget.Score.AUC > 0 &&
@@ -1155,8 +1153,8 @@ func (m *Master) trainClickThroughRatePrediction(parent context.Context, trainSe
 			zap.Float32("Recall", m.clickThroughRateTarget.Score.Recall),
 			zap.Any("params", clickThroughRateParams))
 	}
+	m.clickThroughRateModelMutex.RUnlock()
 	clickModel := ctr.NewAFM(clickThroughRateParams)
-	m.clickThroughRateModelMutex.Unlock()
 
 	startFitTime := time.Now()
 	score := clickModel.Fit(ctx, trainSet, testSet,
@@ -1165,61 +1163,48 @@ func (m *Master) trainClickThroughRatePrediction(parent context.Context, trainSe
 			SetPatience(m.Config.Recommend.Ranker.EarlyStopping.Patience))
 	RankingFitSeconds.Set(time.Since(startFitTime).Seconds())
 
-	// update match model
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	next := meta.Model[ctr.Score]{
+		ID:     time.Now().UnixMilli(),
+		Type:   clickThroughRateType,
+		Params: clickThroughRateParams,
+		Score:  score,
+	}
+	if err := m.uploadModel(next.ID, func(w io.Writer) error {
+		return ctr.MarshalModel(w, clickModel)
+	}); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.metaStore.Put(meta.CLICK_THROUGH_RATE_MODEL, next.ToJSON()); err != nil {
+		return errors.Wrap(err, "write click-through rate model meta")
+	}
 	m.clickThroughRateModelMutex.Lock()
+	m.clickThroughRateMeta = next
 	m.clickThroughRateTrainSetSize = trainSet.Count()
-	clickThroughRateModelId := time.Now().UnixMilli()
 	m.clickThroughRateModelMutex.Unlock()
-	log.Logger().Info("fit click model complete",
-		zap.Int64("id", clickThroughRateModelId))
+
+	ModelIdVec.WithLabelValues("click_through_rate").Set(float64(next.ID))
 	RankingPrecision.Set(float64(score.Precision))
 	RankingRecall.Set(float64(score.Recall))
 	RankingAUC.Set(float64(score.AUC))
+	log.Logger().Info("published click-through rate model",
+		zap.Int64("id", next.ID),
+		zap.Float32("precision", score.Precision),
+		zap.Float32("recall", score.Recall),
+		zap.Float32("auc", score.AUC),
+		zap.Any("params", clickThroughRateParams))
 	if err := m.CacheClient.Set(ctx, cache.Time(cache.Key(cache.GlobalMeta, cache.LastFitRankingModelTime), time.Now())); err != nil {
 		log.Logger().Error("failed to write meta", zap.Error(err))
 	}
 
-	// upload model
-	w, done, err := m.blobStore.Create(strconv.FormatInt(clickThroughRateModelId, 10))
-	if err != nil {
-		log.Logger().Error("failed to create blob for click-through rate model",
-			zap.Int64("id", clickThroughRateModelId), zap.Error(err))
-		return err
-	}
-	if err = ctr.MarshalModel(w, clickModel); err != nil {
-		log.Logger().Error("failed to marshal click-through rate model",
-			zap.Int64("id", clickThroughRateModelId), zap.Error(err))
-		return err
-	}
-	if err = w.Close(); err != nil {
-		log.Logger().Error("failed to close blob for click-through rate model",
-			zap.Int64("id", clickThroughRateModelId), zap.Error(err))
-		return err
-	}
-	<-done
-
-	// update meta
-	m.clickThroughRateModelMutex.Lock()
-	m.clickThroughRateMeta.ID = clickThroughRateModelId
-	m.clickThroughRateMeta.Type = clickThroughRateType
-	m.clickThroughRateMeta.Params = clickThroughRateParams
-	m.clickThroughRateMeta.Score = score
-	m.clickThroughRateModelMutex.Unlock()
-	ModelIdVec.WithLabelValues("click_through_rate").Set(float64(clickThroughRateModelId))
-	if err = m.metaStore.Put(meta.CLICK_THROUGH_RATE_MODEL, m.clickThroughRateMeta.ToJSON()); err != nil {
-		log.Logger().Error("failed to write click-through rate model meta", zap.Error(err))
-		return err
-	} else {
-		log.Logger().Info("write click-through rate model meta",
-			zap.Int64("id", clickThroughRateModelId),
-			zap.Float32("precision", score.Precision),
-			zap.Float32("recall", score.Recall),
-			zap.Float32("auc", score.AUC),
-			zap.Any("params", clickThroughRateParams))
-	}
-
 	// update statistics
-	if err = m.CacheClient.AddTimeSeriesPoints(ctx, []cache.TimeSeriesPoint{
+	if err := m.CacheClient.AddTimeSeriesPoints(ctx, []cache.TimeSeriesPoint{
 		{Name: cache.CTRPrecision, Value: float64(score.Precision), Timestamp: time.Now()},
 		{Name: cache.CTRRecall, Value: float64(score.Recall), Timestamp: time.Now()},
 		{Name: cache.CTRAUC, Value: float64(score.AUC), Timestamp: time.Now()},
@@ -1350,12 +1335,12 @@ func (m *Master) collectGarbage(parent context.Context, dataSet *dataset.Dataset
 		}
 		return nil
 	})
+	if err != nil {
+		return errors.WithStack(err)
+	}
 	CacheDocumentsTotalVec.Reset()
 	for label, count := range documentCounts {
 		CacheDocumentsTotalVec.WithLabelValues(label).Set(float64(count))
-	}
-	if err != nil {
-		return errors.WithStack(err)
 	}
 	for collection, subsets := range legacySubsets {
 		for subset := range subsets {

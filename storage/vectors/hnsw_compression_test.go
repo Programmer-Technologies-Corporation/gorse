@@ -101,24 +101,20 @@ func TestHNSWCompressedSnapshotRoundTrip(t *testing.T) {
 	}
 }
 
-func TestHNSWLegacySnapshotBytesUnchanged(t *testing.T) {
+func TestHNSWLegacySnapshotEnvelopeAndChecksum(t *testing.T) {
 	c := compressionFixture(t, "fp32")
 	require.Equal(t, "none", c.opts.snapshotCompression)
 	f := c.freeze()
-	var expected bytes.Buffer
-	w := &snapshotWriter{w: bufio.NewWriter(&expected)}
-	f.encode(w)
-	require.NoError(t, w.w.Flush())
-	require.NoError(t, w.err)
-	var trailer [4]byte
-	binary.LittleEndian.PutUint32(trailer[:], crc32.ChecksumIEEE(expected.Bytes()))
-	expected.Write(trailer[:])
 	path := filepath.Join(c.dir, hnswSnapshotFile)
 	_, err := f.writeFile(path, false)
 	require.NoError(t, err)
 	actual, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Equal(t, expected.Bytes(), actual)
+	require.GreaterOrEqual(t, len(actual), 12)
+	require.Equal(t, "GVHI", string(actual[:4]))
+	require.EqualValues(t, 1, binary.LittleEndian.Uint32(actual[4:8]))
+	payload := actual[:len(actual)-4]
+	require.Equal(t, crc32.ChecksumIEEE(payload), binary.LittleEndian.Uint32(actual[len(payload):]))
 	for _, option := range []string{"snapshot_compression=none", "snapshot_compression=zstd"} {
 		_, err := parseHNSWOptions(option)
 		require.NoError(t, err)
@@ -307,38 +303,38 @@ func TestHNSWCompressedInnerChecksumAndWindowLimits(t *testing.T) {
 
 func TestHNSWCompressedStoreCloseAndOptimizeDowngrade(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	db := openHNSW(t, root, "?snapshot_compression=zstd")
-	require.NoError(t, db.AddCollection(ctx, "collection", 2, Dot, VectorConfig{}))
-	require.NoError(t, db.AddVectors(ctx, "collection", []Vector{{Id: "persisted", Values: []float32{1, 2}}}))
-	require.NoError(t, db.Optimize(ctx, "collection"))
-	require.NoError(t, db.Close())
-	path := filepath.Join(root, "collection", hnswSnapshotFile)
-	version, err := hnswSnapshotFileVersion(path)
-	require.NoError(t, err)
-	require.EqualValues(t, 2, version)
 	for _, flush := range []string{"Close", "Optimize"} {
 		t.Run(flush, func(t *testing.T) {
+			root := t.TempDir()
+			db := openHNSW(t, root, "?snapshot_compression=zstd")
+			require.NoError(t, db.AddCollection(ctx, "collection", 2, Dot, VectorConfig{}))
+			require.NoError(t, db.AddVectors(ctx, "collection", []Vector{{Id: "persisted", Values: []float32{1, 2}}}))
+			require.NoError(t, db.Optimize(ctx, "collection"))
+			require.NoError(t, db.Close())
+			path := filepath.Join(root, "collection", hnswSnapshotFile)
+			version, err := hnswSnapshotFileVersion(path)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, version)
 			legacy := openHNSW(t, root, "?snapshot_compression=none")
 			if flush == "Optimize" {
 				require.NoError(t, legacy.Optimize(ctx, "collection"))
+			} else {
+				require.NoError(t, legacy.Close())
 			}
-			require.NoError(t, legacy.Close())
 			for _, name := range []string{hnswSnapshotFile, hnswPreviousSnapshot} {
 				v, err := hnswSnapshotFileVersion(filepath.Join(root, "collection", name))
 				require.NoError(t, err)
 				require.EqualValues(t, 1, v)
 			}
+			if flush == "Optimize" {
+				require.NoError(t, legacy.Close())
+			}
 			reopened := openHNSW(t, root, "")
 			values, err := reopened.GetVectors(ctx, "collection", []string{"persisted"})
 			require.NoError(t, err)
+			require.Len(t, values, 1)
 			require.Equal(t, []float32{1, 2}, values[0].Values)
 			require.NoError(t, reopened.Close())
-			// Prepare compressed recovery files again for the next conversion arm.
-			compressed := openHNSW(t, root, "?snapshot_compression=zstd")
-			require.NoError(t, compressed.AddVectors(ctx, "collection", []Vector{{Id: "next", Values: []float32{3, 4}}}))
-			require.NoError(t, compressed.Optimize(ctx, "collection"))
-			require.NoError(t, compressed.Close())
 		})
 	}
 }

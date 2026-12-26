@@ -20,7 +20,7 @@ func mm(transA, transB bool, m, n, k int, a []float32, lda int, b []float32, ldb
 	if !transA && !transB {
 		for i := range m {
 			for l := range k {
-				// C_l += A_{il} * B_i
+				// C_i += A_{il} * B_l
 				MulConstAdd(b[l*ldb:(l+1)*ldb], a[i*lda+l], c[i*ldc:(i+1)*ldc])
 			}
 		}
@@ -33,7 +33,7 @@ func mm(transA, transB bool, m, n, k int, a []float32, lda int, b []float32, ldb
 	} else if transA && !transB {
 		for i := range m {
 			for l := range k {
-				// C_j += A_{ji} * B_i
+				// C_i += A_{li} * B_l
 				MulConstAdd(b[l*ldb:(l+1)*ldb], a[l*lda+i], c[i*ldc:(i+1)*ldc])
 			}
 		}

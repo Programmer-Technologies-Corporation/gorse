@@ -125,16 +125,9 @@ func ProbeMySQLIsolationVariableName(dsn string) (string, error) {
 		return "", errors.WithStack(err)
 	}
 	defer connection.Close()
-	rows, err := connection.Query("SHOW VARIABLES WHERE variable_name = 'transaction_isolation' OR variable_name = 'tx_isolation'")
-	if err != nil {
-		return "", errors.WithStack(err)
-	}
-	defer rows.Close()
 	var name, value string
-	if rows.Next() {
-		if err = rows.Scan(&name, &value); err != nil {
-			return "", errors.WithStack(err)
-		}
+	if err := connection.QueryRow("SHOW VARIABLES WHERE variable_name = 'transaction_isolation' OR variable_name = 'tx_isolation'").Scan(&name, &value); err != nil {
+		return "", errors.WithStack(err)
 	}
 	return name, nil
 }

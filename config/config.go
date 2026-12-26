@@ -19,6 +19,7 @@ import (
 	"crypto/md5"
 	_ "embed"
 	"encoding/hex"
+	"hash"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -189,8 +190,8 @@ type MasterConfig struct {
 
 // ServerConfig is the configuration for the server.
 type ServerConfig struct {
-	APIKey         string        `mapstructure:"api_key" mask:"secret"`        // default number of returned items
-	DefaultN       int           `mapstructure:"default_n" validate:"gt=0"`    // secret key for RESTful APIs (SSL required)
+	APIKey         string        `mapstructure:"api_key" mask:"secret"`        // secret key for RESTful APIs (SSL required)
+	DefaultN       int           `mapstructure:"default_n" validate:"gt=0"`    // default number of returned items
 	ClockError     time.Duration `mapstructure:"clock_error" validate:"gte=0"` // clock error in the cluster in seconds
 	AutoInsertUser bool          `mapstructure:"auto_insert_user"`             // insert new users while inserting feedback
 	AutoInsertItem bool          `mapstructure:"auto_insert_item"`             // insert new items while inserting feedback
@@ -305,11 +306,11 @@ func StringToFeedbackTypeHookFunc() mapstructure.DecodeHookFunc {
 }
 
 type DataSourceConfig struct {
-	PositiveFeedbackTypes []expression.FeedbackTypeExpression `mapstructure:"positive_feedback_types"`                // positive feedback type
-	NegativeFeedbackTypes []expression.FeedbackTypeExpression `mapstructure:"negative_feedback_types"`                // negative feedback type (highest priority)
-	ReadFeedbackTypes     []expression.FeedbackTypeExpression `mapstructure:"read_feedback_types"`                    // feedback type for read event
-	PositiveFeedbackTTL   uint                                `mapstructure:"positive_feedback_ttl" validate:"gte=0"` // time-to-live of positive feedbacks
-	ItemTTL               uint                                `mapstructure:"item_ttl" validate:"gte=0"`              // item-to-live of items
+	PositiveFeedbackTypes []expression.FeedbackTypeExpression `mapstructure:"positive_feedback_types"` // positive feedback type
+	NegativeFeedbackTypes []expression.FeedbackTypeExpression `mapstructure:"negative_feedback_types"` // negative feedback type (highest priority)
+	ReadFeedbackTypes     []expression.FeedbackTypeExpression `mapstructure:"read_feedback_types"`     // feedback type for read event
+	PositiveFeedbackTTL   uint                                `mapstructure:"positive_feedback_ttl"`   // time-to-live of positive feedbacks
+	ItemTTL               uint                                `mapstructure:"item_ttl"`                // time-to-live of items
 }
 
 type SearchConfig struct {
@@ -350,12 +351,7 @@ func (config *ItemToItemConfig) Hash(cfg *RecommendConfig) string {
 	hash.Write([]byte(config.Type))
 	hash.Write([]byte(config.Column))
 	if config.Type == "users" {
-		for _, expr := range cfg.DataSource.PositiveFeedbackTypes {
-			hash.Write([]byte(expr.String()))
-		}
-		for _, expr := range cfg.DataSource.NegativeFeedbackTypes {
-			hash.Write([]byte(expr.String()))
-		}
+		cfg.DataSource.writeFeedbackTypes(hash)
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
@@ -376,12 +372,7 @@ func (config *UserToUserConfig) Hash(cfg *RecommendConfig) string {
 	hash.Write([]byte(config.Type))
 	hash.Write([]byte(config.Column))
 	if config.Type == "items" {
-		for _, expr := range cfg.DataSource.PositiveFeedbackTypes {
-			hash.Write([]byte(expr.String()))
-		}
-		for _, expr := range cfg.DataSource.NegativeFeedbackTypes {
-			hash.Write([]byte(expr.String()))
-		}
+		cfg.DataSource.writeFeedbackTypes(hash)
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
@@ -399,14 +390,18 @@ func (config *CollaborativeConfig) FullName() string {
 	return "collaborative"
 }
 
+func (source *DataSourceConfig) writeFeedbackTypes(dst hash.Hash) {
+	for _, expr := range source.PositiveFeedbackTypes {
+		dst.Write([]byte(expr.String()))
+	}
+	for _, expr := range source.NegativeFeedbackTypes {
+		dst.Write([]byte(expr.String()))
+	}
+}
+
 func (config *CollaborativeConfig) Hash(cfg *RecommendConfig) string {
 	hash := md5.New()
-	for _, expr := range cfg.DataSource.PositiveFeedbackTypes {
-		hash.Write([]byte(expr.String()))
-	}
-	for _, expr := range cfg.DataSource.NegativeFeedbackTypes {
-		hash.Write([]byte(expr.String()))
-	}
+	cfg.DataSource.writeFeedbackTypes(hash)
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
@@ -680,14 +675,7 @@ func (config *TracingConfig) NewTracerProvider() (trace.TracerProvider, error) {
 }
 
 func (config *TracingConfig) Equal(other TracingConfig) bool {
-	if config == nil {
-		return false
-	}
-	return config.EnableTracing == other.EnableTracing &&
-		config.Exporter == other.Exporter &&
-		config.CollectorEndpoint == other.CollectorEndpoint &&
-		config.Sampler == other.Sampler &&
-		config.Ratio == other.Ratio
+	return config != nil && *config == other
 }
 
 func setDefault() {
@@ -802,7 +790,6 @@ var bindings = []configBinding{
 	{"master.n_jobs", "GORSE_MASTER_JOBS"},
 	{"master.dashboard_user_name", "GORSE_DASHBOARD_USER_NAME"},
 	{"master.dashboard_password", "GORSE_DASHBOARD_PASSWORD"},
-	{"master.dashboard_auth_server", "GORSE_DASHBOARD_AUTH_SERVER"},
 	{"master.dashboard_redacted", "GORSE_DASHBOARD_REDACTED"},
 	{"master.admin_api_key", "GORSE_ADMIN_API_KEY"},
 	{"server.api_key", "GORSE_SERVER_API_KEY"},
@@ -912,23 +899,7 @@ func (config *Config) Validate() error {
 	}
 
 	// Check recommender existence and collaborative enabled
-	availableRecommenders := mapset.NewSet[string]()
-	for _, rec := range config.Recommend.NonPersonalized {
-		availableRecommenders.Add(rec.FullName())
-	}
-	for _, rec := range config.Recommend.ItemToItem {
-		availableRecommenders.Add(rec.FullName())
-	}
-	for _, rec := range config.Recommend.UserToUser {
-		availableRecommenders.Add(rec.FullName())
-	}
-	for _, rec := range config.Recommend.External {
-		availableRecommenders.Add(rec.FullName())
-	}
-	availableRecommenders.Add("latest")
-	if config.Recommend.Collaborative.Type != "none" {
-		availableRecommenders.Add(config.Recommend.Collaborative.FullName())
-	}
+	availableRecommenders := mapset.NewSet(config.Recommend.ListRecommenders()...)
 	checkRecommenders := func(recommenders []string) error {
 		for _, recommender := range recommenders {
 			if recommender == config.Recommend.Collaborative.FullName() && config.Recommend.Collaborative.Type == "none" {

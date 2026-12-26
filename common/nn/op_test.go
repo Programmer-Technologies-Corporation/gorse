@@ -15,6 +15,7 @@
 package nn
 
 import (
+	"math/rand/v2"
 	"testing"
 
 	"github.com/chewxy/math32"
@@ -44,15 +45,51 @@ func numericalDiff(f func(*Tensor) *Tensor, x *Tensor) *Tensor {
 	return NewTensor(dx, x.shape...)
 }
 
+func gradientClose(actual, expected float32) bool {
+	return !math32.IsInf(expected, 0) && math32.Abs(actual-expected) <= atol+rtol*math32.Abs(expected)
+}
+
+func TestGradientClose(t *testing.T) {
+	assert.True(t, gradientClose(1.001, 1))
+	assert.False(t, gradientClose(1.1, 1))
+	for _, value := range []float32{math32.NaN(), math32.Inf(1), math32.Inf(-1)} {
+		assert.False(t, gradientClose(value, 1))
+		assert.False(t, gradientClose(1, value))
+		assert.False(t, gradientClose(value, value))
+	}
+}
+
 func allClose(t *testing.T, a, b *Tensor) {
+	t.Helper()
 	if !assert.Equal(t, a.shape, b.shape) {
 		return
 	}
 	for i := range a.data {
-		if math32.Abs(a.data[i]-b.data[i]) > atol+rtol*math32.Abs(b.data[i]) {
+		if !gradientClose(a.data[i], b.data[i]) {
 			t.Fatalf("a.data[%d] = %f, b.data[%d] = %f\n", i, a.data[i], i, b.data[i])
-			return
 		}
+	}
+}
+
+func TestElementwiseBroadcast(t *testing.T) {
+	x := NewTensor([]float32{1, 2, 3, 4, 5, 6}, 2, 3)
+	row := NewTensor([]float32{1, 2, 3}, 3)
+	sum := Add(NewScalar(1), x, row)
+	assert.Equal(t, []int{2, 3}, sum.shape)
+	assert.Equal(t, []float32{3, 5, 7, 6, 8, 10}, sum.data)
+	assert.Equal(t, []float32{1, 4, 9, 4, 10, 18}, Mul(row, x).data)
+	power := Pow(x, row)
+	assert.Equal(t, []float32{1, 4, 27, 4, 25, 216}, power.data)
+	power.Backward()
+	assert.InDeltaSlice(t, []float32{1, 4, 27, 1, 10, 108}, x.grad.data, 1e-5)
+
+	wrong := Zeros(2)
+	assert.PanicsWithValue(t, "shape [2] must be a suffix of [2 3]", func() { Add(wrong, x) })
+	assert.PanicsWithValue(t, "shape [2] must be a suffix of [2 3]", func() { Add(NewScalar(1), x, wrong) })
+	assert.Panics(t, func() { Mul(wrong, x) })
+	for _, op := range []func(*Tensor, *Tensor) *Tensor{Sub, Div, Pow} {
+		assert.Panics(t, func() { op(x, wrong) })
+		assert.Panics(t, func() { op(row, x) })
 	}
 }
 
@@ -386,32 +423,6 @@ func TestMatMul(t *testing.T) {
 	assert.Equal(t, []float32{10, 26, 42, 10, 26, 42}, x.grad.data)
 	assert.Equal(t, []int{3, 4}, y.grad.shape)
 	assert.Equal(t, []float32{5, 5, 5, 5, 7, 7, 7, 7, 9, 9, 9, 9}, y.grad.data)
-
-	// (3,2).T * (3,4) -> (2,4)
-	x = Rand(nil, 3, 2)
-	y = Rand(nil, 3, 4)
-	z = MatMul(x, y, true, false, 0)
-	assert.Equal(t, []int{2, 4}, z.shape)
-	z.Backward()
-	assert.Equal(t, []int{3, 2}, x.grad.shape)
-	assert.Equal(t, []int{3, 4}, y.grad.shape)
-
-	// (2,3) * (4,3).T -> (2,4)
-	x = Rand(nil, 2, 3)
-	y = Rand(nil, 4, 3)
-	z = MatMul(x, y, false, true, 0)
-	assert.Equal(t, []int{2, 4}, z.shape)
-	z.Backward()
-	assert.Equal(t, []int{2, 3}, x.grad.shape)
-	assert.Equal(t, []int{4, 3}, y.grad.shape)
-
-	// (3,2).T * (4,3).T -> (2,4)
-	x = Rand(nil, 3, 2)
-	y = Rand(nil, 4, 3)
-	z = MatMul(x, y, true, true, 0)
-	assert.Equal(t, []int{2, 4}, z.shape)
-	z.Backward()
-	assert.Equal(t, []int{3, 2}, x.grad.shape)
 }
 
 func TestBMM(t *testing.T) {
@@ -440,30 +451,36 @@ func TestBMM(t *testing.T) {
 		5, 5, 5, 5, 7, 7, 7, 7, 9, 9, 9, 9,
 		5, 5, 5, 5, 7, 7, 7, 7, 9, 9, 9, 9,
 	}, y.grad.data)
+}
 
-	// (2,3,2).T * (2,3,4) -> (2,2,4)
-	x = Rand(nil, 2, 3, 2)
-	y = Rand(nil, 2, 3, 4)
-	z = BMM(x, y, true, false, 0)
-	assert.Equal(t, []int{2, 2, 4}, z.shape)
-	z.Backward()
-	assert.Equal(t, []int{2, 3, 2}, x.grad.shape)
-
-	// (2,2,3) * (2,4,3).T -> (2,2,4)
-	x = Rand(nil, 2, 2, 3)
-	y = Rand(nil, 2, 4, 3)
-	z = BMM(x, y, false, true, 0)
-	assert.Equal(t, []int{2, 2, 4}, z.shape)
-	z.Backward()
-	assert.Equal(t, []int{2, 2, 3}, x.grad.shape)
-
-	// (2,3,2).T * (2,43).T -> (2,2,4)
-	x = Rand(nil, 2, 3, 2)
-	y = Rand(nil, 2, 4, 3)
-	z = BMM(x, y, true, true, 0)
-	assert.Equal(t, []int{2, 2, 4}, z.shape)
-	z.Backward()
-	assert.Equal(t, []int{2, 3, 2}, x.grad.shape)
+func TestTransposedGradients(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for _, tc := range []struct {
+		name   string
+		x, y   []int
+		tx, ty bool
+	}{
+		{"left", []int{3, 2}, []int{3, 4}, true, false},
+		{"right", []int{2, 3}, []int{4, 3}, false, true},
+		{"both", []int{3, 2}, []int{4, 3}, true, true},
+	} {
+		for _, batch := range []bool{false, true} {
+			name, mul := "MatMul", MatMul
+			var prefix []int
+			if batch {
+				name, mul, prefix = "BMM", BMM, []int{2}
+			}
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				x := Rand(rng, append(prefix, tc.x...)...)
+				y := Rand(rng, append(prefix, tc.y...)...)
+				z := mul(x, y, tc.tx, tc.ty, 0)
+				assert.Equal(t, append(prefix, 2, 4), z.shape)
+				z.Backward()
+				allClose(t, x.grad, numericalDiff(func(a *Tensor) *Tensor { return mul(a, y, tc.tx, tc.ty, 0) }, x))
+				allClose(t, y.grad, numericalDiff(func(b *Tensor) *Tensor { return mul(x, b, tc.tx, tc.ty, 0) }, y))
+			})
+		}
+	}
 }
 
 func TestBroadcast(t *testing.T) {
@@ -524,7 +541,7 @@ func TestReLu(t *testing.T) {
 	assert.Equal(t, []float32{0, 0, 1, 2, 3, 4}, y.data)
 
 	// Test gradient
-	x = Rand(nil, 2, 3)
+	x = NewTensor([]float32{-1, -2, -3, 1, 2, 3}, 2, 3)
 	y = ReLu(x)
 	y.Backward()
 	dx := numericalDiff(ReLu, x)
@@ -538,9 +555,11 @@ func TestSoftmax(t *testing.T) {
 	assert.Equal(t, []int{1, 3}, y.shape)
 	assert.InDeltaSlice(t, []float32{0.8360188027814407, 0.11314284146556013, 0.05083835575299916}, y.data, 1e-6)
 
-	// Test gradient
-	y.Backward()
-	dx := numericalDiff(func(x *Tensor) *Tensor { return Softmax(x, 1) }, x)
+	// Summing the probabilities alone would give a constant objective.
+	weights := NewTensor([]float32{1, -2, 3}, 1, 3)
+	Mul(y, weights).Backward()
+	dx := numericalDiff(func(x *Tensor) *Tensor { return Mul(Softmax(x, 1), weights) }, x)
+	assert.Greater(t, math32.Abs(dx.data[0]), float32(0.1))
 	allClose(t, x.grad, dx)
 }
 
@@ -548,6 +567,7 @@ func TestFlatten(t *testing.T) {
 	// (2,3) -> (6)
 	x := NewTensor([]float32{1, 2, 3, 4, 5, 6}, 2, 3)
 	y := Flatten(x)
+	assert.Equal(t, []int{6}, y.shape)
 	assert.Equal(t, []float32{1, 2, 3, 4, 5, 6}, y.data)
 
 	// Test gradient
@@ -559,6 +579,7 @@ func TestReshape(t *testing.T) {
 	// (2,3) -> (3,2)
 	x := NewTensor([]float32{1, 2, 3, 4, 5, 6}, 2, 3)
 	y := Reshape(x, 3, 2)
+	assert.Equal(t, []int{3, 2}, y.shape)
 	assert.Equal(t, []float32{1, 2, 3, 4, 5, 6}, y.data)
 
 	// Test gradient
@@ -662,71 +683,34 @@ func TestGoldsteinPrice(t *testing.T) {
 	// (1 + (x + y + 1)^2 * (19 - 14x + 3x^2 - 14y + 6xy + 3y^2)) * (30 + (2x - 3y)^2 * (18 - 32x + 12x^2 + 48y - 36xy + 27y^2))
 	x := NewScalar(1)
 	y := NewScalar(1)
-	z := Mul(
-		Add(NewScalar(1), Mul(
-			Pow(Add(x, y, NewScalar(1)), NewScalar(2)), // (x + y + 1)^2
-			Add(
-				NewScalar(19),                              // 19
-				Mul(NewScalar(-14), x),                     // -14x
-				Mul(NewScalar(3), Pow(x, NewScalar(2))),    // 3x^2
-				Mul(NewScalar(-14), y),                     // -14y
-				Mul(NewScalar(6), Mul(x, y)),               // 6xy
-				Mul(NewScalar(3), Pow(y, NewScalar(2)))))), // 3y^2
-		Add(NewScalar(30), Mul(
-			Pow(Sub(Mul(NewScalar(2), x), Mul(NewScalar(3), y)), NewScalar(2)), // (2x - 3y)^2
-			Add(
-				NewScalar(18),                               // 18
-				Mul(NewScalar(-32), x),                      // -32x
-				Mul(NewScalar(12), Pow(x, NewScalar(2))),    // 12x^2
-				Mul(NewScalar(48), y),                       // 48y
-				Mul(NewScalar(-36), Mul(x, y)),              // -36xy
-				Mul(NewScalar(27), Pow(y, NewScalar(2))))))) // 27y^2
+	goldsteinPrice := func(x, y *Tensor) *Tensor {
+		return Mul(
+			Add(NewScalar(1), Mul(
+				Pow(Add(x, y, NewScalar(1)), NewScalar(2)), // (x + y + 1)^2
+				Add(
+					NewScalar(19),                              // 19
+					Mul(NewScalar(-14), x),                     // -14x
+					Mul(NewScalar(3), Pow(x, NewScalar(2))),    // 3x^2
+					Mul(NewScalar(-14), y),                     // -14y
+					Mul(NewScalar(6), Mul(x, y)),               // 6xy
+					Mul(NewScalar(3), Pow(y, NewScalar(2)))))), // 3y^2
+			Add(NewScalar(30), Mul(
+				Pow(Sub(Mul(NewScalar(2), x), Mul(NewScalar(3), y)), NewScalar(2)), // (2x - 3y)^2
+				Add(
+					NewScalar(18),                               // 18
+					Mul(NewScalar(-32), x),                      // -32x
+					Mul(NewScalar(12), Pow(x, NewScalar(2))),    // 12x^2
+					Mul(NewScalar(48), y),                       // 48y
+					Mul(NewScalar(-36), Mul(x, y)),              // -36xy
+					Mul(NewScalar(27), Pow(y, NewScalar(2))))))) // 27y^2
+	}
+	z := goldsteinPrice(x, y)
 	assert.InDeltaSlice(t, []float32{1876}, z.data, 1e-6)
 
 	// Test gradient
 	z.Backward()
-	dx := numericalDiff(func(x *Tensor) *Tensor {
-		return Mul(
-			Add(NewScalar(1), Mul(
-				Pow(Add(x, y, NewScalar(1)), NewScalar(2)), // (x + y + 1)^2
-				Add(
-					NewScalar(19),                              // 19
-					Mul(NewScalar(-14), x),                     // -14x
-					Mul(NewScalar(3), Pow(x, NewScalar(2))),    // 3x^2
-					Mul(NewScalar(-14), y),                     // -14y
-					Mul(NewScalar(6), Mul(x, y)),               // 6xy
-					Mul(NewScalar(3), Pow(y, NewScalar(2)))))), // 3y^2
-			Add(NewScalar(30), Mul(
-				Pow(Sub(Mul(NewScalar(2), x), Mul(NewScalar(3), y)), NewScalar(2)), // (2x - 3y)^2
-				Add(
-					NewScalar(18),                               // 18
-					Mul(NewScalar(-32), x),                      // -32x
-					Mul(NewScalar(12), Pow(x, NewScalar(2))),    // 12x^2
-					Mul(NewScalar(48), y),                       // 48y
-					Mul(NewScalar(-36), Mul(x, y)),              // -36xy
-					Mul(NewScalar(27), Pow(y, NewScalar(2))))))) // 27y^2
-	}, x)
-	dy := numericalDiff(func(y *Tensor) *Tensor {
-		return Mul(
-			Add(NewScalar(1), Mul(
-				Pow(Add(x, y, NewScalar(1)), NewScalar(2)), // (x + y + 1)^2
-				Add(
-					NewScalar(19),                              // 19
-					Mul(NewScalar(-14), x),                     // -14x
-					Mul(NewScalar(3), Pow(x, NewScalar(2))),    // 3x^2
-					Mul(NewScalar(-14), y),                     // -14y
-					Mul(NewScalar(6), Mul(x, y)),               // 6xy
-					Mul(NewScalar(3), Pow(y, NewScalar(2)))))), // 3y^2
-			Add(NewScalar(30), Mul(
-				Pow(Sub(Mul(NewScalar(2), x), Mul(NewScalar(3), y)), NewScalar(2)), // (2x - 3y)^2
-				Add(
-					NewScalar(18),                               // 18
-					Mul(NewScalar(-32), x),                      // -32x
-					Mul(NewScalar(12), Pow(x, NewScalar(2))),    // 12x^2
-					Mul(NewScalar(48), y),                       // 48y
-					Mul(NewScalar(-36), Mul(x, y)),              // -36xy
-					Mul(NewScalar(27), Pow(y, NewScalar(2))))))) // 27y^2
-	}, y)
+	dx := numericalDiff(func(v *Tensor) *Tensor { return goldsteinPrice(v, y) }, x)
+	dy := numericalDiff(func(v *Tensor) *Tensor { return goldsteinPrice(x, v) }, y)
 	allClose(t, x.grad, dx)
 	allClose(t, y.grad, dy)
 }

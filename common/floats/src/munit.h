@@ -25,6 +25,7 @@
 #if !defined(MUNIT_H)
 #define MUNIT_H
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
 
@@ -298,7 +299,7 @@ void munit_errorf_ex(const char* filename, int line, const char* format, ...);
     const double munit_tmp_diff_ = ((munit_tmp_a_ - munit_tmp_b_) < 0) ? \
       -(munit_tmp_a_ - munit_tmp_b_) : \
       (munit_tmp_a_ - munit_tmp_b_); \
-    if (MUNIT_UNLIKELY(munit_tmp_diff_ > 1e-##precision)) { \
+    if (MUNIT_UNLIKELY(!(munit_tmp_diff_ <= 1e-##precision))) { \
       munit_errorf("assertion failed: %s == %s (%0." #precision "g == %0." #precision "g)", \
 		   #a, #b, munit_tmp_a_, munit_tmp_b_); \
     } \
@@ -313,7 +314,7 @@ void munit_errorf_ex(const char* filename, int line, const char* format, ...);
     const float munit_tmp_diff_ = ((munit_tmp_a_ - munit_tmp_b_) < 0) ? \
       -(munit_tmp_a_ - munit_tmp_b_) : \
       (munit_tmp_a_ - munit_tmp_b_); \
-    if (MUNIT_UNLIKELY(munit_tmp_diff_ > 1e-##precision)) { \
+    if (MUNIT_UNLIKELY(!(munit_tmp_diff_ <= 1e-##precision))) { \
       munit_errorf("assertion failed: %s == %s (%0." #precision "g == %0." #precision "g)", \
 		   #a, #b, munit_tmp_a_, munit_tmp_b_); \
     } \
@@ -351,14 +352,12 @@ void munit_errorf_ex(const char* filename, int line, const char* format, ...);
     const float* munit_tmp_a_ = (const float*) (a); \
     const float* munit_tmp_b_ = (const float*) (b); \
     const size_t munit_tmp_size_ = (size); \
-    if (MUNIT_UNLIKELY(memcmp(munit_tmp_a_, munit_tmp_b_, munit_tmp_size_ * sizeof(float))) != 0) { \
-      size_t munit_tmp_pos_; \
-      for (munit_tmp_pos_ = 0 ; munit_tmp_pos_ < munit_tmp_size_ ; munit_tmp_pos_++) { \
-        if (abs(munit_tmp_a_[munit_tmp_pos_] - munit_tmp_b_[munit_tmp_pos_]) > 1e-6) { \
-          munit_errorf("assertion failed: floats %s == %s (%f == %f), at offset %" MUNIT_SIZE_MODIFIER "u", \
-                       #a, #b, munit_tmp_a_[munit_tmp_pos_], munit_tmp_b_[munit_tmp_pos_], munit_tmp_pos_); \
-          break; \
-        } \
+    for (size_t munit_tmp_pos_ = 0; munit_tmp_pos_ < munit_tmp_size_; munit_tmp_pos_++) { \
+      const float diff = fabsf(munit_tmp_a_[munit_tmp_pos_] - munit_tmp_b_[munit_tmp_pos_]); \
+      if (MUNIT_UNLIKELY(!(diff <= 1e-6f))) { \
+        munit_errorf("assertion failed: floats %s == %s (%g == %g), at offset %" MUNIT_SIZE_MODIFIER "u", \
+                     #a, #b, munit_tmp_a_[munit_tmp_pos_], munit_tmp_b_[munit_tmp_pos_], munit_tmp_pos_); \
+        break; \
       } \
     } \
     MUNIT_PUSH_DISABLE_MSVC_C4127_ \

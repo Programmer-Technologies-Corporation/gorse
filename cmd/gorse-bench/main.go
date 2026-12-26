@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -30,6 +31,7 @@ import (
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/parallel"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/dataset"
 	"github.com/gorse-io/gorse/logics"
 	"github.com/gorse-io/gorse/master"
 	"github.com/gorse-io/gorse/model/ctr"
@@ -37,7 +39,7 @@ import (
 	"github.com/olekukonko/tablewriter"
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
-	"go.uber.org/atomic"
+
 	"go.uber.org/zap"
 )
 
@@ -49,42 +51,46 @@ var rootCmd = &cobra.Command{
 	},
 }
 
+func openBenchmarkMaster(cmd *cobra.Command) *master.Master {
+	configPath, _ := cmd.Flags().GetString("config")
+	cfg, err := config.LoadConfig(configPath)
+	if err != nil {
+		log.Logger().Fatal("failed to load config", zap.Error(err))
+	}
+	m := master.NewMaster(cfg, os.TempDir(), false, configPath)
+	m.DataClient, err = data.Open(cfg.Database.DataStore, cfg.Database.DataTablePrefix,
+		cfg.Database.StorageOptions(cfg.Database.DataStore)...)
+	if err != nil {
+		log.Logger().Fatal("failed to open data client", zap.Error(err))
+	}
+	return m
+}
+
+func loadBenchmarkData(ctx context.Context, m *master.Master, reader data.Database) (*ctr.Dataset, *dataset.Dataset, error) {
+	source := &m.Config.Recommend.DataSource
+	evaluator := master.NewOnlineEvaluator(source.PositiveFeedbackTypes, source.ReadFeedbackTypes)
+	return m.LoadDataFromDatabase(ctx, reader, source.PositiveFeedbackTypes,
+		source.NegativeFeedbackTypes, source.ReadFeedbackTypes, source.ItemTTL,
+		source.PositiveFeedbackTTL, evaluator, nil)
+}
+
 var benchRerankerCmd = &cobra.Command{
 	Use:   "reranker",
 	Short: "Benchmark reranker models for ranking",
-	Run: func(cmd *cobra.Command, args []string) {
-		// Load configuration
-		configPath, _ := cmd.Flags().GetString("config")
-		cfg, err := config.LoadConfig(configPath)
-		if err != nil {
-			log.Logger().Fatal("failed to load config", zap.Error(err))
+	RunE: func(cmd *cobra.Command, args []string) error {
+		jobs, _ := cmd.Flags().GetInt("jobs")
+		if jobs < 1 {
+			return errors.New("jobs must be positive")
 		}
-
-		// Load dataset
-		m := master.NewMaster(cfg, os.TempDir(), false, configPath)
-		m.DataClient, err = data.Open(cfg.Database.DataStore, cfg.Database.DataTablePrefix,
-			cfg.Database.StorageOptions(cfg.Database.DataStore)...)
-		if err != nil {
-			log.Logger().Fatal("failed to open data client", zap.Error(err))
-		}
+		m := openBenchmarkMaster(cmd)
 		defer m.DataClient.Close()
-		evaluator := master.NewOnlineEvaluator(
-			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
-			m.Config.Recommend.DataSource.ReadFeedbackTypes)
-		dataset, cfDataset, err := m.LoadDataFromDatabase(cmd.Context(), m.DataClient,
-			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
-			m.Config.Recommend.DataSource.NegativeFeedbackTypes,
-			m.Config.Recommend.DataSource.ReadFeedbackTypes,
-			m.Config.Recommend.DataSource.ItemTTL,
-			m.Config.Recommend.DataSource.PositiveFeedbackTTL,
-			evaluator,
-			nil)
+		cfg := m.Config
+		dataset, cfDataset, err := loadBenchmarkData(cmd.Context(), m, m.DataClient)
 		if err != nil {
 			log.Logger().Fatal("failed to load dataset", zap.Error(err))
 		}
 
 		// Split dataset
-		var scores sync.Map
 		train, test := dataset.SplitByUserTime(0.2)
 
 		table := tablewriter.NewWriter(os.Stdout)
@@ -97,29 +103,87 @@ var benchRerankerCmd = &cobra.Command{
 		lo.Must0(table.Render())
 
 		exportUserAUC, _ := cmd.Flags().GetBool("user-auc")
-		go EvaluateAFM(cfg, train, test, exportUserAUC, &scores)
-		EvaluateReranker(cfg, train, test, cfDataset.GetItems(), exportUserAUC, &scores)
-		data := [][]string{{"Ranker", "GAUC"}}
-		scores.Range(func(key, value any) bool {
-			data = append(data, []string{
-				key.(string),
-				strconv.FormatFloat(value.(float64), 'f', 4, 32),
-			})
-			return true
-		})
+		afm, reranker, err := compareRankers(
+			func() (float64, error) { return EvaluateAFM(cfg, train, test, jobs, exportUserAUC) },
+			func() (float64, error) {
+				return EvaluateReranker(cfg, train, test, cfDataset.GetItems(), jobs, exportUserAUC)
+			},
+		)
+		if err != nil {
+			return err
+		}
 		table = tablewriter.NewWriter(os.Stdout)
-		table.Header(data[0])
-		lo.Must0(table.Bulk(data[1:]))
-		lo.Must0(table.Render())
+		table.Header([]string{"Ranker", "GAUC"})
+		lo.Must0(table.Bulk([][]string{
+			{"AFM", strconv.FormatFloat(afm, 'f', 4, 32)},
+			{cfg.Recommend.Ranker.RerankerAPI.Model, strconv.FormatFloat(reranker, 'f', 4, 32)},
+		}))
+		return table.Render()
 	},
 }
 
-func EvaluateAFM(cfg *config.Config, train, test *ctr.Dataset, exportUserAUC bool, scores *sync.Map) {
+func compareRankers(afm, reranker func() (float64, error)) (float64, float64, error) {
+	var afmScore float64
+	var afmErr error
+	done := make(chan struct{})
+	go func() { defer close(done); afmScore, afmErr = afm() }()
+	rerankerScore, rerankerErr := reranker()
+	<-done
+	return afmScore, rerankerScore, errors.Join(afmErr, rerankerErr)
+}
+
+type gauc struct {
+	mu     sync.Mutex
+	sum    float64
+	count  int
+	file   *os.File
+	writer *csv.Writer
+	err    error
+}
+
+func newGAUC(name string, export bool) (*gauc, error) {
+	g := &gauc{}
+	if export {
+		file, err := os.Create(name + ".csv")
+		if err != nil {
+			return nil, err
+		}
+		g.file = file
+		g.writer = csv.NewWriter(file)
+		g.err = g.writer.Write([]string{"Feedback", "Candidates", "AUC"})
+	}
+	return g, nil
+}
+
+func (g *gauc) add(feedback, candidates int, auc float32) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sum += float64(auc) * float64(candidates)
+	g.count += candidates
+	if g.writer != nil && g.err == nil {
+		g.err = g.writer.Write([]string{strconv.Itoa(feedback), strconv.Itoa(candidates), fmt.Sprintf("%.4f", auc)})
+	}
+}
+
+func (g *gauc) finish() (float64, error) {
+	if g.writer != nil {
+		g.writer.Flush()
+		if err := errors.Join(g.err, g.writer.Error(), g.file.Close()); err != nil {
+			return 0, err
+		}
+	}
+	if g.count == 0 {
+		return 0, errors.New("cannot calculate GAUC: no users with usable rankings")
+	}
+	return g.sum / float64(g.count), nil
+}
+
+func EvaluateAFM(cfg *config.Config, train, test *ctr.Dataset, jobs int, exportUserAUC bool) (float64, error) {
 	ml := ctr.NewAFM(nil)
 	ml.Fit(context.Background(), train, test,
 		ctr.NewFitConfig().
 			SetVerbose(10).
-			SetJobs(runtime.NumCPU()).
+			SetJobs(jobs).
 			SetPatience(10))
 
 	feedbackCount := make(map[int32]int)
@@ -146,29 +210,15 @@ func EvaluateAFM(cfg *config.Config, train, test *ctr.Dataset, exportUserAUC boo
 			negatives[userIndex] = append(negatives[userIndex], i)
 		}
 	}
-	predictions := ml.BatchInternalPredict(features, embeddings, runtime.NumCPU())
+	predictions := ml.BatchInternalPredict(features, embeddings, jobs)
 
-	var csvFile *os.File
-	var csvWriter *csv.Writer
-	if exportUserAUC {
-		var err error
-		csvFile, err = os.Create("AFM.csv")
-		if err != nil {
-			log.Logger().Error("failed to create AFM.csv", zap.Error(err))
-			exportUserAUC = false
-		} else {
-			defer csvFile.Close()
-			csvWriter = csv.NewWriter(csvFile)
-			defer csvWriter.Flush()
-			_ = csvWriter.Write([]string{"Feedback", "Candidates", "AUC"})
-		}
+	score, err := newGAUC("AFM", exportUserAUC)
+	if err != nil {
+		return 0, err
 	}
-
-	var sum float32
-	var count float32
 	for userIndex, posIndices := range positives {
 		negIndices := negatives[userIndex]
-		if len(posIndices) == 0 || len(negIndices) == 0 || feedbackCount[userIndex] == 0 || feedbackCount[userIndex] > cfg.Recommend.ContextSize {
+		if len(negIndices) == 0 || feedbackCount[userIndex] == 0 || feedbackCount[userIndex] > cfg.Recommend.ContextSize {
 			continue
 		}
 		var posPredictions, negPredictions []float32
@@ -179,33 +229,19 @@ func EvaluateAFM(cfg *config.Config, train, test *ctr.Dataset, exportUserAUC boo
 			negPredictions = append(negPredictions, predictions[negIndex])
 		}
 		userAUC := ctr.AUC(posPredictions, negPredictions)
-		if exportUserAUC {
-			_ = csvWriter.Write([]string{
-				strconv.Itoa(feedbackCount[userIndex]),
-				strconv.Itoa(len(posIndices) + len(negIndices)),
-				fmt.Sprintf("%.4f", userAUC),
-			})
-		}
-		userCount := float32(len(posIndices) + len(negIndices))
-		sum += userAUC * userCount
-		count += userCount
+		score.add(feedbackCount[userIndex], len(posIndices)+len(negIndices), userAUC)
 	}
-
-	var score float64
-	if count > 0 {
-		score = float64(sum / count)
-	}
-	scores.Store("AFM", score)
+	return score.finish()
 }
 
-func EvaluateReranker(cfg *config.Config, train, test *ctr.Dataset, items []data.Item, exportUserAUC bool, scores *sync.Map) {
+func EvaluateReranker(cfg *config.Config, train, test *ctr.Dataset, items []data.Item, jobs int, exportUserAUC bool) (float64, error) {
 	chat, err := logics.NewChatReranker(
 		cfg.Recommend.Ranker.RerankerAPI,
 		cfg.Recommend.Ranker.QueryTemplate,
 		cfg.Recommend.Ranker.DocumentTemplate,
 	)
 	if err != nil {
-		log.Logger().Fatal("failed to create chat ranker", zap.Error(err))
+		return 0, fmt.Errorf("failed to create chat ranker: %w", err)
 	}
 
 	feedbacks := make(map[int32][]*logics.FeedbackItem)
@@ -234,29 +270,14 @@ func EvaluateReranker(cfg *config.Config, train, test *ctr.Dataset, items []data
 		}
 	}
 
-	var csvFile *os.File
-	var csvWriter *csv.Writer
-	var csvMu sync.Mutex
-	if exportUserAUC {
-		var err error
-		csvFile, err = os.Create(fmt.Sprintf("%s.csv", cfg.Recommend.Ranker.RerankerAPI.Model))
-		if err != nil {
-			log.Logger().Error("failed to create reranker csv", zap.Error(err))
-			exportUserAUC = false
-		} else {
-			defer csvFile.Close()
-			csvWriter = csv.NewWriter(csvFile)
-			defer csvWriter.Flush()
-			_ = csvWriter.Write([]string{"Feedback", "Candidates", "AUC"})
-		}
+	score, err := newGAUC(cfg.Recommend.Ranker.RerankerAPI.Model, exportUserAUC)
+	if err != nil {
+		return 0, err
 	}
-
-	var sum atomic.Float32
-	var count atomic.Float32
-	lo.Must0(parallel.ForEach(context.Background(), slices.Collect(maps.Keys(positives)), runtime.NumCPU(), func(_ int, userIndex int32) {
+	err = parallel.ForEach(context.Background(), slices.Collect(maps.Keys(positives)), jobs, func(_ int, userIndex int32) {
 		posIndices := positives[userIndex]
 		negIndices := negatives[userIndex]
-		if len(posIndices) == 0 || len(negIndices) == 0 {
+		if len(negIndices) == 0 {
 			return
 		}
 		candidates := make([]*data.Item, 0, len(posIndices)+len(negIndices))
@@ -289,26 +310,13 @@ func EvaluateReranker(cfg *config.Config, train, test *ctr.Dataset, items []data
 				negPredictions = append(negPredictions, float32(item.Score))
 			}
 		}
-		userAUC := ctr.AUC(posPredictions, negPredictions)
-		if exportUserAUC {
-			csvMu.Lock()
-			_ = csvWriter.Write([]string{
-				strconv.Itoa(len(feedback)),
-				strconv.Itoa(len(posIndices) + len(negIndices)),
-				fmt.Sprintf("%.4f", userAUC),
-			})
-			csvMu.Unlock()
+		if len(posPredictions) == 0 || len(negPredictions) == 0 {
+			return
 		}
-		userCount := float32(len(posIndices) + len(negIndices))
-		sum.Add(userAUC * userCount)
-		count.Add(userCount)
-	}))
-
-	var score float64
-	if count.Load() > 0 {
-		score = float64(sum.Load() / count.Load())
-	}
-	scores.Store(cfg.Recommend.Ranker.RerankerAPI.Model, score)
+		score.add(len(feedback), len(posIndices)+len(negIndices), ctr.AUC(posPredictions, negPredictions))
+	})
+	value, finishErr := score.finish()
+	return value, errors.Join(err, finishErr)
 }
 
 var benchEmbeddingCmd = &cobra.Command{
@@ -316,12 +324,6 @@ var benchEmbeddingCmd = &cobra.Command{
 	Short: "Compare Euclidean weights and cosine on the same item embeddings and samples",
 	Long:  "Compare Euclidean weights and cosine against up to 99 sampled negatives per user. Each candidate is scored against every history item, without serving-time neighbor cutoffs or reranking.",
 	Run: func(cmd *cobra.Command, args []string) {
-		// Load configuration
-		configPath, _ := cmd.Flags().GetString("config")
-		cfg, err := config.LoadConfig(configPath)
-		if err != nil {
-			log.Logger().Fatal("failed to load config", zap.Error(err))
-		}
 		shots, _ := cmd.Flags().GetInt("shots")
 		embeddingColumn, _ := cmd.Flags().GetString("embedding-column")
 		textColumn, _ := cmd.Flags().GetString("text-column")
@@ -331,17 +333,10 @@ var benchEmbeddingCmd = &cobra.Command{
 			log.Logger().Fatal("invalid embedding arguments", zap.Error(err))
 		}
 
-		// Load dataset
-		m := master.NewMaster(cfg, os.TempDir(), false, configPath)
-		m.DataClient, err = data.Open(cfg.Database.DataStore, cfg.Database.DataTablePrefix,
-			cfg.Database.StorageOptions(cfg.Database.DataStore)...)
-		if err != nil {
-			log.Logger().Fatal("failed to open data client", zap.Error(err))
-		}
+		m := openBenchmarkMaster(cmd)
 		defer m.DataClient.Close()
-		evaluator := master.NewOnlineEvaluator(
-			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
-			m.Config.Recommend.DataSource.ReadFeedbackTypes)
+		cfg := m.Config
+		var err error
 		reader := m.DataClient
 		var source *textSource
 		if textColumn != "" {
@@ -351,14 +346,7 @@ var benchEmbeddingCmd = &cobra.Command{
 			}
 			reader = source
 		}
-		_, dataset, err := m.LoadDataFromDatabase(cmd.Context(), reader,
-			m.Config.Recommend.DataSource.PositiveFeedbackTypes,
-			m.Config.Recommend.DataSource.NegativeFeedbackTypes,
-			m.Config.Recommend.DataSource.ReadFeedbackTypes,
-			m.Config.Recommend.DataSource.ItemTTL,
-			m.Config.Recommend.DataSource.PositiveFeedbackTTL,
-			evaluator,
-			nil)
+		_, dataset, err := loadBenchmarkData(cmd.Context(), m, reader)
 		if err != nil {
 			log.Logger().Fatal("failed to load dataset", zap.Error(err))
 		}

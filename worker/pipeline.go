@@ -43,9 +43,6 @@ import (
 // compressLabelsEmbeddings recursively processes Labels and compresses embedding vectors to FP16.
 // This saves memory when storing items in ItemCache.
 func compressLabelsEmbeddings(pool *strutil.GoPool, labels any) any {
-	if labels == nil {
-		return nil
-	}
 	switch typed := labels.(type) {
 	case map[string]any:
 		result := make(map[string]any, len(typed))
@@ -68,8 +65,6 @@ func compressLabelsEmbeddings(pool *strutil.GoPool, labels any) any {
 		return floats.FromFloat32(typed)
 	case []float64:
 		return floats.FromFloat32(lo.Map(typed, func(f float64, _ int) float32 { return float32(f) }))
-	case []uint16:
-		return typed // Already FP16
 	case string:
 		return pool.Align(typed)
 	default:
@@ -169,23 +164,14 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 
 	// recommendation
 	startTime := time.Now()
-	var (
-		updateUserCount               atomic.Float64
-		collaborativeRecommendSeconds atomic.Float64
-		userBasedRecommendSeconds     atomic.Float64
-		itemBasedRecommendSeconds     atomic.Float64
-		latestRecommendSeconds        atomic.Float64
-		popularRecommendSeconds       atomic.Float64
-	)
+	var updateUserCount atomic.Float64
 
-	defer MemoryInuseBytesVec.WithLabelValues("user_feedback_cache").Set(0)
 	if err := parallel.Detachable(ctx, len(users), p.Jobs, p.Config.OpenAI.ChatCompletionRPM, func(pCtx *parallel.Context, jobId int) {
 		defer completed.Inc()
 		user := users[jobId]
 		userId := user.UserId
-		defer recoverUserJob(userId)
 		outcome := "failed"
-		defer func() { RecommendOutcomesTotal.WithLabelValues(outcome).Inc() }()
+		defer finishUserJob(userId, &outcome)
 		// skip inactive users before max recommend period
 		if !p.checkUserActiveTime(ctx, userId) || !p.checkRecommendCacheOutOfDate(ctx, userId) {
 			outcome = "skipped_up_to_date"
@@ -258,7 +244,8 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 
 		// Insert replacement items into the candidate set before ranking so all rankers (including LLM) can order them.
 		var replacementPositiveItems, replacementNegativeItems mapset.Set[string]
-		if p.Config.Recommend.Replacement.EnableReplacement && p.Config.Recommend.Ranker.Type != "none" {
+		replaceHistory := p.Config.Recommend.Replacement.EnableReplacement && p.Config.Recommend.Ranker.Type != "none"
+		if replaceHistory {
 			candidates, replacementPositiveItems, replacementNegativeItems, err = p.addReplacementCandidates(
 				ctx, candidates, candidateSet, recommender.UserFeedback(), itemCache, recommendTime,
 			)
@@ -302,7 +289,7 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 		}
 
 		// Apply replacement decay after ranking so weights don't bypass the ranker ordering.
-		if p.Config.Recommend.Replacement.EnableReplacement && p.Config.Recommend.Ranker.Type != "none" {
+		if replaceHistory {
 			results = p.applyReplacementDecay(results, replacementPositiveItems, replacementNegativeItems)
 		}
 
@@ -325,7 +312,8 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 			cache.Time(cache.Key(cache.RecommendUpdateTime, userId), recommendTime),
 			cache.String(cache.Key(cache.RecommendDigest, userId), digest),
 		); err != nil {
-			log.Logger().Error("failed to cache recommendation time", zap.Error(err))
+			log.Logger().Error("failed to cache recommendation metadata", zap.Error(err))
+			return
 		}
 		outcome = "updated"
 	}); err != nil {
@@ -338,11 +326,6 @@ func (p *Pipeline) Recommend(ctx context.Context, users []data.User, progress fu
 		zap.String("used_time", time.Since(startTime).String()))
 	UpdateUserRecommendTotal.Set(updateUserCount.Load())
 	OfflineRecommendTotalSeconds.Set(time.Since(startRecommendTime).Seconds())
-	OfflineRecommendStepSecondsVec.WithLabelValues("collaborative_recommend").Set(collaborativeRecommendSeconds.Load())
-	OfflineRecommendStepSecondsVec.WithLabelValues("item_based_recommend").Set(itemBasedRecommendSeconds.Load())
-	OfflineRecommendStepSecondsVec.WithLabelValues("user_based_recommend").Set(userBasedRecommendSeconds.Load())
-	OfflineRecommendStepSecondsVec.WithLabelValues("latest_recommend").Set(latestRecommendSeconds.Load())
-	OfflineRecommendStepSecondsVec.WithLabelValues("popular_recommend").Set(popularRecommendSeconds.Load())
 }
 
 // checkUserActiveTime checks if a user is active based on their last modification time.
@@ -419,7 +402,7 @@ func (p *Pipeline) checkRecommendCacheOutOfDate(ctx context.Context, userId stri
 		return true
 	}
 
-	// 5. If active time > recommend time, not stale.
+	// 5. Activity at or after the last recommendation requires a refresh.
 	if activeTime.Before(recommendTime) {
 		timeoutTime := recommendTime.Add(p.Config.Recommend.Ranker.CacheExpire)
 		return timeoutTime.Before(time.Now())
@@ -672,7 +655,7 @@ func (p *Pipeline) applyReplacementDecay(
 	return updated
 }
 
-// ItemCache is alias of map[string]data.Item.
+// ItemCache shares item lookups within a recommendation run and excludes hidden items from results.
 type ItemCache struct {
 	Client data.Database
 	Data   sync.Map

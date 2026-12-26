@@ -135,9 +135,7 @@ func (m *mockMatrixFactorizationForEval) SuggestParams(trial goptuna.Trial) mode
 }
 
 func TestEvaluate(t *testing.T) {
-	// create dataset
 	train, test := dataset.NewDataset(time.Now(), 0, 0), dataset.NewDataset(time.Now(), 0, 0)
-	//train.UserFeedback = make([][]int32, 4)
 	for i := range 4 {
 		train.AddUser(data.User{UserId: strconv.Itoa(i)})
 		test.AddUser(data.User{UserId: strconv.Itoa(i / 4)})

@@ -98,7 +98,7 @@ func (r *Redis) Ping() error {
 	return r.client.Ping(context.Background()).Err()
 }
 
-// Init nothing.
+// Init creates the document index if it is missing.
 func (r *Redis) Init() error {
 	// list indices
 	indices, err := r.client.FT_List(context.Background()).Result()
@@ -304,6 +304,14 @@ func (r *Redis) SearchScores(ctx context.Context, collection, subset string, que
 	return documents, nil
 }
 
+// A score can disappear after FT.SEARCH. Never recreate a hash with only patch fields.
+var updateExistingScore = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 0
+end
+return redis.call('HSET', KEYS[1], unpack(ARGV))
+`)
+
 func (r *Redis) UpdateScores(ctx context.Context, collections []string, subset *string, id string, patch ScorePatch) error {
 	if len(collections) == 0 {
 		return nil
@@ -370,14 +378,7 @@ func (r *Redis) UpdateScores(ctx context.Context, collections []string, subset *
 		values = append(values, "categories", encodeCategories(patch.Categories))
 	}
 	for _, key := range keys {
-		if err := r.client.Watch(ctx, func(tx *redis.Tx) error {
-			if exist, err := tx.Exists(ctx, key).Result(); err != nil {
-				return err
-			} else if exist == 0 {
-				return nil
-			}
-			return tx.HSet(ctx, key, values...).Err()
-		}, key); err != nil {
+		if err := updateExistingScore.Run(ctx, r.client, []string{key}, values...).Err(); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -482,9 +483,7 @@ func (r *Redis) scanScores(ctx context.Context, client redis.UniversalClient, ca
 					return errors.WithStack(err)
 				}
 				if len(row) == 0 {
-					// VideoHub fork: HGETALL returns an empty map when a document is
-					// deleted between SCAN and the pipelined read. Garbage collection
-					// intentionally deletes documents from inside the callback.
+					// HGETALL returns an empty map if a key disappears after SCAN.
 					continue
 				}
 				var usec int64
@@ -574,7 +573,6 @@ func decodeCategories(s string) ([]string, error) {
 	return categories, nil
 }
 
-// escape -:.
 func escape(s string) string {
 	r := strings.NewReplacer(
 		"-", "\\-",

@@ -20,7 +20,6 @@ import (
 	"io"
 	"strconv"
 
-	"github.com/gorse-io/gorse/common/log"
 	"github.com/pkg/errors"
 )
 
@@ -298,52 +297,45 @@ type UnifiedDirectIndex struct {
 	N int32
 }
 
+func directID(value string) int32 {
+	id, err := strconv.Atoi(value)
+	if err != nil {
+		panic(err)
+	}
+	return int32(id)
+}
+
+func directNames(begin, end int32) []string {
+	var names []string
+	for i := begin; i < end; i++ {
+		names = append(names, strconv.Itoa(int(i)))
+	}
+	return names
+}
+
 // EncodeUserLabel should be used by unit testing only.
 func (unified *UnifiedDirectIndex) EncodeUserLabel(userLabel string) int32 {
-	if val, err := strconv.Atoi(userLabel); err != nil {
-		panic(err)
-	} else {
-		return int32(val)
-	}
+	return directID(userLabel)
 }
 
 // EncodeItemLabel should be used by unit testing only.
 func (unified *UnifiedDirectIndex) EncodeItemLabel(itemLabel string) int32 {
-	if val, err := strconv.Atoi(itemLabel); err != nil {
-		panic(err)
-	} else {
-		return int32(val)
-	}
+	return directID(itemLabel)
 }
 
 // GetUserLabels should be used by unit testing only.
 func (unified *UnifiedDirectIndex) GetUserLabels() []string {
-	var names []string
-	begin, end := unified.N/5*3, unified.N/5*4
-	for i := begin; i < end; i++ {
-		names = append(names, strconv.Itoa(int(i)))
-	}
-	return names
+	return directNames(unified.N/5*3, unified.N/5*4)
 }
 
 // GetItemLabels should be used by unit testing only.
 func (unified *UnifiedDirectIndex) GetItemLabels() []string {
-	var names []string
-	begin, end := unified.N/5*2, unified.N/5*3
-	for i := begin; i < end; i++ {
-		names = append(names, strconv.Itoa(int(i)))
-	}
-	return names
+	return directNames(unified.N/5*2, unified.N/5*3)
 }
 
 // GetContextLabels should be used by unit testing only.
 func (unified *UnifiedDirectIndex) GetContextLabels() []string {
-	var names []string
-	begin, end := unified.N/5*4, unified.N
-	for i := begin; i < end; i++ {
-		names = append(names, strconv.Itoa(int(i)))
-	}
-	return names
+	return directNames(unified.N/5*4, unified.N)
 }
 
 // CountUserLabels should be used by unit testing only.
@@ -373,50 +365,27 @@ func (unified *UnifiedDirectIndex) Len() int32 {
 
 // EncodeUser should be used by unit testing only.
 func (unified *UnifiedDirectIndex) EncodeUser(userId string) int32 {
-	if val, err := strconv.Atoi(userId); err != nil {
-		panic(err)
-	} else {
-		return int32(val)
-	}
+	return directID(userId)
 }
 
 // EncodeItem should be used by unit testing only.
 func (unified *UnifiedDirectIndex) EncodeItem(itemId string) int32 {
-	if val, err := strconv.Atoi(itemId); err != nil {
-		panic(err)
-	} else {
-		return int32(val)
-	}
+	return directID(itemId)
 }
 
 // EncodeContextLabel should be used by unit testing only.
 func (unified *UnifiedDirectIndex) EncodeContextLabel(label string) int32 {
-	if val, err := strconv.Atoi(label); err != nil {
-		panic(err)
-	} else {
-		return int32(val)
-	}
+	return directID(label)
 }
 
 // GetUsers should be used by unit testing only.
 func (unified *UnifiedDirectIndex) GetUsers() []string {
-	var names []string
-	begin, end := unified.N/5, unified.N/5*2
-	for i := begin; i < end; i++ {
-		names = append(names, strconv.Itoa(int(i)))
-	}
-	return names
+	return directNames(unified.N/5, unified.N/5*2)
 }
 
 // GetItems should be used by unit testing only.
 func (unified *UnifiedDirectIndex) GetItems() []string {
-	log.Logger().Warn("")
-	var names []string
-	begin, end := int32(0), unified.N/5
-	for i := begin; i < end; i++ {
-		names = append(names, strconv.Itoa(int(i)))
-	}
-	return names
+	return directNames(0, unified.N/5)
 }
 
 // CountUsers should be used by unit testing only.

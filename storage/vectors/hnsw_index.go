@@ -383,8 +383,7 @@ func (x *denseIndex) link(slot int32, accept slotAcceptor) {
 		if len(s.entry) == 0 {
 			s.entry = append(s.entry, current)
 		}
-		s.pool = append(s.pool[:0], found...)
-		selected := x.selectNeighbors(s, s.pool, x.params.M)
+		selected := x.selectNeighbors(s, found, x.params.M)
 		x.setNeighbors(slot, l, selected)
 		// connect reuses s.selected, so walk a copy of the selection.
 		s.linked = append(s.linked[:0], selected...)
@@ -397,13 +396,10 @@ func (x *denseIndex) link(slot int32, accept slotAcceptor) {
 	}
 }
 
-// connect adds the link from -> to, shrinking from's list with the selection
-// heuristic when it is full.
+// connect links an existing neighbor to a fresh slot, shrinking the
+// neighbor's list with the selection heuristic when it is full.
 func (x *denseIndex) connect(s *searchScratch, from, to int32, dist float32, level int) {
 	current := x.neighbors(from, level)
-	if slices.Contains(current, to) {
-		return
-	}
 	limit := x.capacity(level)
 	if len(current) < limit {
 		if level == 0 {
@@ -514,7 +510,11 @@ func (x *denseIndex) searchLayer(s *searchScratch, q []float32, qn float32, entr
 			}
 		}
 	}
-	// Drain the max-heap back to front to get ascending order in place.
+	return s.sortedResults()
+}
+
+// Drain the max-heap back to front to get ascending order in place.
+func (s *searchScratch) sortedResults() []heapItem {
 	n := s.results.len()
 	s.pool = slices.Grow(s.pool[:0], n)[:n]
 	for i := n - 1; i >= 0; i-- {
@@ -558,12 +558,7 @@ func (x *denseIndex) scan(s *searchScratch, q []float32, k int, accept slotAccep
 			s.results.push(heapItem{slot: slot, dist: d})
 		}
 	}
-	n := s.results.len()
-	s.pool = slices.Grow(s.pool[:0], n)[:n]
-	for i := n - 1; i >= 0; i-- {
-		s.pool[i] = s.results.pop()
-	}
-	return s.pool
+	return s.sortedResults()
 }
 
 // bytes estimates the heap held by the index.

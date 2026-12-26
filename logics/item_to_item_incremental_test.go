@@ -378,17 +378,25 @@ func TestQueryItemToItemWithFallback(t *testing.T) {
 	assert.Empty(t, scores)
 
 	// tags recommenders never fall back
-	scores, usedFallback, err = QueryItemToItemWithFallback(ctx, vectorClient, dataClient,
-		config.ItemToItemConfig{Name: "neighbors", Type: "tags", Column: "item.Labels.tags"}, "new", nil, 10, true)
+	reads := &countedItemReads{Database: dataClient}
+	scores, usedFallback, err = QueryItemToItemWithFallback(ctx, vectorClient, reads,
+		config.ItemToItemConfig{Name: "neighbors", Type: "tags", Column: "item.Labels.tags"}, "plain", nil, 10, true)
 	require.NoError(t, err)
 	assert.False(t, usedFallback)
 	assert.Empty(t, scores)
+	assert.Zero(t, reads.singles)
 }
 
 type countedItemReads struct {
 	data.Database
+	singles int
 	batches [][]string
 	err     error
+}
+
+func (s *countedItemReads) GetItem(ctx context.Context, id string) (data.Item, error) {
+	s.singles++
+	return s.Database.GetItem(ctx, id)
 }
 
 func (s *countedItemReads) BatchGetItems(ctx context.Context, ids []string, opts data.GetOptions) ([]data.Item, error) {

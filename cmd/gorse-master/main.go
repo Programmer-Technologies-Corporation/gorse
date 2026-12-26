@@ -29,16 +29,13 @@ var masterCommand = &cobra.Command{
 	Use:   "gorse-master",
 	Short: "The master node of gorse recommender system.",
 	Run: func(cmd *cobra.Command, args []string) {
-		// Show version
 		if showVersion, _ := cmd.PersistentFlags().GetBool("version"); showVersion {
 			fmt.Println(version.BuildInfo())
 			return
 		}
-		// setup logger
 		debug, _ := cmd.PersistentFlags().GetBool("debug")
 		log.SetLogger(cmd.PersistentFlags(), debug)
 
-		// Create master
 		configPath, _ := cmd.PersistentFlags().GetString("config")
 		log.Logger().Info("load config", zap.String("config", configPath))
 		conf, err := config.LoadConfig(configPath)

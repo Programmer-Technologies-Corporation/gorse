@@ -166,17 +166,13 @@ func (r *Recommender) parse(fullname string) (RecommenderFunc, error) {
 		return r.recommendCollaborative, nil
 	} else if fullname == LatestRecommender {
 		return r.recommendLatest, nil
-	} else if after, ok := strings.CutPrefix(fullname, NonPersonalizedRecommender); ok {
-		name := after
+	} else if name, ok := strings.CutPrefix(fullname, NonPersonalizedRecommender); ok {
 		return r.recommendNonPersonalized(name), nil
-	} else if after, ok := strings.CutPrefix(fullname, ItemToItemRecommender); ok {
-		name := after
+	} else if name, ok := strings.CutPrefix(fullname, ItemToItemRecommender); ok {
 		return r.recommendItemToItem(name), nil
-	} else if after, ok := strings.CutPrefix(fullname, UserToUserRecommender); ok {
-		name := after
+	} else if name, ok := strings.CutPrefix(fullname, UserToUserRecommender); ok {
 		return r.recommendUserToUser(name), nil
-	} else if after, ok := strings.CutPrefix(fullname, ExternalRecommender); ok {
-		name := after
+	} else if name, ok := strings.CutPrefix(fullname, ExternalRecommender); ok {
 		return r.recommendExternal(name), nil
 	} else {
 		return nil, errors.Errorf("unknown recommender: %s", fullname)

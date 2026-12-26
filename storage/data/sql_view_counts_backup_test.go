@@ -108,18 +108,18 @@ func (b backupTools) run(t *testing.T, stdin []byte, tool string, args ...string
 }
 
 func TestBackupTargetFailsClosed(t *testing.T) {
-	for name, uri := range map[string]string{
-		"remote host":   "mysql://root:pw@tcp(db.internal:3306)/gorse",
-		"public ip":     "mysql://root:pw@tcp(203.0.113.9:3306)/gorse",
-		"unix socket":   "mysql://root:pw@unix(/var/run/mysqld/mysqld.sock)/gorse",
-		"no database":   "mysql://root:pw@tcp(127.0.0.1:3306)/",
-		"live database": "mysql://root:pw@tcp(127.0.0.1:3306)/gorse",
-		"not mysql":     "postgres://gorse:pw@127.0.0.1/gorse",
-		"injected name": "mysql://root:pw@tcp(127.0.0.1:3306)/gorse`;DROP",
+	for name, test := range map[string]struct{ uri, want string }{
+		"remote host":   {"mysql://root:pw@tcp(db.internal:3306)/gorse_counts_test", "not loopback"},
+		"public ip":     {"mysql://root:pw@tcp(203.0.113.9:3306)/gorse_counts_test", "not loopback"},
+		"unix socket":   {"mysql://root:pw@unix(/var/run/mysqld/mysqld.sock)/gorse_counts_test", "must use tcp"},
+		"no database":   {"mysql://root:pw@tcp(127.0.0.1:3306)/", "dedicated gorse_counts_test"},
+		"live database": {"mysql://root:pw@tcp(127.0.0.1:3306)/gorse", "dedicated gorse_counts_test"},
+		"not mysql":     {"postgres://gorse:pw@127.0.0.1/gorse", "must be a mysql:// URI"},
+		"injected name": {"mysql://root:pw@tcp(127.0.0.1:3306)/gorse`;DROP", "dedicated gorse_counts_test"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := parseBackupTarget(uri, "", "")
-			require.Error(t, err)
+			_, err := parseBackupTarget(test.uri, "", "")
+			require.ErrorContains(t, err, test.want)
 		})
 	}
 	local := "mysql://root:pw@tcp(127.0.0.1:3306)/gorse_counts_test"

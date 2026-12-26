@@ -34,7 +34,6 @@ var (
 )
 
 func init() {
-	// os.Setenv("REDIS_URI", "redis://127.0.0.1:6379/")
 	redisDSN = os.Getenv("REDIS_URI")
 }
 
@@ -136,6 +135,49 @@ func (suite *RedisTestSuite) TestScanScoresMultiplePages() {
 	for i := range numScores {
 		suite.True(seen[strconv.Itoa(i)], "missing document %d", i)
 	}
+}
+
+// Delete the matched hash immediately before the client sends its write.
+type deleteBeforeScoreWrite struct {
+	client  redis.UniversalClient
+	key     string
+	deleted bool
+}
+
+func (h *deleteBeforeScoreWrite) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *deleteBeforeScoreWrite) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *deleteBeforeScoreWrite) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		switch cmd.Name() {
+		case "hset", "eval", "evalsha":
+			if !h.deleted {
+				n, err := h.client.Del(ctx, h.key).Result()
+				if err != nil {
+					return err
+				}
+				h.deleted = n == 1
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (suite *RedisTestSuite) TestUpdateScoresDoesNotRecreateDeletedHash() {
+	ctx := suite.T().Context()
+	db := suite.Database.(*Redis)
+	suite.Require().NoError(db.AddScores(ctx, "collection", "subset", []Score{{Id: "item", Score: 1}}))
+	writer, err := Open(redisDSN, "gorse_")
+	suite.Require().NoError(err)
+	defer writer.Close()
+	hook := &deleteBeforeScoreWrite{client: db.client, key: db.documentKey("collection", "subset", "item")}
+	writer.(*Redis).client.AddHook(hook)
+	suite.Require().NoError(writer.UpdateScores(ctx, []string{"collection"}, nil, "item", ScorePatch{Score: new(float64(2))}))
+	suite.Require().True(hook.deleted)
+	count, err := db.client.Exists(ctx, hook.key).Result()
+	suite.Require().NoError(err)
+	suite.Zero(count)
 }
 
 func (suite *RedisTestSuite) TestUpdateScoresWithPagination() {

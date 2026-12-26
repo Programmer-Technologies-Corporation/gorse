@@ -54,10 +54,13 @@ func (p *ProxyServer) Ping(context.Context, *protocol.PingRequest) (*protocol.Pi
 
 func (p *ProxyServer) Get(ctx context.Context, request *protocol.GetRequest) (*protocol.GetResponse, error) {
 	value := p.database.Get(ctx, request.GetName())
+	if value.err != nil {
+		return nil, value.err
+	}
 	if !value.Exists() {
 		return &protocol.GetResponse{}, nil
 	}
-	return &protocol.GetResponse{Value: new(value.value)}, value.err
+	return &protocol.GetResponse{Value: new(value.value)}, nil
 }
 
 func (p *ProxyServer) Set(ctx context.Context, request *protocol.SetRequest) (*protocol.SetResponse, error) {
@@ -75,9 +78,9 @@ func (p *ProxyServer) Delete(ctx context.Context, request *protocol.DeleteReques
 	return &protocol.DeleteResponse{}, p.database.Delete(ctx, request.GetName())
 }
 
-func (p *ProxyServer) AddScores(ctx context.Context, request *protocol.AddScoresRequest) (*protocol.AddScoresResponse, error) {
-	scores := make([]Score, len(request.Documents))
-	for i, doc := range request.Documents {
+func scoresFromPB(input []*protocol.Score) []Score {
+	scores := make([]Score, len(input))
+	for i, doc := range input {
 		scores[i] = Score{
 			Id:         doc.GetId(),
 			Score:      doc.GetScore(),
@@ -86,16 +89,12 @@ func (p *ProxyServer) AddScores(ctx context.Context, request *protocol.AddScores
 			Timestamp:  doc.GetTimestamp().AsTime(),
 		}
 	}
-	return &protocol.AddScoresResponse{}, p.database.AddScores(ctx, request.GetCollection(), request.GetSubset(), scores)
+	return scores
 }
 
-func (p *ProxyServer) SearchScores(ctx context.Context, request *protocol.SearchScoresRequest) (*protocol.SearchScoresResponse, error) {
-	resp, err := p.database.SearchScores(ctx, request.GetCollection(), request.GetSubset(), request.GetQuery(), int(request.GetBegin()), int(request.GetEnd()))
-	if err != nil {
-		return nil, err
-	}
-	scores := make([]*protocol.Score, len(resp))
-	for i, score := range resp {
+func scoresToPB(input []Score) []*protocol.Score {
+	scores := make([]*protocol.Score, len(input))
+	for i, score := range input {
 		scores[i] = &protocol.Score{
 			Id:         score.Id,
 			Score:      score.Score,
@@ -104,7 +103,44 @@ func (p *ProxyServer) SearchScores(ctx context.Context, request *protocol.Search
 			Timestamp:  timestamppb.New(score.Timestamp),
 		}
 	}
-	return &protocol.SearchScoresResponse{Documents: scores}, nil
+	return scores
+}
+
+func pointsFromPB(input []*protocol.TimeSeriesPoint) []TimeSeriesPoint {
+	points := make([]TimeSeriesPoint, len(input))
+	for i, point := range input {
+		points[i] = TimeSeriesPoint{
+			Name:      point.GetName(),
+			Timestamp: point.GetTimestamp().AsTime(),
+			Value:     point.GetValue(),
+		}
+	}
+	return points
+}
+
+func pointsToPB(input []TimeSeriesPoint) []*protocol.TimeSeriesPoint {
+	points := make([]*protocol.TimeSeriesPoint, len(input))
+	for i, point := range input {
+		points[i] = &protocol.TimeSeriesPoint{
+			Name:      point.Name,
+			Timestamp: timestamppb.New(point.Timestamp),
+			Value:     point.Value,
+		}
+	}
+	return points
+}
+
+func (p *ProxyServer) AddScores(ctx context.Context, request *protocol.AddScoresRequest) (*protocol.AddScoresResponse, error) {
+	scores := scoresFromPB(request.GetDocuments())
+	return &protocol.AddScoresResponse{}, p.database.AddScores(ctx, request.GetCollection(), request.GetSubset(), scores)
+}
+
+func (p *ProxyServer) SearchScores(ctx context.Context, request *protocol.SearchScoresRequest) (*protocol.SearchScoresResponse, error) {
+	resp, err := p.database.SearchScores(ctx, request.GetCollection(), request.GetSubset(), request.GetQuery(), int(request.GetBegin()), int(request.GetEnd()))
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.SearchScoresResponse{Documents: scoresToPB(resp)}, nil
 }
 
 func (p *ProxyServer) DeleteScores(ctx context.Context, request *protocol.DeleteScoresRequest) (*protocol.DeleteScoresResponse, error) {
@@ -143,14 +179,7 @@ func (p *ProxyServer) ScanScores(request *protocol.ScanScoresRequest, stream grp
 }
 
 func (p *ProxyServer) AddTimeSeriesPoints(ctx context.Context, request *protocol.AddTimeSeriesPointsRequest) (*protocol.AddTimeSeriesPointsResponse, error) {
-	points := make([]TimeSeriesPoint, len(request.Points))
-	for i, point := range request.Points {
-		points[i] = TimeSeriesPoint{
-			Name:      point.Name,
-			Timestamp: point.Timestamp.AsTime(),
-			Value:     point.Value,
-		}
-	}
+	points := pointsFromPB(request.GetPoints())
 	return &protocol.AddTimeSeriesPointsResponse{}, p.database.AddTimeSeriesPoints(ctx, points)
 }
 
@@ -159,15 +188,7 @@ func (p *ProxyServer) GetTimeSeriesPoints(ctx context.Context, request *protocol
 	if err != nil {
 		return nil, err
 	}
-	points := make([]*protocol.TimeSeriesPoint, len(resp))
-	for i, point := range resp {
-		points[i] = &protocol.TimeSeriesPoint{
-			Name:      point.Name,
-			Timestamp: timestamppb.New(point.Timestamp),
-			Value:     point.Value,
-		}
-	}
-	return &protocol.GetTimeSeriesPointsResponse{Points: points}, nil
+	return &protocol.GetTimeSeriesPointsResponse{Points: pointsToPB(resp)}, nil
 }
 
 type ProxyClient struct {
@@ -230,20 +251,10 @@ func (p ProxyClient) Delete(ctx context.Context, name string) error {
 }
 
 func (p ProxyClient) AddScores(ctx context.Context, collection, subset string, documents []Score) error {
-	scores := make([]*protocol.Score, len(documents))
-	for i, doc := range documents {
-		scores[i] = &protocol.Score{
-			Id:         doc.Id,
-			Score:      doc.Score,
-			IsHidden:   doc.IsHidden,
-			Categories: doc.Categories,
-			Timestamp:  timestamppb.New(doc.Timestamp),
-		}
-	}
 	_, err := p.CacheStoreClient.AddScores(ctx, &protocol.AddScoresRequest{
 		Collection: collection,
 		Subset:     subset,
-		Documents:  scores,
+		Documents:  scoresToPB(documents),
 	})
 	return err
 }
@@ -259,17 +270,7 @@ func (p ProxyClient) SearchScores(ctx context.Context, collection, subset string
 	if err != nil {
 		return nil, err
 	}
-	scores := make([]Score, len(resp.Documents))
-	for i, score := range resp.Documents {
-		scores[i] = Score{
-			Id:         score.Id,
-			Score:      score.Score,
-			IsHidden:   score.IsHidden,
-			Categories: score.Categories,
-			Timestamp:  score.Timestamp.AsTime(),
-		}
-	}
-	return scores, nil
+	return scoresFromPB(resp.GetDocuments()), nil
 }
 
 func (p ProxyClient) DeleteScores(ctx context.Context, collection []string, condition ScoreCondition) error {
@@ -332,16 +333,8 @@ func (p ProxyClient) ScanScores(ctx context.Context, callback func(collection st
 }
 
 func (p ProxyClient) AddTimeSeriesPoints(ctx context.Context, points []TimeSeriesPoint) error {
-	pbPoints := make([]*protocol.TimeSeriesPoint, len(points))
-	for i, point := range points {
-		pbPoints[i] = &protocol.TimeSeriesPoint{
-			Name:      point.Name,
-			Timestamp: timestamppb.New(point.Timestamp),
-			Value:     point.Value,
-		}
-	}
 	_, err := p.CacheStoreClient.AddTimeSeriesPoints(ctx, &protocol.AddTimeSeriesPointsRequest{
-		Points: pbPoints,
+		Points: pointsToPB(points),
 	})
 	return err
 }
@@ -356,15 +349,7 @@ func (p ProxyClient) GetTimeSeriesPoints(ctx context.Context, name string, begin
 	if err != nil {
 		return nil, err
 	}
-	points := make([]TimeSeriesPoint, len(resp.Points))
-	for i, point := range resp.Points {
-		points[i] = TimeSeriesPoint{
-			Name:      point.Name,
-			Timestamp: point.Timestamp.AsTime(),
-			Value:     point.Value,
-		}
-	}
-	return points, nil
+	return pointsFromPB(resp.GetPoints()), nil
 }
 
 func NewProxyClient(conn *grpc.ClientConn) *ProxyClient {

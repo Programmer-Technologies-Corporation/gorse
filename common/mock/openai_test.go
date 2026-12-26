@@ -39,10 +39,7 @@ func (suite *OpenAITestSuite) SetupSuite() {
 	log.SetTestLogger(suite.T())
 	// Start mock server
 	suite.server = NewOpenAIServer()
-	go func() {
-		_ = suite.server.Start()
-	}()
-	suite.server.Ready()
+	suite.Require().NoError(suite.server.Start())
 	// Create client
 	clientConfig := openai.DefaultConfig(suite.server.AuthToken())
 	clientConfig.BaseURL = suite.server.BaseURL()

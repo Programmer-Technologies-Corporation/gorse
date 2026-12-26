@@ -18,29 +18,37 @@ import (
 	"context"
 	"sync"
 
-	"github.com/gorse-io/gorse/common/util"
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
 )
 
 const chanSize = 1024
 
-/* Parallel Schedulers */
+func runJob(worker func(int, int) error, workerID, jobID int) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = errors.Errorf("worker %d panicked on job %d: %v", workerID, jobID, recovered)
+		}
+	}()
+	return worker(workerID, jobID)
+}
 
-// Parallel schedules and runs tasks in parallel. nTask is the number of tasks. nJob is
-// the number of executors. worker is the executed function which passed a range of task
-// Names (begin, end). The ctx argument allows callers to cancel outstanding work.
+// Parallel runs jobs [0, nJobs) and reports worker panics as job errors.
+// Canceling ctx stops dispatch of outstanding work.
 func Parallel(ctx context.Context, nJobs, nWorkers int, worker func(workerId, jobId int) error) error {
 	if nWorkers <= 1 {
 		for i := range nJobs {
 			if err := ctx.Err(); err != nil {
 				return errors.WithStack(err)
 			}
-			if err := worker(0, i); err != nil {
+			if err := runJob(worker, 0, i); err != nil {
 				return errors.WithStack(err)
 			}
 		}
 	} else {
+		// Stop the producer even when every worker exits on error.
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		c := make(chan int, chanSize)
 		// producer
 		go func() {
@@ -56,11 +64,8 @@ func Parallel(ctx context.Context, nJobs, nWorkers int, worker func(workerId, jo
 		// consumer
 		var wg sync.WaitGroup
 		errs := make([]error, nJobs)
-		for j := range nWorkers {
-			// start workers
-			workerId := j
+		for workerId := range nWorkers {
 			wg.Go(func() {
-				defer util.CheckPanic()
 				for {
 					select {
 					case <-ctx.Done():
@@ -73,8 +78,7 @@ func Parallel(ctx context.Context, nJobs, nWorkers int, worker func(workerId, jo
 							errs[jobId] = err
 							return
 						}
-						// run job
-						if err := worker(workerId, jobId); err != nil {
+						if err := runJob(worker, workerId, jobId); err != nil {
 							errs[jobId] = err
 							return
 						}
@@ -83,7 +87,6 @@ func Parallel(ctx context.Context, nJobs, nWorkers int, worker func(workerId, jo
 			})
 		}
 		wg.Wait()
-		// check errors
 		for _, err := range errs {
 			if err != nil {
 				return errors.WithStack(err)
@@ -117,7 +120,6 @@ func For(ctx context.Context, nJobs, nWorkers int, worker func(int)) error {
 		// consumer
 		var wg sync.WaitGroup
 		for range nWorkers {
-			// start workers
 			wg.Go(func() {
 				for {
 					select {
@@ -164,7 +166,6 @@ func ForEach[T any](ctx context.Context, a []T, nWorkers int, worker func(int, T
 		// consumer
 		var wg sync.WaitGroup
 		for range nWorkers {
-			// start workers
 			wg.Go(func() {
 				for {
 					select {

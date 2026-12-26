@@ -127,18 +127,8 @@ func (s *RobustScaler) Fit(values []float32) {
 	}
 
 	// Compute Q1 (25th percentile) and Q3 (75th percentile)
-	q1Index := n / 4
-	q3Index := 3 * n / 4
-
-	if q1Index >= n {
-		q1Index = n - 1
-	}
-	if q3Index >= n {
-		q3Index = n - 1
-	}
-
-	s.Q1 = sorted[q1Index]
-	s.Q3 = sorted[q3Index]
+	s.Q1 = sorted[n/4]
+	s.Q3 = sorted[3*n/4]
 	s.IQR = s.Q3 - s.Q1
 
 	// Avoid division by zero

@@ -16,7 +16,9 @@ package encoding
 
 import (
 	"bytes"
+	"io"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -30,6 +32,18 @@ func TestReadWriteSlice(t *testing.T) {
 	err = ReadSlice(buf, &b)
 	assert.NoError(t, err)
 	assert.Equal(t, a, b)
+}
+
+func TestReadBytesFinalEOF(t *testing.T) {
+	for _, payload := range [][]byte{{}, {1, 2, 3}} {
+		var buf bytes.Buffer
+		assert.NoError(t, WriteBytes(&buf, payload))
+		got, err := ReadBytes(iotest.DataErrReader(&buf))
+		assert.NoError(t, err)
+		assert.Equal(t, payload, got)
+	}
+	_, err := ReadBytes(bytes.NewReader([]byte{2, 0, 0, 0, 1}))
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
 func TestWriteString(t *testing.T) {

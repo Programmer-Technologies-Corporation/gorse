@@ -83,7 +83,6 @@ func (c Contexts) Names() ([]string, error) {
 }
 
 func (c Contexts) saveNames(names []string) error {
-	names = lo.Uniq(names)
 	sort.Strings(names)
 	raw, err := json.Marshal(names)
 	if err != nil {

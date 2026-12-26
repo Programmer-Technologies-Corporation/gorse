@@ -38,15 +38,12 @@ func Evaluate(estimator MatrixFactorization, testSet, trainSet dataset.CFSplit, 
 	for i := range nJobs {
 		partSum[i] = make([]float32, len(scorers))
 	}
-	//rng := NewRandomGenerator(0)
-	// For all UserFeedback
+
 	negatives := testSet.SampleUserNegatives(trainSet, numCandidates)
 	_ = parallel.Parallel(context.Background(), testSet.CountUsers(), nJobs, func(workerId, userIndex int) error {
 		// Find top-n ItemFeedback in test set
 		targetSet := mapset.NewSet(testSet.GetUserFeedback()[userIndex]...)
 		if targetSet.Cardinality() > 0 {
-			// Sample negative samples
-			//userTrainSet := NewSet(trainSet.UserFeedback[userIndex])
 			negativeSample := negatives[userIndex]
 			candidates := make([]int32, 0, targetSet.Cardinality()+len(negativeSample))
 			candidates = append(candidates, testSet.GetUserFeedback()[userIndex]...)

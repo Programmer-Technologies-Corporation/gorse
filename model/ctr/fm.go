@@ -23,9 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/c-bata/goptuna"
 	"github.com/chewxy/math32"
-	"github.com/gorse-io/gorse/common/encoding"
 	"github.com/gorse-io/gorse/common/floats"
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/monitor"
@@ -35,11 +33,6 @@ import (
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-)
-
-const (
-	headerAFM  = "AFM"
-	headerAFM2 = "AFM2"
 )
 
 type AFM struct {
@@ -68,44 +61,6 @@ type AFM struct {
 	embeddingIndex *dataset.Index
 	// numerical feature scalers: feature_index -> AutoScaler
 	Scalers map[int32]*AutoScaler
-}
-
-func NewAFM(params model.Params) *AFM {
-	fm := new(AFM)
-	fm.SetParams(params)
-	return fm
-}
-
-func (fm *AFM) SuggestParams(trial goptuna.Trial) model.Params {
-	return model.Params{
-		model.NFactors:   16,
-		model.Lr:         lo.Must(trial.SuggestLogFloat(string(model.Lr), 0.001, 0.1)),
-		model.Reg:        lo.Must(trial.SuggestLogFloat(string(model.Reg), 0.001, 0.1)),
-		model.InitMean:   0,
-		model.InitStdDev: lo.Must(trial.SuggestLogFloat(string(model.InitStdDev), 0.001, 0.1)),
-	}
-}
-
-func (fm *AFM) SetParams(params model.Params) {
-	fm.BaseFactorizationMachines.SetParams(params)
-	fm.batchSize = fm.Params.GetInt(model.BatchSize, 1024)
-	fm.nFactors = fm.Params.GetInt(model.NFactors, 16)
-	fm.nEpochs = fm.Params.GetInt(model.NEpochs, 50)
-	fm.lr = fm.Params.GetFloat32(model.Lr, 0.001)
-	fm.reg = fm.Params.GetFloat32(model.Reg, 0.0002)
-	fm.initMean = fm.Params.GetFloat32(model.InitMean, 0)
-	fm.initStdDev = fm.Params.GetFloat32(model.InitStdDev, 0.01)
-	fm.optimizer = fm.Params.GetString(model.Optimizer, model.Adam)
-	fm.autoScale = fm.Params.GetBool(model.AutoScale, true)
-}
-
-func (fm *AFM) Clear() {
-	fm.Index = nil
-	fm.Scalers = nil
-}
-
-func (fm *AFM) Invalid() bool {
-	return fm == nil || fm.Index == nil
 }
 
 func (fm *AFM) Forward(indices, values *nn.Tensor, embeddings []*nn.Tensor, jobs int) *nn.Tensor {
@@ -145,14 +100,6 @@ func (fm *AFM) Parameters() []*nn.Tensor {
 	return params
 }
 
-func (fm *AFM) Predict(_, _ string, _, _ []Label) float32 {
-	panic("Predict is unsupported for deep learning models")
-}
-
-func (fm *AFM) InternalPredict(_ []int32, _ []float32) float32 {
-	panic("InternalPredict is unsupported for deep learning models")
-}
-
 func (fm *AFM) BatchInternalPredict(x []lo.Tuple2[[]int32, []float32], e [][][]uint16, jobs int) []float32 {
 	fm.mu.RLock()
 	defer fm.mu.RUnlock()
@@ -174,132 +121,15 @@ func (fm *AFM) BatchInternalPredict(x []lo.Tuple2[[]int32, []float32], e [][][]u
 	return predictions[:len(x)]
 }
 
-func (fm *AFM) BatchPredict(inputs []lo.Tuple4[string, string, []Label, []Label], embeddings [][]Embedding, jobs int) []float32 {
-	x := make([]lo.Tuple2[[]int32, []float32], len(inputs))
-	for i, input := range inputs {
-		// encode user
-		if userIndex := fm.Index.EncodeUser(input.A); userIndex != dataset.NotId {
-			x[i].A = append(x[i].A, userIndex)
-			x[i].B = append(x[i].B, 1)
-		}
-		// encode item
-		if itemIndex := fm.Index.EncodeItem(input.B); itemIndex != dataset.NotId {
-			x[i].A = append(x[i].A, itemIndex)
-			x[i].B = append(x[i].B, 1)
-		}
-		// encode user labels
-		for _, userFeature := range input.C {
-			if userFeatureIndex := fm.Index.EncodeUserLabel(userFeature.Name); userFeatureIndex != dataset.NotId {
-				x[i].A = append(x[i].A, userFeatureIndex)
-				x[i].B = append(x[i].B, userFeature.Value)
-			}
-		}
-		// encode item labels
-		for _, itemFeature := range input.D {
-			if itemFeatureIndex := fm.Index.EncodeItemLabel(itemFeature.Name); itemFeatureIndex != dataset.NotId {
-				x[i].A = append(x[i].A, itemFeatureIndex)
-				x[i].B = append(x[i].B, itemFeature.Value)
-			}
-		}
-	}
-	e := make([][][]uint16, len(inputs))
-	for i := range inputs {
-		e[i] = make([][]uint16, len(fm.embeddingDim))
-		if fm.embeddingIndex == nil {
-			continue
-		}
-		for _, embedding := range embeddings[i] {
-			itemIndex := fm.embeddingIndex.ToNumber(embedding.Name)
-			if itemIndex == dataset.NotId {
-				// unknown embedding
-				SkippedEmbeddingsTotal.WithLabelValues("unknown_name").Inc()
-				continue
-			}
-			index := int(itemIndex)
-			if len(embedding.Value) != fm.embeddingDim[index] {
-				// dimension mismatch
-				SkippedEmbeddingsTotal.WithLabelValues("dimension_mismatch").Inc()
-				continue
-			}
-			e[i][index] = embedding.Value
-		}
-	}
-	return fm.BatchInternalPredict(x, e, jobs)
-}
-
-// applyScalers applies scalers to numerical features in the input.
-func (fm *AFM) applyScalers(x []lo.Tuple2[[]int32, []float32]) []lo.Tuple2[[]int32, []float32] {
-	result := make([]lo.Tuple2[[]int32, []float32], len(x))
-	for i, sample := range x {
-		result[i].A = sample.A
-		result[i].B = make([]float32, len(sample.B))
-		copy(result[i].B, sample.B)
-		for j, idx := range sample.A {
-			if scaler, ok := fm.Scalers[idx]; ok {
-				result[i].B[j] = scaler.Transform(sample.B[j])
-			}
-		}
-	}
-	return result
-}
-
-func (fm *AFM) Init(trainSet dataset.CTRSplit) {
-	fm.numFeatures = int(trainSet.GetIndex().Len())
-	fm.numDimension = 0
-	for i := 0; i < trainSet.Count(); i++ {
-		_, x, _, _ := trainSet.Get(i)
-		fm.numDimension = max(fm.numDimension, len(x))
-	}
+func (fm *AFM) initBackend() {
 	fm.B = nn.Zeros()
-	fm.W = nn.NewEmbedding(int(trainSet.GetIndex().Len()), 1)
-	fm.V = nn.NewEmbedding(int(trainSet.GetIndex().Len()), fm.nFactors)
-	fm.embeddingDim = trainSet.GetItemEmbeddingDim()
-	fm.embeddingIndex = trainSet.GetItemEmbeddingIndex()
+	fm.W = &nn.EmbeddingLayer{W: nn.Normal(fm.initMean, fm.initStdDev, fm.numFeatures, 1)}
+	fm.V = &nn.EmbeddingLayer{W: nn.Normal(fm.initMean, fm.initStdDev, fm.numFeatures, fm.nFactors)}
 	fm.A = make([]nn.Layer, len(fm.embeddingDim))
 	fm.E = make([]nn.Layer, len(fm.embeddingDim))
 	for i, dim := range fm.embeddingDim {
 		fm.A[i] = nn.NewAttention(dim, fm.nFactors)
 		fm.E[i] = nn.NewLinear(dim, fm.nFactors)
-	}
-	// Collect numerical features and fit scalers if enabled
-	if fm.autoScale {
-		fm.fitScalers(trainSet)
-	}
-	fm.BaseFactorizationMachines.Init(trainSet)
-}
-
-// fitScalers collects numerical feature values and fits AutoScaler for each.
-func (fm *AFM) fitScalers(trainSet dataset.CTRSplit) {
-	fm.Scalers = make(map[int32]*AutoScaler)
-
-	// Collect values for each feature index
-	featureValues := make(map[int32][]float32)
-	for i := 0; i < trainSet.Count(); i++ {
-		indices, values, _, _ := trainSet.Get(i)
-		for j, idx := range indices {
-			featureValues[idx] = append(featureValues[idx], values[j])
-		}
-	}
-
-	// Identify numerical features (values not all equal to 1) and fit scalers
-	for idx, values := range featureValues {
-		isNumerical := false
-		for _, v := range values {
-			if v != 1 {
-				isNumerical = true
-				break
-			}
-		}
-		if isNumerical {
-			scaler := NewAutoScaler()
-			scaler.Fit(values)
-			fm.Scalers[idx] = scaler
-		}
-	}
-
-	if len(fm.Scalers) > 0 {
-		log.Logger().Info("fitted scalers for numerical features",
-			zap.Int("num_numerical_features", len(fm.Scalers)))
 	}
 }
 
@@ -401,44 +231,7 @@ func (fm *AFM) Fit(ctx context.Context, trainSet, testSet dataset.CTRSplit, conf
 	return score
 }
 
-func (fm *AFM) Marshal(w io.Writer) error {
-	// write params
-	if err := encoding.WriteGob(w, fm.Params); err != nil {
-		return errors.WithStack(err)
-	}
-	// write index
-	if err := dataset.MarshalUnifiedIndex(w, fm.Index); err != nil {
-		return errors.WithStack(err)
-	}
-	// write dataset stats
-	if err := encoding.WriteGob(w, fm.numFeatures); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := encoding.WriteGob(w, fm.numDimension); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := encoding.WriteGob(w, fm.embeddingDim); err != nil {
-		return errors.WithStack(err)
-	}
-	if len(fm.embeddingDim) > 0 {
-		if err := dataset.MarshalIndex(w, fm.embeddingIndex); err != nil {
-			return errors.WithStack(err)
-		}
-	}
-	// write scalers
-	if fm.autoScale {
-		if err := encoding.WriteGob(w, len(fm.Scalers)); err != nil {
-			return errors.WithStack(err)
-		}
-		for idx, scaler := range fm.Scalers {
-			if err := encoding.WriteGob(w, idx); err != nil {
-				return errors.WithStack(err)
-			}
-			if err := scaler.Marshal(w); err != nil {
-				return errors.WithStack(err)
-			}
-		}
-	}
+func (fm *AFM) marshalWeights(w io.Writer) error {
 	// write parameters
 	if err := nn.Save(fm.Parameters(), w); err != nil {
 		return errors.WithStack(err)
@@ -446,53 +239,7 @@ func (fm *AFM) Marshal(w io.Writer) error {
 	return nil
 }
 
-func (fm *AFM) Unmarshal(r io.Reader) error {
-	// read params
-	err := encoding.ReadGob(r, &fm.Params)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	fm.SetParams(fm.Params)
-	// read index
-	fm.Index, err = dataset.UnmarshalUnifiedIndex(r)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	// read dataset stats
-	if err = encoding.ReadGob(r, &fm.numFeatures); err != nil {
-		return errors.WithStack(err)
-	}
-	if err = encoding.ReadGob(r, &fm.numDimension); err != nil {
-		return errors.WithStack(err)
-	}
-	if err = encoding.ReadGob(r, &fm.embeddingDim); err != nil {
-		return errors.WithStack(err)
-	}
-	if len(fm.embeddingDim) > 0 {
-		fm.embeddingIndex, err = dataset.UnmarshalIndex(r)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-	}
-	// read scalers
-	if fm.autoScale {
-		var numScalers int
-		if err = encoding.ReadGob(r, &numScalers); err != nil {
-			return errors.WithStack(err)
-		}
-		fm.Scalers = make(map[int32]*AutoScaler, numScalers)
-		for i := 0; i < numScalers; i++ {
-			var idx int32
-			if err = encoding.ReadGob(r, &idx); err != nil {
-				return errors.WithStack(err)
-			}
-			scaler := NewAutoScaler()
-			if err = scaler.Unmarshal(r); err != nil {
-				return errors.WithStack(err)
-			}
-			fm.Scalers[idx] = scaler
-		}
-	}
+func (fm *AFM) unmarshalWeights(r io.Reader) error {
 	// read parameters
 	fm.B = nn.Zeros()
 	fm.W = nn.NewEmbedding(fm.numFeatures, 1)
@@ -503,7 +250,7 @@ func (fm *AFM) Unmarshal(r io.Reader) error {
 		fm.A[i] = nn.NewAttention(dim, fm.nFactors)
 		fm.E[i] = nn.NewLinear(dim, fm.nFactors)
 	}
-	if err = nn.Load(fm.Parameters(), r); err != nil {
+	if err := nn.Load(fm.Parameters(), r); err != nil {
 		return errors.WithStack(err)
 	}
 	return nil

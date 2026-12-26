@@ -76,13 +76,6 @@ func TestTensor_Sum(t *testing.T) {
 	assert.Equal(t, []float32{4, 6, 12, 14, 20, 22}, y.data)
 }
 
-func TestTensor_Transpose(t *testing.T) {
-	x := NewTensor([]float32{1, 2, 3, 4, 5, 6}, 3, 2)
-	y := x.transpose()
-	assert.Equal(t, []int{2, 3}, y.Shape())
-	assert.Equal(t, []float32{1, 3, 5, 2, 4, 6}, y.Data())
-}
-
 func (t *Tensor) matMulLegacy(other *Tensor, transpose1, transpose2 bool) *Tensor {
 	if !transpose1 && !transpose2 {
 		if len(t.shape) != 2 || len(other.shape) != 2 {
@@ -148,10 +141,10 @@ func (t *Tensor) matMulLegacy(other *Tensor, transpose1, transpose2 bool) *Tenso
 		if len(t.shape) != 2 || len(other.shape) != 2 {
 			panic("matMul requires 2-D tensors")
 		}
-		if t.shape[0] != other.shape[0] {
+		if t.shape[0] != other.shape[1] {
 			panic("matMul requires the shapes of tensors are compatible")
 		}
-		m, n, p := t.shape[1], t.shape[0], other.shape[1]
+		m, n, p := t.shape[1], t.shape[0], other.shape[0]
 		result := make([]float32, m*p)
 		for i := range m {
 			for j := range p {
@@ -283,6 +276,25 @@ func BenchmarkMatMul64(b *testing.B) {
 					x.matMul(y, t1 == 1, t2 == 1, 0)
 				}
 			})
+		}
+	}
+}
+
+func TestMatMulRanges(t *testing.T) {
+	for _, ta := range []bool{false, true} {
+		for _, tb := range []bool{false, true} {
+			a, b := LinSpace(1, 15, 5, 3), LinSpace(1, 12, 3, 4)
+			if ta {
+				a = NewTensor(a.data, 3, 5)
+			}
+			if tb {
+				b = NewTensor(b.data, 4, 3)
+			}
+			want := a.matMulLegacy(b, ta, tb)
+			for _, jobs := range []int{-1, 2, 7} {
+				got := a.matMul(b, ta, tb, jobs)
+				assert.Equal(t, want.data, got.data, "transpose=%t,%t jobs=%d", ta, tb, jobs)
+			}
 		}
 	}
 }

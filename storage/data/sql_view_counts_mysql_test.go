@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"sort"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,10 +21,10 @@ import (
 )
 
 // branchCounts snapshots a branch counter vector without prometheus/testutil.
-func branchCounts(t *testing.T, vec *prometheus.CounterVec) map[string]float64 {
+func branchCounts(t *testing.T, vec *prometheus.CounterVec, branches []string) map[string]float64 {
 	t.Helper()
-	out := make(map[string]float64, len(data.ViewCountBranches))
-	for _, branch := range data.ViewCountBranches {
+	out := make(map[string]float64, len(branches))
+	for _, branch := range branches {
 		var metric dto.Metric
 		require.NoError(t, vec.WithLabelValues(branch).Write(&metric))
 		out[branch] = metric.Counter.GetValue()
@@ -37,15 +36,15 @@ func branchCounts(t *testing.T, vec *prometheus.CounterVec) map[string]float64 {
 // branch deltas it produced, so a failed transaction is visibly uncommitted.
 func countDecisions(t *testing.T, fn func()) (evaluated, committed map[string]float64) {
 	t.Helper()
-	beforeEvaluated, beforeCommitted := branchCounts(t, data.TwitchViewCountDecisionsTotal), branchCounts(t, data.TwitchViewCountCommitsTotal)
+	beforeEvaluated, beforeCommitted := branchCounts(t, data.TwitchViewCountDecisionsTotal, data.ViewCountBranches), branchCounts(t, data.TwitchViewCountCommitsTotal, data.ViewCountBranches)
 	fn()
 	evaluated, committed = map[string]float64{}, map[string]float64{}
-	for branch, after := range branchCounts(t, data.TwitchViewCountDecisionsTotal) {
+	for branch, after := range branchCounts(t, data.TwitchViewCountDecisionsTotal, data.ViewCountBranches) {
 		if delta := after - beforeEvaluated[branch]; delta != 0 {
 			evaluated[branch] = delta
 		}
 	}
-	for branch, after := range branchCounts(t, data.TwitchViewCountCommitsTotal) {
+	for branch, after := range branchCounts(t, data.TwitchViewCountCommitsTotal, data.ViewCountBranches) {
 		if delta := after - beforeCommitted[branch]; delta != 0 {
 			committed[branch] = delta
 		}
@@ -72,23 +71,12 @@ func counterDelta(t *testing.T, counter *prometheus.CounterVec, label string, fn
 	return read() - before
 }
 
-func projectionBranchCounts(t *testing.T) map[string]float64 {
-	t.Helper()
-	out := make(map[string]float64, len(data.ItemProjectionBranches))
-	for _, branch := range data.ItemProjectionBranches {
-		var metric dto.Metric
-		require.NoError(t, data.ItemProjectionCommitsTotal.WithLabelValues(branch).Write(&metric))
-		out[branch] = metric.Counter.GetValue()
-	}
-	return out
-}
-
 func countProjectionCommits(t *testing.T, fn func()) map[string]float64 {
 	t.Helper()
-	before := projectionBranchCounts(t)
+	before := branchCounts(t, data.ItemProjectionCommitsTotal, data.ItemProjectionBranches)
 	fn()
 	committed := map[string]float64{}
-	for branch, after := range projectionBranchCounts(t) {
+	for branch, after := range branchCounts(t, data.ItemProjectionCommitsTotal, data.ItemProjectionBranches) {
 		if delta := after - before[branch]; delta != 0 {
 			committed[branch] = delta
 		}
@@ -484,46 +472,56 @@ func TestMySQLTwitchViewCountsOtherProviderBatchRetainsLabels(t *testing.T) {
 	require.Zero(t, rows)
 }
 
+// Hold the embedding patch's row lock until MySQL confirms the count writer
+// is blocked on this fixture. Each edit runs once, so a lost write stays lost.
+func patchWhileCountWriterWaits(t *testing.T, db *sql.DB, prefix string, patcher data.AtomicItemLabelPatcher, id string, writeCount func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var done chan error
+	patch := map[string]any{"embedding": []float64{.75, .875}, "extra": "retained"}
+	_, handled, patchErr := patcher.PatchItemLabelsAtomic(ctx, id, patch, func(data.Item) error {
+		done = make(chan error, 1)
+		go func() { done <- writeCount(ctx) }()
+		for {
+			var waiting bool
+			err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM performance_schema.data_locks WHERE OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME=? AND LOCK_STATUS='WAITING')", prefix+"items").Scan(&waiting)
+			if err != nil {
+				return fmt.Errorf("observe count writer waiting for row lock: %w", err)
+			}
+			if waiting {
+				return nil
+			}
+			select {
+			case err := <-done:
+				done = nil
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("count writer committed before the embedding patch released its lock")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	})
+	if done != nil {
+		require.NoError(t, <-done)
+	}
+	require.NoError(t, patchErr)
+	require.True(t, handled)
+	require.NotNil(t, done, "patch validator never ran")
+}
+
 func TestMySQLTwitchViewCountsPreserveConcurrentLabelsAndTransitions(t *testing.T) {
 	ctx := context.Background()
-	_, db, _, _ := countFixture(t)
+	_, db, client, prefix := countFixture(t)
 	require.NoError(t, db.Init())
 	item := liveItem("live", 1000)
 	require.NoError(t, db.BatchInsertItems(ctx, []data.Item{item}))
 	patcher := db.(data.AtomicItemLabelPatcher)
 	validate := func(data.Item) error { return nil }
-	var wg sync.WaitGroup
-	failures := make(chan error, 2)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 50; i++ {
-			next := liveItem("live", int64(1001+i))
-			if err := db.BatchInsertItems(data.WithTwitchLiveProjection(ctx), []data.Item{next}); err != nil {
-				failures <- err
-				return
-			}
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 50; i++ {
-			_, handled, err := patcher.PatchItemLabelsAtomic(ctx, "live", map[string]any{"embedding": []float64{.75, .875}, "extra": "retained"}, validate)
-			if err != nil {
-				failures <- err
-				return
-			}
-			if !handled {
-				failures <- fmt.Errorf("atomic path not used")
-				return
-			}
-		}
-	}()
-	wg.Wait()
-	close(failures)
-	for err := range failures {
-		require.NoError(t, err)
-	}
+	patchWhileCountWriterWaits(t, client, prefix, patcher, "live", func(ctx context.Context) error {
+		return db.BatchInsertItems(data.WithTwitchLiveProjection(ctx), []data.Item{liveItem("live", 1050)})
+	})
 	current, err := db.GetItem(ctx, "live")
 	require.NoError(t, err)
 	require.Equal(t, float64(1050), viewCount(t, current))

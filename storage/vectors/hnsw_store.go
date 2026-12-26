@@ -54,7 +54,10 @@ import (
 //
 //	hnsw:///var/lib/gorse/master/vectors?m=32&ef_construction=200&ef_search=100
 //
-// A crash loses the writes since the last snapshot (at most snapshot_interval).
+// snapshot_interval controls how often maintenance checks for collections
+// quiet for at least two seconds. Continuous writes can delay snapshots
+// indefinitely. Optimize and Close flush pending changes explicitly.
+// Timestamp-only refreshes do not trigger snapshots. A crash loses unsaved writes.
 // The master's next cycle restores them because it diffs against the store.
 
 const (
@@ -447,7 +450,7 @@ func (db *HNSWStore) GetVectors(ctx context.Context, name string, ids []string) 
 	if err != nil {
 		return nil, err
 	}
-	return orderVectors(ids, collection.get(ids)), nil
+	return collection.get(ids), nil
 }
 
 func (db *HNSWStore) DeleteVectors(ctx context.Context, name string, timestamp time.Time) error {
@@ -1050,7 +1053,12 @@ func (c *hnswCollection) get(ids []string) []Vector {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	vectors := make([]Vector, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
 		slot, found := c.meta.slots[id]
 		if !found {
 			continue
@@ -1077,12 +1085,8 @@ func (c *hnswCollection) query(q Vector, categories []string, topK int) ([]Score
 	start := time.Now()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.dim > 0 {
-		if q.IsSparse() || q.Len() != c.dim {
-			return nil, errors.Errorf("query has dimension %d, collection %s expects %d", q.Len(), c.name, c.dim)
-		}
-	} else if len(q.Indices) == 0 || len(q.Indices) != len(q.Values) {
-		return nil, errors.Errorf("collection %s expects a sparse query", c.name)
+	if c.dim > 0 && (q.IsSparse() || q.Len() != c.dim) {
+		return nil, errors.Errorf("query has dimension %d, collection %s expects %d", q.Len(), c.name, c.dim)
 	}
 
 	mode := "graph"
@@ -1091,7 +1095,7 @@ func (c *hnswCollection) query(q Vector, categories []string, topK int) ([]Score
 		mode = "inverted"
 		indices, values, err := normalizeSparse(q)
 		if err != nil {
-			return nil, err
+			return nil, errors.Wrapf(err, "sparse query for collection %s", c.name)
 		}
 		match, matching := c.meta.matchSets(categories, nil)
 		if matching == 0 {
@@ -1122,7 +1126,7 @@ func (c *hnswCollection) query(q Vector, categories []string, topK int) ([]Score
 			mode = "scan"
 			found = c.dense.scan(s, values, k, accept)
 		} else {
-			found = c.dense.search(s, values, k, max(c.opts.params.EFSearch, k), accept)
+			found = c.dense.search(s, values, k, c.opts.params.EFSearch, accept)
 		}
 	}
 

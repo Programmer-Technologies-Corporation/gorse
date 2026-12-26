@@ -25,7 +25,7 @@ import (
 	"github.com/samber/lo"
 )
 
-var expressionPattern = regexp.MustCompile(`^(?P<feedback_type>[a-zA-Z][a-zA-Z0-9_]*)(?P<expr_type><=|>=|<|>|=)?(?P<value>[0-9]*\.?[0-9]*)$`)
+var expressionPattern = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9_]*)(?:(<=|>=|<|>)([0-9]+\.?[0-9]*|\.[0-9]+))?$`)
 
 type ExprType int
 
@@ -67,38 +67,30 @@ func (f *FeedbackTypeExpression) String() string {
 }
 
 func (f *FeedbackTypeExpression) FromString(data string) error {
-	groupNames := expressionPattern.SubexpNames()
-	subMatches := expressionPattern.FindStringSubmatch(data)
-	if len(subMatches) == 0 {
+	matches := expressionPattern.FindStringSubmatch(data)
+	if matches == nil {
 		return errors.New("invalid expression format, expected format: <feedback_type>[<operator><value>]")
 	}
-	for i, match := range subMatches {
-		switch groupNames[i] {
-		case "feedback_type":
-			f.FeedbackType = match
-		case "expr_type":
-			switch match {
-			case "<":
-				f.ExprType = Less
-			case "<=":
-				f.ExprType = LessOrEqual
-			case ">":
-				f.ExprType = Greater
-			case ">=":
-				f.ExprType = GreaterOrEqual
-			default:
-				f.ExprType = None
-			}
-		case "value":
-			if len(match) > 0 {
-				var err error
-				f.Value, err = strconv.ParseFloat(match, 64)
-				if err != nil {
-					return fmt.Errorf("invalid value: %w", err)
-				}
-			}
-		}
+	parsed := FeedbackTypeExpression{FeedbackType: matches[1]}
+	switch matches[2] {
+	case "":
+		*f = parsed
+		return nil
+	case "<":
+		parsed.ExprType = Less
+	case "<=":
+		parsed.ExprType = LessOrEqual
+	case ">":
+		parsed.ExprType = Greater
+	case ">=":
+		parsed.ExprType = GreaterOrEqual
 	}
+	value, err := strconv.ParseFloat(matches[3], 64)
+	if err != nil {
+		return fmt.Errorf("invalid value: %w", err)
+	}
+	parsed.Value = value
+	*f = parsed
 	return nil
 }
 

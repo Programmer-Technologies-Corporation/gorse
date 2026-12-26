@@ -65,7 +65,6 @@ type retentionStreamStore struct {
 	once                  sync.Once
 	mu                    sync.Mutex
 	scans                 []data.ScanOptions
-	itemLimit             *time.Time
 }
 
 func (d *retentionStreamStore) CountUsers(context.Context) (int, error) { return 2, nil }
@@ -93,8 +92,7 @@ func retentionStream[T any](ctx context.Context, values []T) (chan []T, chan err
 func (d *retentionStreamStore) GetUserStream(ctx context.Context, _ int) (chan []data.User, chan error) {
 	return retentionStream(ctx, []data.User{{UserId: "u0", Labels: map[string]any{"tag": "shared"}}, {UserId: "u1", Labels: map[string]any{"tag": "shared"}}})
 }
-func (d *retentionStreamStore) GetItemStream(ctx context.Context, size int, limit *time.Time) (chan []data.Item, chan error) {
-	d.itemLimit = limit
+func (d *retentionStreamStore) GetItemStream(ctx context.Context, size int, _ *time.Time) (chan []data.Item, chan error) {
 	out, errs := make(chan []data.Item), make(chan error, 1)
 	go func() {
 		defer close(out)

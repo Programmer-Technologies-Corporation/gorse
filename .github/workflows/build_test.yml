@@ -94,7 +94,7 @@ jobs:
 
     steps:
     - name: Set up dataset
-      run: |
+      run: &setup_unix_datasets |
         mkdir -p ~/.gorse/dataset
         mkdir -p ~/.gorse/download
         wget https://cdn.gorse.io/datasets/ml-100k.zip -P ~/.gorse/download
@@ -169,23 +169,7 @@ jobs:
     runs-on: macos-latest
     steps:
     - name: Set up dataset
-      run: |
-        mkdir -p ~/.gorse/dataset
-        mkdir -p ~/.gorse/download
-        wget https://cdn.gorse.io/datasets/ml-100k.zip -P ~/.gorse/download
-        wget https://cdn.gorse.io/datasets/ml-1m.zip -P ~/.gorse/download
-        wget https://cdn.gorse.io/datasets/pinterest-20.zip -P ~/.gorse/download
-        wget https://cdn.gorse.io/datasets/frappe.zip -P ~/.gorse/download
-        wget https://cdn.gorse.io/datasets/ml-tag.zip -P ~/.gorse/download
-        wget https://cdn.gorse.io/datasets/criteo.zip -P ~/.gorse/download
-        wget https://cdn.gorse.io/datasets/mnist.zip -P ~/.gorse/download
-        unzip ~/.gorse/download/ml-100k.zip -d ~/.gorse/dataset
-        unzip ~/.gorse/download/ml-1m.zip -d ~/.gorse/dataset
-        unzip ~/.gorse/download/pinterest-20.zip -d ~/.gorse/dataset
-        unzip ~/.gorse/download/frappe.zip -d ~/.gorse/dataset
-        unzip ~/.gorse/download/ml-tag.zip -d ~/.gorse/dataset
-        unzip ~/.gorse/download/criteo.zip -d ~/.gorse/dataset
-        unzip ~/.gorse/download/mnist.zip -d ~/.gorse/dataset
+      run: *setup_unix_datasets
 
     - uses: actions/checkout@v5
     - uses: actions/setup-go@v5
@@ -372,10 +356,13 @@ jobs:
       - name: Check dashboard URL
         run: |
           for i in {1..10}; do
-            curl -sSf http://localhost:8088 && break
-            docker logs playground
-            sleep 10
+            if curl -fsS --max-time 10 -o /dev/null http://localhost:8088; then
+              exit 0
+            fi
+            if (( i < 10 )); then sleep 10; fi
           done
+          docker logs playground
+          exit 1
 
   golangci:
     name: lint

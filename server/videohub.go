@@ -281,14 +281,11 @@ func (s *RestServer) QueryItemToItem(ctx context.Context, cfg config.ItemToItemC
 }
 
 func (s *RestServer) patchItemLabels(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
 	if !s.Config.VideoHub.LabelPatch {
 		PageNotFound(response, errors.New("label patch is disabled by [videohub].label_patch"))
 		return
 	}
+	ctx := request.Request.Context()
 	itemId := request.PathParameter("item-id")
 	var patch map[string]any
 	if err := request.ReadEntity(&patch); err != nil {
@@ -314,66 +311,26 @@ func (s *RestServer) patchItemLabels(request *restful.Request, response *restful
 	}
 	defer release()
 
-	item, err := s.DataClient.GetItem(ctx, itemId)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			LabelPatchTotal.WithLabelValues("not_found").Inc()
-			PageNotFound(response, err)
-		} else {
-			LabelPatchTotal.WithLabelValues("error").Inc()
-			InternalServerError(response, err)
-		}
-		return
-	}
-	merged, err := mergeLabels(item.Labels, patch)
-	if err != nil {
-		LabelPatchTotal.WithLabelValues("rejected").Inc()
-		BadRequest(response, err)
-		return
-	}
-	if err = s.checkLabelsSize(merged); err != nil {
-		LabelPatchTotal.WithLabelValues("rejected").Inc()
-		TooManyRequests(response, err)
-		return
-	}
-	item.Labels = merged
-	if err = s.validateItemEmbeddings([]data.Item{item}); err != nil {
-		LabelPatchTotal.WithLabelValues("rejected").Inc()
-		BadRequest(response, err)
-		return
-	}
-	// Split-count storage merges against the locked current row. Reusing the
-	// earlier read here would overwrite a newer count during an embedding patch.
-	handled := false
 	validationStatus := 0
-	if patcher, ok := s.DataClient.(data.AtomicItemLabelPatcher); ok {
-		var current data.Item
-		current, handled, err = patcher.PatchItemLabelsAtomic(ctx, itemId, patch, func(actual data.Item) error {
-			if validationError := s.checkLabelsSize(actual.Labels); validationError != nil {
-				validationStatus = 429
-				return validationError
-			}
-			if validationError := s.validateItemEmbeddings([]data.Item{actual}); validationError != nil {
-				validationStatus = 400
-				return validationError
-			}
-			return nil
-		})
-		if handled && err == nil {
-			item = current
+	item, err := data.PatchItemLabels(ctx, s.DataClient, itemId, patch, func(actual data.Item) error {
+		if err := s.checkLabelsSize(actual.Labels); err != nil {
+			validationStatus = http.StatusTooManyRequests
+			return err
 		}
-	}
-	if !handled {
-		err = s.DataClient.ModifyItem(ctx, itemId, data.ItemPatch{Labels: merged})
-	}
+		if err := s.validateItemEmbeddings([]data.Item{actual}); err != nil {
+			validationStatus = http.StatusBadRequest
+			return err
+		}
+		return nil
+	})
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			LabelPatchTotal.WithLabelValues("not_found").Inc()
 			PageNotFound(response, err)
-		} else if validationStatus == 429 {
+		} else if validationStatus == http.StatusTooManyRequests {
 			LabelPatchTotal.WithLabelValues("rejected").Inc()
 			TooManyRequests(response, err)
-		} else if validationStatus == 400 {
+		} else if validationStatus == http.StatusBadRequest || errors.Is(err, data.ErrNonObjectItemLabels) {
 			LabelPatchTotal.WithLabelValues("rejected").Inc()
 			BadRequest(response, err)
 		} else {
@@ -392,28 +349,4 @@ func (s *RestServer) patchItemLabels(request *restful.Request, response *restful
 	}
 	LabelPatchTotal.WithLabelValues("ok").Inc()
 	Ok(response, Success{RowAffected: 1})
-}
-
-// mergeLabels applies a top-level key merge: keys in patch replace keys in the
-// existing label object and null values delete keys. Items whose labels are not
-// an object (legacy string arrays) cannot be merged.
-func mergeLabels(existing any, patch map[string]any) (map[string]any, error) {
-	merged := make(map[string]any)
-	switch labels := existing.(type) {
-	case nil:
-	case map[string]any:
-		for key, value := range labels {
-			merged[key] = value
-		}
-	default:
-		return nil, errors.New("item labels are not a JSON object and cannot be merged")
-	}
-	for key, value := range patch {
-		if value == nil {
-			delete(merged, key)
-		} else {
-			merged[key] = value
-		}
-	}
-	return merged, nil
 }

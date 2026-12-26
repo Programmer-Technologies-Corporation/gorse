@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -178,17 +179,19 @@ type SQLItem struct {
 	Comment    string    `gorm:"column:comment"`
 }
 
-func NewSQLItem(item Item) (sqlItem SQLItem) {
-	var buf []byte
-	sqlItem.ItemId = item.ItemId
-	sqlItem.IsHidden = item.IsHidden
-	buf, _ = jsonutil.Marshal(item.Categories)
-	sqlItem.Categories = string(buf)
-	sqlItem.Timestamp = item.Timestamp
-	buf, _ = jsonutil.Marshal(item.Labels)
-	sqlItem.Labels = string(buf)
-	sqlItem.Comment = item.Comment
-	return
+func NewSQLItem(item Item) (SQLItem, error) {
+	categories, err := jsonutil.Marshal(item.Categories)
+	if err != nil {
+		return SQLItem{}, errors.Wrap(err, "marshal item categories")
+	}
+	labels, err := jsonutil.Marshal(item.Labels)
+	if err != nil {
+		return SQLItem{}, errors.Wrap(err, "marshal item labels")
+	}
+	return SQLItem{
+		ItemId: item.ItemId, IsHidden: item.IsHidden, Categories: string(categories),
+		Timestamp: item.Timestamp, Labels: string(labels), Comment: item.Comment,
+	}, nil
 }
 
 type SQLUser struct {
@@ -197,13 +200,12 @@ type SQLUser struct {
 	Comment string `gorm:"column:comment"`
 }
 
-func NewSQLUser(user User) (sqlUser SQLUser) {
-	var buf []byte
-	sqlUser.UserId = user.UserId
-	buf, _ = jsonutil.Marshal(user.Labels)
-	sqlUser.Labels = string(buf)
-	sqlUser.Comment = user.Comment
-	return
+func NewSQLUser(user User) (SQLUser, error) {
+	labels, err := jsonutil.Marshal(user.Labels)
+	if err != nil {
+		return SQLUser{}, errors.Wrap(err, "marshal user labels")
+	}
+	return SQLUser{UserId: user.UserId, Labels: string(labels), Comment: user.Comment}, nil
 }
 
 type ClickHouseItem struct {
@@ -211,11 +213,13 @@ type ClickHouseItem struct {
 	Version time.Time `gorm:"column:version"`
 }
 
-func NewClickHouseItem(item Item) (clickHouseItem ClickHouseItem) {
-	clickHouseItem.SQLItem = NewSQLItem(item)
-	clickHouseItem.Timestamp = item.Timestamp.In(time.UTC)
-	clickHouseItem.Version = time.Now().In(time.UTC)
-	return
+func NewClickHouseItem(item Item) (ClickHouseItem, error) {
+	row, err := NewSQLItem(item)
+	if err != nil {
+		return ClickHouseItem{}, err
+	}
+	row.Timestamp = item.Timestamp.UTC()
+	return ClickHouseItem{SQLItem: row, Version: time.Now().UTC()}, nil
 }
 
 type ClickhouseUser struct {
@@ -223,10 +227,12 @@ type ClickhouseUser struct {
 	Version time.Time `gorm:"column:version"`
 }
 
-func NewClickhouseUser(user User) (clickhouseUser ClickhouseUser) {
-	clickhouseUser.SQLUser = NewSQLUser(user)
-	clickhouseUser.Version = time.Now().In(time.UTC)
-	return
+func NewClickhouseUser(user User) (ClickhouseUser, error) {
+	row, err := NewSQLUser(user)
+	if err != nil {
+		return ClickhouseUser{}, err
+	}
+	return ClickhouseUser{SQLUser: row, Version: time.Now().UTC()}, nil
 }
 
 func FeedbackTypeExpressionToSQL(db *gorm.DB, e expression.FeedbackTypeExpression) *gorm.DB {
@@ -267,7 +273,7 @@ const (
 func (d *SQLDatabase) Optimize() error {
 	if d.driver == ClickHouse {
 		for _, tableName := range []string{d.UsersTable(), d.ItemsTable(), d.FeedbackTable(),
-			d.AggregatingFeedbackTable(), d.UserFeedbackTable(), d.ItemFeedbackTable(), d.LatestItemsTable()} {
+			d.UserFeedbackTable(), d.ItemFeedbackTable(), d.LatestItemsTable()} {
 			_, err := d.client.Exec("OPTIMIZE TABLE " + tableName)
 			if err != nil {
 				return errors.WithStack(err)
@@ -421,17 +427,6 @@ func (d *SQLDatabase) Init() error {
 			Updated      time.Time `gorm:"column:updated;type:SimpleAggregateFunction(max, DateTime64(9,'UTC'))"`
 			Labels       string    `gorm:"column:labels;type:SimpleAggregateFunction(anyLast, String)"`
 			Comment      string    `gorm:"column:comment;type:SimpleAggregateFunction(anyLast, String)"`
-		}
-		err = d.gormDB.Set("gorm:table_options", "ENGINE = AggregatingMergeTree() ORDER BY (user_id, item_id, feedback_type)").AutoMigrate(AggregatingFeedback{})
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		err = d.gormDB.Exec(fmt.Sprintf("CREATE MATERIALIZED VIEW IF NOT EXISTS %s_mv TO %s AS "+
-			"SELECT feedback_type, user_id, item_id, sum(value) AS value, min(time_stamp) AS time_stamp, max(updated) AS updated, anyLast(labels) AS labels, anyLast(comment) AS comment "+
-			"FROM %s GROUP BY feedback_type, user_id, item_id",
-			d.AggregatingFeedbackTable(), d.AggregatingFeedbackTable(), d.FeedbackTable())).Error
-		if err != nil {
-			return errors.WithStack(err)
 		}
 		type UserFeedback AggregatingFeedback
 		err = d.gormDB.Set("gorm:table_options", "ENGINE = AggregatingMergeTree() ORDER BY (user_id, item_id, feedback_type)").AutoMigrate(UserFeedback{})
@@ -732,18 +727,23 @@ func postgresSearchColumn(column string) (string, bool) {
 	case "item.Labels":
 		return "labels::text", true
 	default:
-		const labelsPrefix = "item.Labels."
-		if len(column) > len(labelsPrefix) && strings.HasPrefix(column, labelsPrefix) {
-			path := strings.Split(column[len(labelsPrefix):], ".")
-			if lo.EveryBy(path, isPostgresJSONPathElement) {
-				return fmt.Sprintf("labels::jsonb #>> '{%s}'", strings.Join(path, ",")), true
-			}
+		if path, ok := searchLabelPath(column); ok {
+			return fmt.Sprintf("labels::jsonb #>> '{%s}'", strings.Join(path, ",")), true
 		}
 	}
 	return "", false
 }
 
-func isPostgresJSONPathElement(s string) bool {
+func searchLabelPath(column string) ([]string, bool) {
+	suffix, ok := strings.CutPrefix(column, "item.Labels.")
+	if !ok {
+		return nil, false
+	}
+	path := strings.Split(suffix, ".")
+	return path, lo.EveryBy(path, isJSONPathElement)
+}
+
+func isJSONPathElement(s string) bool {
 	if s == "" {
 		return false
 	}
@@ -786,12 +786,8 @@ func clickHouseSearchColumn(column string) (string, bool) {
 	case "item.Labels":
 		return "labels", true
 	default:
-		const labelsPrefix = "item.Labels."
-		if len(column) > len(labelsPrefix) && strings.HasPrefix(column, labelsPrefix) {
-			path := strings.Split(column[len(labelsPrefix):], ".")
-			if lo.EveryBy(path, isPostgresJSONPathElement) {
-				return fmt.Sprintf("JSONExtractRaw(labels, '%s')", strings.Join(path, "', '")), true
-			}
+		if path, ok := searchLabelPath(column); ok {
+			return fmt.Sprintf("JSONExtractRaw(labels, '%s')", strings.Join(path, "', '")), true
 		}
 	}
 	return "", false
@@ -824,12 +820,8 @@ func mysqlSearchColumn(column string) (string, bool) {
 	case "item.Labels":
 		return "JSON_UNQUOTE(JSON_EXTRACT(labels, '$'))", true
 	default:
-		const labelsPrefix = "item.Labels."
-		if len(column) > len(labelsPrefix) && strings.HasPrefix(column, labelsPrefix) {
-			path := strings.Split(column[len(labelsPrefix):], ".")
-			if lo.EveryBy(path, isPostgresJSONPathElement) {
-				return fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(labels, '%s'))", mysqlJSONPath(path)), true
-			}
+		if path, ok := searchLabelPath(column); ok {
+			return fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(labels, '%s'))", mysqlJSONPath(path)), true
 		}
 	}
 	return "", false
@@ -869,12 +861,8 @@ func sqliteSearchColumn(column, qualifier string) (string, bool) {
 	case "item.Labels":
 		return fmt.Sprintf("json_extract(%s, '$')", columnName("labels")), true
 	default:
-		const labelsPrefix = "item.Labels."
-		if len(column) > len(labelsPrefix) && strings.HasPrefix(column, labelsPrefix) {
-			path := strings.Split(column[len(labelsPrefix):], ".")
-			if lo.EveryBy(path, isPostgresJSONPathElement) {
-				return fmt.Sprintf("json_extract(%s, '%s')", columnName("labels"), mysqlJSONPath(path)), true
-			}
+		if path, ok := searchLabelPath(column); ok {
+			return fmt.Sprintf("json_extract(%s, '%s')", columnName("labels"), mysqlJSONPath(path)), true
 		}
 	}
 	return "", false
@@ -951,7 +939,11 @@ func (d *SQLDatabase) BatchInsertItems(ctx context.Context, items []Item) error 
 		for _, item := range items {
 			if !memo.Contains(item.ItemId) {
 				memo.Add(item.ItemId)
-				rows = append(rows, NewClickHouseItem(item))
+				row, err := NewClickHouseItem(item)
+				if err != nil {
+					return err
+				}
+				rows = append(rows, row)
 			}
 		}
 		err := d.gormDB.Create(rows).Error
@@ -962,7 +954,10 @@ func (d *SQLDatabase) BatchInsertItems(ctx context.Context, items []Item) error 
 		for _, item := range items {
 			if !memo.Contains(item.ItemId) {
 				memo.Add(item.ItemId)
-				row := NewSQLItem(item)
+				row, err := NewSQLItem(item)
+				if err != nil {
+					return err
+				}
 				row.Timestamp = d.normalizeTimestampForWrite(row.Timestamp)
 				rows = append(rows, row)
 			}
@@ -973,6 +968,25 @@ func (d *SQLDatabase) BatchInsertItems(ctx context.Context, items []Item) error 
 		}).Create(rows).Error
 		return errors.WithStack(err)
 	}
+}
+
+func (d *SQLDatabase) withCategories(tx *gorm.DB, categories []string) (*gorm.DB, error) {
+	if len(categories) == 0 {
+		return tx, nil
+	}
+	q, err := jsonutil.Marshal(categories)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	switch d.driver {
+	case Postgres:
+		tx = tx.Where("categories::jsonb @> ?::jsonb", string(q))
+	case MySQL, SQLite:
+		tx = tx.Where("JSON_CONTAINS(categories,?)", string(q))
+	case ClickHouse:
+		tx = tx.Where("hasAll(JSONExtractArrayRaw(categories),JSONExtractArrayRaw(?))", string(q))
+	}
+	return tx, nil
 }
 
 func (d *SQLDatabase) BatchGetItems(ctx context.Context, itemIds []string, opts GetOptions) ([]Item, error) {
@@ -989,23 +1003,9 @@ func (d *SQLDatabase) BatchGetItems(ctx context.Context, itemIds []string, opts 
 		Table(d.ItemsTable()).
 		Select(selectFields).
 		Where("item_id IN ?", itemIds)
-	// Add category filter if specified (using JSON functions for portability)
-	if len(opts.Categories) > 0 {
-		q, err := jsonutil.Marshal(opts.Categories)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		switch d.driver {
-		case Postgres:
-			// PostgreSQL: use jsonb @> for array containment
-			query = query.Where("categories::jsonb @> ?::jsonb", string(q))
-		case MySQL, SQLite:
-			// MySQL/SQLite: use JSON_CONTAINS (checks if all categories are present)
-			query = query.Where("JSON_CONTAINS(categories,?)", string(q))
-		case ClickHouse:
-			// ClickHouse: use hasAll for array containment
-			query = query.Where("hasAll(JSONExtractArrayRaw(categories),JSONExtractArrayRaw(?))", string(q))
-		}
+	query, err := d.withCategories(query, opts.Categories)
+	if err != nil {
+		return nil, err
 	}
 	// Add hidden filter if specified
 	if opts.SkipHidden {
@@ -1245,19 +1245,9 @@ func (d *SQLDatabase) GetLatestItems(ctx context.Context, n int, categories []st
 		Table(tableName).
 		Select(d.itemSelectColumns()).
 		Where("is_hidden = ?", false)
-	if len(categories) > 0 {
-		q, err := jsonutil.Marshal(categories)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		switch d.driver {
-		case Postgres:
-			tx = tx.Where("categories::jsonb @> ?::jsonb", string(q))
-		case MySQL, SQLite:
-			tx = tx.Where("JSON_CONTAINS(categories,?)", string(q))
-		case ClickHouse:
-			tx = tx.Where("hasAll(JSONExtractArrayRaw(categories),JSONExtractArrayRaw(?))", string(q))
-		}
+	tx, err := d.withCategories(tx, categories)
+	if err != nil {
+		return nil, err
 	}
 	if after != nil {
 		tx = tx.Where("time_stamp > ?", *after)
@@ -1330,11 +1320,7 @@ func (d *SQLDatabase) GetItemFeedback(ctx context.Context, itemId string, feedba
 	}
 	tx.Where("item_id = ?", itemId)
 	if len(feedbackTypes) > 0 {
-		db := d.gormDB
-		for _, feedbackType := range feedbackTypes {
-			db = db.Or("feedback_type = ?", feedbackType)
-		}
-		tx = tx.Where(db)
+		tx = tx.Where("feedback_type IN ?", feedbackTypes)
 	}
 	result, err := tx.Rows()
 	if err != nil {
@@ -1354,7 +1340,11 @@ func (d *SQLDatabase) BatchInsertUsers(ctx context.Context, users []User) error 
 		for _, user := range users {
 			if !memo.Contains(user.UserId) {
 				memo.Add(user.UserId)
-				rows = append(rows, NewClickhouseUser(user))
+				row, err := NewClickhouseUser(user)
+				if err != nil {
+					return err
+				}
+				rows = append(rows, row)
 			}
 		}
 		err := d.gormDB.Create(rows).Error
@@ -1365,7 +1355,11 @@ func (d *SQLDatabase) BatchInsertUsers(ctx context.Context, users []User) error 
 		for _, user := range users {
 			if !memo.Contains(user.UserId) {
 				memo.Add(user.UserId)
-				rows = append(rows, NewSQLUser(user))
+				row, err := NewSQLUser(user)
+				if err != nil {
+					return err
+				}
+				rows = append(rows, row)
 			}
 		}
 		err := d.gormDB.WithContext(ctx).Clauses(clause.OnConflict{
@@ -1522,6 +1516,18 @@ func (d *SQLDatabase) GetUserFeedback(ctx context.Context, userId string, endTim
 	return readFeedbackRows(result)
 }
 
+func existingFeedbackIDs(tx *gorm.DB, table, column string, ids []string) (mapset.Set[string], error) {
+	existing := mapset.NewSet[string]()
+	for batch := range slices.Chunk(ids, 500) {
+		var found []string
+		if err := tx.Table(table).Where(column+" IN ?", batch).Pluck(column, &found).Error; err != nil {
+			return nil, errors.WithStack(err)
+		}
+		existing.Append(found...)
+	}
+	return existing, nil
+}
+
 // BatchInsertFeedback insert a batch feedback into MySQL.
 // If insertUser set, new users will be inserted to user table.
 // If insertItem set, new items will be inserted to item table.
@@ -1568,16 +1574,10 @@ func (d *SQLDatabase) BatchInsertFeedback(ctx context.Context, feedback []Feedba
 			}
 		}
 	} else {
-		for _, user := range users.ToSlice() {
-			rs, err := tx.Table(d.UsersTable()).Select("user_id").Where("user_id = ?", user).Rows()
-			if err != nil {
-				return errors.WithStack(err)
-			} else if !rs.Next() {
-				users.Remove(user)
-			}
-			if err = rs.Close(); err != nil {
-				return errors.WithStack(err)
-			}
+		var err error
+		users, err = existingFeedbackIDs(tx, d.UsersTable(), "user_id", users.ToSlice())
+		if err != nil {
+			return err
 		}
 	}
 	// insert items
@@ -1612,86 +1612,65 @@ func (d *SQLDatabase) BatchInsertFeedback(ctx context.Context, feedback []Feedba
 			}
 		}
 	} else {
-		for _, item := range items.ToSlice() {
-			rs, err := tx.Table(d.ItemsTable()).Select("item_id").Where("item_id = ?", item).Rows()
-			if err != nil {
-				return errors.WithStack(err)
-			} else if !rs.Next() {
-				items.Remove(item)
-			}
-			if err = rs.Close(); err != nil {
-				return errors.WithStack(err)
-			}
+		var err error
+		items, err = existingFeedbackIDs(tx, d.ItemsTable(), "item_id", items.ToSlice())
+		if err != nil {
+			return err
 		}
 	}
-	// insert feedback
+	rows := make([]Feedback, 0, len(feedback))
+	seen := make(map[FeedbackKey]struct{}, len(feedback))
+	for _, f := range feedback {
+		if !users.Contains(f.UserId) || !items.Contains(f.ItemId) {
+			continue
+		}
+		if _, duplicate := seen[f.FeedbackKey]; duplicate {
+			continue
+		}
+		seen[f.FeedbackKey] = struct{}{}
+		f.Timestamp = d.normalizeTimestampForWrite(f.Timestamp)
+		f.Updated = f.Timestamp
+		rows = append(rows, f)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
 	if d.driver == ClickHouse {
-		rows := make([]Feedback, 0, len(feedback))
-		memo := make(map[lo.Tuple3[string, string, string]]struct{})
-		for _, f := range feedback {
-			if users.Contains(f.UserId) && items.Contains(f.ItemId) {
-				if _, exist := memo[lo.Tuple3[string, string, string]{f.FeedbackType, f.UserId, f.ItemId}]; !exist {
-					memo[lo.Tuple3[string, string, string]{f.FeedbackType, f.UserId, f.ItemId}] = struct{}{}
-					f.Timestamp = f.Timestamp.In(time.UTC)
-					f.Updated = f.Timestamp
-					rows = append(rows, f)
-				}
-			}
-		}
-		if len(rows) == 0 {
-			return nil
-		}
-		err := tx.Create(rows).Error
-		return errors.WithStack(err)
-	} else {
-		rows := make([]Feedback, 0, len(feedback))
-		memo := make(map[lo.Tuple3[string, string, string]]struct{})
-		for _, f := range feedback {
-			if users.Contains(f.UserId) && items.Contains(f.ItemId) {
-				if _, exist := memo[lo.Tuple3[string, string, string]{f.FeedbackType, f.UserId, f.ItemId}]; !exist {
-					memo[lo.Tuple3[string, string, string]{f.FeedbackType, f.UserId, f.ItemId}] = struct{}{}
-					f.Timestamp = d.normalizeTimestampForWrite(f.Timestamp)
-					f.Updated = f.Timestamp
-					rows = append(rows, f)
-				}
-			}
-		}
-		if len(rows) == 0 {
-			return nil
-		}
-		var updates clause.Set
-		if overwrite {
-			updates = clause.AssignmentColumns([]string{"time_stamp", "updated", "labels", "comment", "value"})
-		} else {
-			values := make(map[string]any)
-			switch d.driver {
-			case MySQL:
-				values["value"] = clause.Column{Raw: true, Name: "value + VALUES(value)"}
-				values["time_stamp"] = clause.Column{Raw: true, Name: "LEAST(time_stamp, VALUES(time_stamp))"}
-				values["updated"] = clause.Column{Raw: true, Name: "GREATEST(updated, VALUES(updated))"}
-				values["labels"] = clause.Column{Raw: true, Name: "VALUES(labels)"}
-				values["comment"] = clause.Column{Raw: true, Name: "VALUES(comment)"}
-			case Postgres:
-				values["value"] = clause.Column{Raw: true, Name: fmt.Sprintf("%s.value + EXCLUDED.value", d.FeedbackTable())}
-				values["time_stamp"] = clause.Column{Raw: true, Name: fmt.Sprintf("LEAST(%s.time_stamp, EXCLUDED.time_stamp)", d.FeedbackTable())}
-				values["updated"] = clause.Column{Raw: true, Name: fmt.Sprintf("GREATEST(%s.updated, EXCLUDED.updated)", d.FeedbackTable())}
-				values["labels"] = clause.Column{Raw: true, Name: "EXCLUDED.labels"}
-				values["comment"] = clause.Column{Raw: true, Name: "EXCLUDED.comment"}
-			case SQLite:
-				values["value"] = clause.Column{Raw: true, Name: "value + excluded.value"}
-				values["time_stamp"] = clause.Column{Raw: true, Name: "MIN(time_stamp, excluded.time_stamp)"}
-				values["updated"] = clause.Column{Raw: true, Name: "MAX(updated, excluded.updated)"}
-				values["labels"] = clause.Column{Raw: true, Name: "excluded.labels"}
-				values["comment"] = clause.Column{Raw: true, Name: "excluded.comment"}
-			}
-			updates = clause.Assignments(values)
-		}
-		err := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "feedback_type"}, {Name: "user_id"}, {Name: "item_id"}},
-			DoUpdates: updates,
-		}).Create(rows).Error
-		return errors.WithStack(err)
+		return errors.WithStack(tx.Create(rows).Error)
 	}
+
+	var updates clause.Set
+	if overwrite {
+		updates = clause.AssignmentColumns([]string{"time_stamp", "updated", "labels", "comment", "value"})
+	} else {
+		values := make(map[string]any)
+		switch d.driver {
+		case MySQL:
+			values["value"] = clause.Column{Raw: true, Name: "value + VALUES(value)"}
+			values["time_stamp"] = clause.Column{Raw: true, Name: "LEAST(time_stamp, VALUES(time_stamp))"}
+			values["updated"] = clause.Column{Raw: true, Name: "GREATEST(updated, VALUES(updated))"}
+			values["labels"] = clause.Column{Raw: true, Name: "VALUES(labels)"}
+			values["comment"] = clause.Column{Raw: true, Name: "VALUES(comment)"}
+		case Postgres:
+			values["value"] = clause.Column{Raw: true, Name: fmt.Sprintf("%s.value + EXCLUDED.value", d.FeedbackTable())}
+			values["time_stamp"] = clause.Column{Raw: true, Name: fmt.Sprintf("LEAST(%s.time_stamp, EXCLUDED.time_stamp)", d.FeedbackTable())}
+			values["updated"] = clause.Column{Raw: true, Name: fmt.Sprintf("GREATEST(%s.updated, EXCLUDED.updated)", d.FeedbackTable())}
+			values["labels"] = clause.Column{Raw: true, Name: "EXCLUDED.labels"}
+			values["comment"] = clause.Column{Raw: true, Name: "EXCLUDED.comment"}
+		case SQLite:
+			values["value"] = clause.Column{Raw: true, Name: "value + excluded.value"}
+			values["time_stamp"] = clause.Column{Raw: true, Name: "MIN(time_stamp, excluded.time_stamp)"}
+			values["updated"] = clause.Column{Raw: true, Name: "MAX(updated, excluded.updated)"}
+			values["labels"] = clause.Column{Raw: true, Name: "excluded.labels"}
+			values["comment"] = clause.Column{Raw: true, Name: "excluded.comment"}
+		}
+		updates = clause.Assignments(values)
+	}
+	err := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "feedback_type"}, {Name: "user_id"}, {Name: "item_id"}},
+		DoUpdates: updates,
+	}).Create(rows).Error
+	return errors.WithStack(err)
 }
 
 // GetFeedback returns feedback from MySQL.
@@ -1709,11 +1688,7 @@ func (d *SQLDatabase) GetFeedback(ctx context.Context, cursor string, n int, beg
 		tx.Where("(feedback_type, user_id, item_id) >= (?,?,?)", cursorKey.FeedbackType, cursorKey.UserId, cursorKey.ItemId)
 	}
 	if len(feedbackTypes) > 0 {
-		db := d.gormDB
-		for _, feedbackType := range feedbackTypes {
-			db = db.Or("feedback_type = ?", feedbackType)
-		}
-		tx.Where(db)
+		tx = tx.Where("feedback_type IN ?", feedbackTypes)
 	}
 	if beginTime != nil {
 		tx.Where("time_stamp >= ?", d.convertTimeZone(beginTime))
@@ -1810,11 +1785,7 @@ func (d *SQLDatabase) GetUserItemFeedback(ctx context.Context, userId, itemId st
 	}
 	tx.Where("user_id = ? AND item_id = ?", userId, itemId)
 	if len(feedbackTypes) > 0 {
-		db := d.gormDB
-		for _, feedbackType := range feedbackTypes {
-			db = db.Or("feedback_type = ?", feedbackType)
-		}
-		tx.Where(db)
+		tx = tx.Where("feedback_type IN ?", feedbackTypes)
 	}
 	result, err := tx.Rows()
 	if err != nil {
@@ -1874,58 +1845,18 @@ func (d *SQLDatabase) normalizeTimestampForWrite(timestamp time.Time) time.Time 
 }
 
 func (d *SQLDatabase) CountUsers(ctx context.Context) (int, error) {
-	var (
-		count int64
-		err   error
-	)
-	switch d.driver {
-	case MySQL:
-		var tableStatus struct {
-			Rows int64
-		}
-		err = d.gormDB.WithContext(ctx).
-			Raw(fmt.Sprintf("show table status like '%s'", d.UsersTable())).
-			Scan(&tableStatus).Error
-		count = tableStatus.Rows
-	case Postgres:
-		var pgCount float64
-		err = d.gormDB.WithContext(ctx).
-			Raw(fmt.Sprintf("SELECT reltuples AS estimate FROM pg_class where relname = '%s'", d.UsersTable())).
-			Scan(&pgCount).Error
-		count = max(int64(pgCount), 0)
-	default:
-		err = d.gormDB.WithContext(ctx).Table(d.UsersTable()).Count(&count).Error
-	}
-	return int(count), errors.WithStack(err)
+	return d.countTable(ctx, d.UsersTable())
 }
 
 func (d *SQLDatabase) CountItems(ctx context.Context) (int, error) {
-	var (
-		count int64
-		err   error
-	)
-	switch d.driver {
-	case MySQL:
-		var tableStatus struct {
-			Rows int64
-		}
-		err = d.gormDB.WithContext(ctx).
-			Raw(fmt.Sprintf("show table status like '%s'", d.ItemsTable())).
-			Scan(&tableStatus).Error
-		count = tableStatus.Rows
-	case Postgres:
-		var pgCount float64
-		err = d.gormDB.WithContext(ctx).
-			Raw(fmt.Sprintf("SELECT reltuples AS estimate FROM pg_class where relname = '%s'", d.ItemsTable())).
-			Scan(&pgCount).Error
-		count = max(int64(pgCount), 0)
-	default:
-		err = d.gormDB.WithContext(ctx).Table(d.ItemsTable()).Count(&count).Error
-	}
-	return int(count), errors.WithStack(err)
+	return d.countTable(ctx, d.ItemsTable())
 }
 
 func (d *SQLDatabase) CountFeedback(ctx context.Context) (int, error) {
+	return d.countTable(ctx, d.FeedbackTable())
+}
+
+func (d *SQLDatabase) countTable(ctx context.Context, table string) (int, error) {
 	var (
 		count int64
 		err   error
@@ -1936,17 +1867,17 @@ func (d *SQLDatabase) CountFeedback(ctx context.Context) (int, error) {
 			Rows int64
 		}
 		err = d.gormDB.WithContext(ctx).
-			Raw(fmt.Sprintf("show table status like '%s'", d.FeedbackTable())).
+			Raw(fmt.Sprintf("show table status like '%s'", table)).
 			Scan(&tableStatus).Error
 		count = tableStatus.Rows
 	case Postgres:
 		var pgCount float64
 		err = d.gormDB.WithContext(ctx).
-			Raw(fmt.Sprintf("SELECT reltuples AS estimate FROM pg_class where relname = '%s'", d.FeedbackTable())).
+			Raw(fmt.Sprintf("SELECT reltuples AS estimate FROM pg_class where relname = '%s'", table)).
 			Scan(&pgCount).Error
 		count = max(int64(pgCount), 0)
 	default:
-		err = d.gormDB.WithContext(ctx).Table(d.FeedbackTable()).Count(&count).Error
+		err = d.gormDB.WithContext(ctx).Table(table).Count(&count).Error
 	}
 	return int(count), errors.WithStack(err)
 }

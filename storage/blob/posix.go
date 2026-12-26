@@ -15,6 +15,7 @@
 package blob
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path"
@@ -31,7 +32,7 @@ func NewPOSIX(dir string) *POSIX {
 	return &POSIX{dir: dir}
 }
 
-// Open a file for reading. It returns an io.Reader that can be used to read the file's content.
+// Open returns a file reader that the caller must close.
 func (p *POSIX) Open(name string) (io.ReadCloser, error) {
 	fullPath := path.Join(p.dir, name)
 	return os.Open(fullPath)
@@ -48,19 +49,10 @@ func (p *POSIX) Create(name string) (io.WriteCloser, chan struct{}, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	done := make(chan struct{})
-	pr, pw := io.Pipe()
-	go func() {
-		defer func() {
-			_ = file.Close()
-			close(done)
-		}()
-		_, err := io.Copy(file, pr)
-		if err != nil {
-			log.Logger().Error("failed to write to file", zap.String("file", fullPath), zap.Error(err))
-		}
-	}()
-	return pw, done, err
+	return startUpload(func(reader io.Reader) error {
+		_, writeErr := io.Copy(file, reader)
+		return errors.Join(writeErr, file.Close())
+	})
 }
 
 // List files in the directory. It returns a slice of file names.

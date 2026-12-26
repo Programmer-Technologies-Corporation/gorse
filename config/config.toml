@@ -158,7 +158,7 @@ cache_expire = "10s"
 
 [recommend]
 
-# The cache size for recommended/popular/latest items. The default value is 10.
+# Recommended, popular and latest item caches default to 100 entries.
 cache_size = 100
 
 # Recommended cache expire time. The default value is 72h.
@@ -281,16 +281,13 @@ read_replacement_decay = 0.6
 
 [recommend.ranker]
 
-# The type of the ranker. There are two types:
-#   none: no ranking (default).
-#   fm: factorization machines.
-#   llm: LLM-based reranker.
+# Supported rankers are "none" (default), "fm" (factorization machines) and "llm".
 type = "fm"
 
 # The time period to refresh recommendation for inactive users. The default values is 120h.
 cache_expire = "120h"
 
-# The recommenders used to fetch candidate items before ranking. The default values is all recommenders.
+# Candidate sources default to ["latest"].
 recommenders = ["latest", "collaborative", "non-personalized/most_starred_weekly", "item-to-item/neighbors", "user-to-user/neighbors"]
 
 # The time period for model fitting. The default value is "60m".

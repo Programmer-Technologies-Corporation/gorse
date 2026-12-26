@@ -67,11 +67,14 @@ func (d *SQLDatabase) itemSelectColumns() string {
 	return "item_id, is_hidden, categories, time_stamp, " + labels + ", comment"
 }
 
+func isTwitchLive(labels map[string]any) bool {
+	return labels["platform"] == "twitch" && labels["externalKind"] == "Live"
+}
+
 func splitItemViewCount(item Item) (Item, *int64, error) {
 	object, ok := item.Labels.(map[string]any)
-	isTwitchLive := object["platform"] == "twitch" && object["externalKind"] == "Live"
 	isYouTubeVideo := object["platform"] == "youtube" && object["externalKind"] == "Video"
-	if !ok || !isTwitchLive && !isYouTubeVideo {
+	if !ok || !isTwitchLive(object) && !isYouTubeVideo {
 		return item, nil, nil
 	}
 	// Parse just the scalar with UseNumber so int64 precision is retained.
@@ -201,7 +204,7 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 	containsTwitchLive := false
 	for _, item := range unique {
 		labels, ok := item.Labels.(map[string]any)
-		if ok && labels["platform"] == "twitch" && labels["externalKind"] == "Live" {
+		if ok && isTwitchLive(labels) {
 			containsTwitchLive = true
 			break
 		}
@@ -216,7 +219,10 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 			if err != nil {
 				return err
 			}
-			row := NewSQLItem(cold)
+			row, err := NewSQLItem(cold)
+			if err != nil {
+				return err
+			}
 			row.Timestamp = d.normalizeTimestampForWrite(row.Timestamp)
 			rows[id] = row
 			if count == nil {
@@ -296,7 +302,10 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 			if err != nil {
 				return err
 			}
-			row := NewSQLItem(cold)
+			row, err := NewSQLItem(cold)
+			if err != nil {
+				return err
+			}
 			row.Timestamp = d.normalizeTimestampForWrite(row.Timestamp)
 
 			encoded, err := json.Marshal(row)
@@ -305,7 +314,7 @@ func (d *SQLDatabase) insertItemsWithViewCounts(ctx context.Context, items []Ite
 			}
 			fingerprint := sha256.Sum256(encoded)
 			labels, _ := unique[id].Labels.(map[string]any)
-			state := viewCountWriteState{marked: IsTwitchLiveProjection(ctx) && labels["platform"] == "twitch" && labels["externalKind"] == "Live", splittable: count != nil}
+			state := viewCountWriteState{marked: IsTwitchLiveProjection(ctx) && isTwitchLive(labels), splittable: count != nil}
 			var current SQLItem
 			err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("item_id = ?", id).Take(&current).Error
 			state.exists = err == nil
@@ -370,13 +379,6 @@ func (d *SQLDatabase) modifyItemWithViewCount(ctx context.Context, itemId string
 	})
 }
 
-// AtomicItemLabelPatcher is optional. The validator runs against the actual
-// merged object while the item row is locked, retaining endpoint size/vector
-// checks without a read/modify/write race with a viewer-count projection.
-type AtomicItemLabelPatcher interface {
-	PatchItemLabelsAtomic(context.Context, string, map[string]any, func(Item) error) (Item, bool, error)
-}
-
 func (d *SQLDatabase) PatchItemLabelsAtomic(ctx context.Context, itemId string, patch map[string]any, validate func(Item) error) (Item, bool, error) {
 	if !d.separateTwitchViewCounts {
 		return Item{}, false, nil
@@ -402,29 +404,20 @@ func (d *SQLDatabase) PatchItemLabelsAtomic(ctx context.Context, itemId string, 
 		if err != nil {
 			return err
 		}
-		originalRow := NewSQLItem(originalCold)
+		originalRow, err := NewSQLItem(originalCold)
+		if err != nil {
+			return err
+		}
 		originalRow.Timestamp = d.normalizeTimestampForWrite(originalRow.Timestamp)
 		originalBytes, err := json.Marshal(originalRow)
 		if err != nil {
 			return err
 		}
 		originalHash := sha256.Sum256(originalBytes)
-		labels, ok := item.Labels.(map[string]any)
-		if item.Labels == nil {
-			labels = make(map[string]any)
-			ok = true
+		item.Labels, err = mergeItemLabels(item.Labels, patch)
+		if err != nil {
+			return err
 		}
-		if !ok {
-			return errors.New("item labels are not a JSON object and cannot be merged")
-		}
-		for key, value := range patch {
-			if value == nil {
-				delete(labels, key)
-			} else {
-				labels[key] = value
-			}
-		}
-		item.Labels = labels
 		if err := validate(item); err != nil {
 			return err
 		}

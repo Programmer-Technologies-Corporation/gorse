@@ -74,7 +74,7 @@ func copyValue(dst, src reflect.Value) error {
 			for _, k := range keys {
 				value := src.MapIndex(k)
 				newValuePointer := reflect.New((value).Type())
-				err := copyValue(newValuePointer.Elem(), src.MapIndex(k))
+				err := copyValue(newValuePointer.Elem(), value)
 				if err != nil {
 					return err
 				}

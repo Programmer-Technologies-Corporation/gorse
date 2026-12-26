@@ -1,5 +1,6 @@
 COMMON_SOURCES = munit.c floats_test.c
 COMMON_CFLAGS = -O3 -std=gnu11
+AMD64_ARCH_CFLAGS = -mavx -mf16c -mavx512f -mavx512dq
 LDLIBS = -lm
 HOST_ARCH := $(shell uname -m)
 
@@ -8,7 +9,7 @@ HOST_ARCH_CFLAGS =
 
 ifeq ($(HOST_ARCH),x86_64)
 	HOST_SOURCES += floats_avx.c floats_avx512.c
-	HOST_ARCH_CFLAGS += -mavx -mavx512f -mavx512dq
+	HOST_ARCH_CFLAGS += $(AMD64_ARCH_CFLAGS)
 else ifeq ($(HOST_ARCH),aarch64)
 	HOST_SOURCES += floats_neon.c floats_sve2.c
 	HOST_ARCH_CFLAGS += -march=armv8-a+sve
@@ -31,7 +32,7 @@ AMD64_SOURCES = $(COMMON_SOURCES) floats_avx.c floats_avx512.c
 AMD64_OBJECTS = $(addprefix $(AMD64_BUILD_DIR)/,$(AMD64_SOURCES:.c=.o))
 AMD64_DEPENDENCES = $(AMD64_OBJECTS:.o=.d)
 AMD64_EXECUTE = floats_test_amd64
-AMD64_CFLAGS = $(COMMON_CFLAGS) -mavx -mavx512f -mavx512dq
+AMD64_CFLAGS = $(COMMON_CFLAGS) $(AMD64_ARCH_CFLAGS)
 
 RISCV64_CC ?= riscv64-linux-gnu-gcc
 RISCV64_QEMU ?= qemu-riscv64

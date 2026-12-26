@@ -15,6 +15,8 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	"github.com/gorse-io/gorse/common/expression"
@@ -96,9 +98,14 @@ func (suite *WorkerTestSuite) TestRecommendSurvivesJobPanic() {
 		{FeedbackKey: data.FeedbackKey{FeedbackType: "a", UserId: "1", ItemId: "0"}},
 	}, true, true, true))
 
+	panicOutcomes := RecommendOutcomesTotal.WithLabelValues("panic")
+	failed := RecommendOutcomesTotal.WithLabelValues("failed")
+	panicBefore, failedBefore := metricValue(panicOutcomes), metricValue(failed)
 	panicsBefore := metricValue(RecommendPanicsTotal)
 	suite.Recommend(ctx, []data.User{{UserId: "0"}, {UserId: "1"}}, nil)
 	suite.Equal(panicsBefore+2, metricValue(RecommendPanicsTotal), "one recovered panic per user job")
+	suite.Equal(panicBefore+2, metricValue(panicOutcomes))
+	suite.Equal(failedBefore, metricValue(failed))
 }
 
 // brokenFactorizationMachine panics as soon as the pipeline inspects it, i.e.
@@ -122,4 +129,28 @@ func metricValue(m prometheus.Metric) float64 {
 		return out.Counter.GetValue()
 	}
 	return out.Gauge.GetValue()
+}
+
+type failingMetadataCache struct{ cache.Database }
+
+func (failingMetadataCache) Set(context.Context, ...cache.Value) error {
+	return errors.New("metadata unavailable")
+}
+
+func (suite *WorkerTestSuite) TestMetadataWriteFailure() {
+	ctx := suite.T().Context()
+	suite.Config.Recommend.Ranker.Recommenders = []string{"latest"}
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "1", Timestamp: time.Now()}}))
+	suite.Require().NoError(suite.DataClient.BatchInsertUsers(ctx, []data.User{{UserId: "0"}}))
+	original := suite.CacheClient
+	defer func() { suite.CacheClient = original }()
+	suite.CacheClient = failingMetadataCache{original}
+	updated, failed := RecommendOutcomesTotal.WithLabelValues("updated"), RecommendOutcomesTotal.WithLabelValues("failed")
+	updatedBefore, failedBefore := metricValue(updated), metricValue(failed)
+	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
+	scores, err := original.SearchScores(ctx, cache.Recommend, "0", nil, 0, -1)
+	suite.Require().NoError(err)
+	suite.Require().Len(scores, 1)
+	suite.Equal(updatedBefore, metricValue(updated))
+	suite.Equal(failedBefore+1, metricValue(failed))
 }

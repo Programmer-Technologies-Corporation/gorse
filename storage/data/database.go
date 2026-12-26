@@ -29,16 +29,14 @@ import (
 	"github.com/pkg/errors"
 )
 
-// ValidateLabels checks if labels are valid. Labels are valid if consists of:
-// - []string			slice of strings
-// - []float64			slice of numbers
-// - map[string]any		map of strings to valid labels or float64
+// ValidateLabels accepts decoded JSON null, string and json.Number values,
+// homogeneous []any arrays of strings or numbers, and nested map[string]any objects.
 func ValidateLabels(o any) error {
 	if o == nil {
 		return nil
 	}
 	switch labels := o.(type) {
-	case []any: // must be []string or []float64
+	case []any:
 		if len(labels) == 0 {
 			return nil
 		}
@@ -134,21 +132,9 @@ type ItemFeedback Feedback
 
 // SortFeedbacks sorts feedback from latest to oldest.
 func SortFeedbacks(feedback []Feedback) {
-	sort.Sort(feedbackSorter(feedback))
-}
-
-type feedbackSorter []Feedback
-
-func (sorter feedbackSorter) Len() int {
-	return len(sorter)
-}
-
-func (sorter feedbackSorter) Less(i, j int) bool {
-	return sorter[i].Timestamp.After(sorter[j].Timestamp)
-}
-
-func (sorter feedbackSorter) Swap(i, j int) {
-	sorter[i], sorter[j] = sorter[j], sorter[i]
+	sort.Slice(feedback, func(i, j int) bool {
+		return feedback[i].Timestamp.After(feedback[j].Timestamp)
+	})
 }
 
 type ScanOptions struct {

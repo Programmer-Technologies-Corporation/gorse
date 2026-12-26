@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -94,9 +93,9 @@ func (suite *baseTestSuite) getItems(ctx context.Context, batchSize int) []Item 
 	}
 }
 
-func (suite *baseTestSuite) getItemStream(ctx context.Context, batchSize int) []Item {
+func (suite *baseTestSuite) getItemStream(ctx context.Context, batchSize int, cutoff *time.Time) []Item {
 	var items []Item
-	itemChan, errChan := suite.GetItemStream(ctx, batchSize, nil)
+	itemChan, errChan := suite.GetItemStream(ctx, batchSize, cutoff)
 	for batchUsers := range itemChan {
 		items = append(items, batchUsers...)
 	}
@@ -143,7 +142,6 @@ func (suite *baseTestSuite) isClickHouse() bool {
 func (suite *baseTestSuite) analyzeTables() {
 	sqlDatabase, ok := suite.Database.(*SQLDatabase)
 	if ok && sqlDatabase.driver == Postgres {
-		sqlDatabase := suite.Database.(*SQLDatabase)
 		err := sqlDatabase.gormDB.Exec(fmt.Sprintf("ANALYZE %s", sqlDatabase.ItemsTable())).Error
 		suite.NoError(err)
 		err = sqlDatabase.gormDB.Exec(fmt.Sprintf("ANALYZE %s", sqlDatabase.UsersTable())).Error
@@ -368,6 +366,7 @@ func (suite *baseTestSuite) TestFeedback() {
 	suite.NoError(err)
 	suite.Equal(12, count)
 	// Get feedback
+	suite.Len(suite.getFeedback(ctx, 3, nil, nil), 12)
 	ret := suite.getFeedback(ctx, 3, nil, new(time.Now()), positiveFeedbackType1, positiveFeedbackType2)
 	suite.Equal(feedback, ret)
 	ret = suite.getFeedback(ctx, 2, nil, new(time.Now()))
@@ -478,6 +477,10 @@ func (suite *baseTestSuite) TestFeedback() {
 	suite.NoError(err)
 	suite.Equal(1, len(ret))
 	suite.Equal(float64(100), ret[0].Value)
+	ret, err = suite.GetUserFeedback(ctx, "0", new(time.Now()),
+		expression.FeedbackTypeExpression{FeedbackType: positiveFeedbackType, Value: 100, ExprType: expression.Greater})
+	suite.NoError(err)
+	suite.Empty(ret)
 	ret, err = suite.GetUserFeedback(ctx, "0", new(time.Now()), expression.MustParseFeedbackTypeExpression(positiveFeedbackType))
 	suite.NoError(err)
 	suite.Equal(1, len(ret))
@@ -531,6 +534,14 @@ func (suite *baseTestSuite) TestFeedback() {
 		{FeedbackKey: FeedbackKey{"a", "100", "200"}},
 	}, false, false, false)
 	suite.NoError(err)
+
+	result, err = suite.GetUserItemFeedback(ctx, "0", "8", "a")
+	suite.NoError(err)
+	suite.Require().Len(result, 1)
+	suite.Equal(FeedbackKey{"a", "0", "8"}, result[0].FeedbackKey)
+	result, err = suite.GetUserItemFeedback(ctx, "100", "200", "a")
+	suite.NoError(err)
+	suite.Empty(result)
 
 	// insert duplicate feedback
 	err = suite.BatchInsertFeedback(ctx, []Feedback{
@@ -616,8 +627,10 @@ func (suite *baseTestSuite) TestItems() {
 	totalItems := suite.getItems(ctx, 3)
 	suite.Equal(items, totalItems)
 	// Get item stream
-	itemsFromStream := suite.getItemStream(ctx, 3)
+	itemsFromStream := suite.getItemStream(ctx, 3, nil)
 	suite.ElementsMatch(items, itemsFromStream)
+	cutoff := time.Date(1998, 1, 1, 0, 0, 0, 0, time.UTC)
+	suite.ElementsMatch(items[2:], suite.getItemStream(ctx, 2, &cutoff))
 	// Get item
 	for _, item := range items {
 		ret, err := suite.GetItem(ctx, item.ItemId)
@@ -635,6 +648,9 @@ func (suite *baseTestSuite) TestItems() {
 	latestItemsWithCategory, err := suite.GetLatestItems(ctx, 3, []string{"b"}, nil)
 	suite.NoError(err)
 	suite.Equal([]Item{items[3], items[1]}, latestItemsWithCategory)
+	latestItemsWithCategory, err = suite.GetLatestItems(ctx, 3, []string{"missing"}, nil)
+	suite.NoError(err)
+	suite.Empty(latestItemsWithCategory)
 	// Test GetLatestItems with after time filter
 	afterTime := time.Date(1998, 1, 1, 0, 0, 0, 0, time.UTC)
 	latestItemsAfter, err := suite.GetLatestItems(ctx, 3, nil, &afterTime)
@@ -700,7 +716,7 @@ func (suite *baseTestSuite) TestBatchGetItems() {
 	items := []Item{
 		{ItemId: "1", IsHidden: false, Categories: []string{"a"}, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC)},
 		{ItemId: "2", IsHidden: false, Categories: []string{"b"}, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC)},
-		{ItemId: "3", IsHidden: true, Categories: []string{"c"}, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC)},
+		{ItemId: "3", IsHidden: true, Categories: []string{"a", "b"}, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC)},
 		{ItemId: "4", IsHidden: false, Categories: []string{"a", "b"}, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC)},
 	}
 	err := suite.BatchInsertItems(ctx, items)
@@ -724,12 +740,12 @@ func (suite *baseTestSuite) TestBatchGetItems() {
 	// Test batch get with category filter (AND logic - must contain all specified categories)
 	categoryItems, err := suite.BatchGetItems(ctx, []string{"1", "2", "3", "4"}, GetOptions{Categories: []string{"a"}})
 	suite.NoError(err)
-	suite.Len(categoryItems, 2) // items 1 and 4 have category "a"
+	suite.ElementsMatch([]Item{items[0], items[2], items[3]}, categoryItems)
 
 	// Test batch get with multiple category filter (AND logic - must contain both "a" AND "b")
 	multiCategoryItems, err := suite.BatchGetItems(ctx, []string{"1", "2", "3", "4"}, GetOptions{Categories: []string{"a", "b"}})
 	suite.NoError(err)
-	suite.Len(multiCategoryItems, 1) // only item 4 has both "a" and "b"
+	suite.ElementsMatch([]Item{items[2], items[3]}, multiCategoryItems)
 
 	// Test batch get with category filter that matches nothing
 	noMatchItems, err := suite.BatchGetItems(ctx, []string{"1", "2", "3"}, GetOptions{Categories: []string{"z"}})
@@ -744,7 +760,7 @@ func (suite *baseTestSuite) TestBatchGetItems() {
 	// Test batch get with both category and SkipHidden filter
 	visibleCategoryItems, err := suite.BatchGetItems(ctx, []string{"1", "2", "3", "4"}, GetOptions{Categories: []string{"a"}, SkipHidden: true})
 	suite.NoError(err)
-	suite.Len(visibleCategoryItems, 2) // items 1 and 4 have category "a", both are not hidden
+	suite.ElementsMatch([]Item{items[0], items[3]}, visibleCategoryItems)
 
 	// Test batch get with ReturnId filter
 	idOnlyItems, err := suite.BatchGetItems(ctx, []string{"1", "2", "3"}, GetOptions{ReturnId: true})
@@ -777,7 +793,6 @@ func (suite *baseTestSuite) TestBatchGetItems() {
 
 func (suite *baseTestSuite) TestDeleteUser() {
 	ctx := suite.T().Context()
-	// Insert ret
 	feedback := []Feedback{
 		{FeedbackKey: FeedbackKey{positiveFeedbackType, "a", "0"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
 		{FeedbackKey: FeedbackKey{positiveFeedbackType, "a", "2"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
@@ -791,7 +806,7 @@ func (suite *baseTestSuite) TestDeleteUser() {
 	err = suite.DeleteUser(ctx, "a")
 	suite.NoError(err)
 	_, err = suite.GetUser(ctx, "a")
-	suite.NotNil(err, "failed to delete user")
+	suite.ErrorIs(err, storage.ErrNotFound)
 	ret, err := suite.GetUserFeedback(ctx, "a", new(time.Now()), expression.MustParseFeedbackTypeExpression(positiveFeedbackType))
 	suite.NoError(err)
 	suite.Equal(0, len(ret))
@@ -802,7 +817,6 @@ func (suite *baseTestSuite) TestDeleteUser() {
 
 func (suite *baseTestSuite) TestDeleteItem() {
 	ctx := suite.T().Context()
-	// Insert ret
 	feedbacks := []Feedback{
 		{FeedbackKey: FeedbackKey{positiveFeedbackType, "0", "b"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
 		{FeedbackKey: FeedbackKey{positiveFeedbackType, "1", "b"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
@@ -816,7 +830,7 @@ func (suite *baseTestSuite) TestDeleteItem() {
 	err = suite.DeleteItem(ctx, "b")
 	suite.NoError(err)
 	_, err = suite.GetItem(ctx, "b")
-	suite.Error(err, "failed to delete item")
+	suite.ErrorIs(err, storage.ErrNotFound)
 	ret, err := suite.GetItemFeedback(ctx, "b", positiveFeedbackType)
 	suite.NoError(err)
 	suite.Equal(0, len(ret))
@@ -833,6 +847,7 @@ func (suite *baseTestSuite) TestDeleteFeedback() {
 		{FeedbackKey: FeedbackKey{"type3", "2", "3"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
 		{FeedbackKey: FeedbackKey{"type1", "2", "4"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
 		{FeedbackKey: FeedbackKey{"type1", "1", "3"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
+		{FeedbackKey: FeedbackKey{"type2", "1", "3"}, Value: 0, Timestamp: time.Date(1996, 3, 15, 0, 0, 0, 0, time.UTC), Comment: "comment"},
 	}
 	err := suite.BatchInsertFeedback(ctx, feedbacks, true, true, true)
 	suite.NoError(err)
@@ -860,6 +875,9 @@ func (suite *baseTestSuite) TestDeleteFeedback() {
 	ret, err = suite.GetUserItemFeedback(ctx, "2", "3")
 	suite.NoError(err)
 	suite.Empty(ret)
+	ret, err = suite.GetUserItemFeedback(ctx, "1", "3")
+	suite.Require().NoError(err)
+	suite.Require().ElementsMatch([]Feedback{feedbacks[4], feedbacks[5]}, ret)
 	feedbackType1 := "type1"
 	deleteCount, err = suite.DeleteUserItemFeedback(ctx, "1", "3", feedbackType1)
 	suite.NoError(err)
@@ -867,9 +885,10 @@ func (suite *baseTestSuite) TestDeleteFeedback() {
 		// RowAffected isn't supported by ClickHouse,
 		suite.Equal(1, deleteCount)
 	}
-	ret, err = suite.GetUserItemFeedback(ctx, "1", "3", feedbackType2)
+	suite.Require().NoError(suite.Optimize())
+	ret, err = suite.GetUserItemFeedback(ctx, "1", "3")
 	suite.NoError(err)
-	suite.Empty(ret)
+	suite.Equal([]Feedback{feedbacks[5]}, ret)
 }
 
 func (suite *baseTestSuite) TestTimeLimit() {
@@ -965,7 +984,7 @@ func (suite *baseTestSuite) TestTimezone() {
 	}, true, true, true)
 	suite.NoError(err)
 	// get feedback stream
-	feedback := suite.getFeedback(ctx, 10, nil, new(time.Now()))
+	feedback := suite.getFeedbackStream(ctx, 10, WithEndTime(time.Now()))
 	suite.Equal(3, len(feedback))
 	// get feedback
 	_, feedback, err = suite.GetFeedback(ctx, "", 10, nil, new(time.Now()))
@@ -992,42 +1011,28 @@ func (suite *baseTestSuite) TestTimezone() {
 	suite.NoError(err)
 	err = suite.Optimize()
 	suite.NoError(err)
+	expected := now.UTC()
 	switch database := suite.Database.(type) {
 	case *SQLDatabase:
-		switch suite.Database.(*SQLDatabase).driver {
+		switch database.driver {
 		case Postgres:
-			item, err := suite.GetItem(ctx, "100")
-			suite.NoError(err)
-			suite.Equal(now.Round(time.Microsecond).In(time.UTC), item.Timestamp)
-			item, err = suite.GetItem(ctx, "200")
-			suite.NoError(err)
-			suite.Equal(now.Round(time.Microsecond).In(time.UTC), item.Timestamp)
-		case ClickHouse:
-			item, err := suite.GetItem(ctx, "100")
-			suite.NoError(err)
-			suite.Equal(now.Truncate(time.Second).In(time.UTC), item.Timestamp)
-			item, err = suite.GetItem(ctx, "200")
-			suite.NoError(err)
-			suite.Equal(now.Truncate(time.Second).In(time.UTC), item.Timestamp)
+			expected = expected.Round(time.Microsecond)
+		case ClickHouse, MySQL:
+			expected = expected.Truncate(time.Second)
 		case SQLite:
-			item, err := suite.GetItem(ctx, "100")
-			suite.NoError(err)
-			suite.Equal(now.In(time.UTC), item.Timestamp.In(time.UTC))
-			item, err = suite.GetItem(ctx, "200")
-			suite.NoError(err)
-			suite.Equal(now.In(time.UTC), item.Timestamp.In(time.UTC))
 		default:
-			suite.T().Skipf("unknown sql database: %v", database.driver)
+			suite.T().Fatalf("unknown sql database: %v", database.driver)
 		}
 	case *MongoDB:
-		item, err := suite.GetItem(ctx, "100")
-		suite.NoError(err)
-		suite.Equal(now.Truncate(time.Millisecond).In(time.UTC), item.Timestamp)
-		item, err = suite.GetItem(ctx, "200")
-		suite.NoError(err)
-		suite.Equal(now.Truncate(time.Millisecond).In(time.UTC), item.Timestamp)
+		expected = expected.Truncate(time.Millisecond)
+	case *ProxyClient: // ProxyTestSuite uses SQLite.
 	default:
-		suite.T().Skipf("unknown database: %v", reflect.TypeOf(suite.Database))
+		suite.T().Fatalf("unknown database: %T", database)
+	}
+	for _, id := range []string{"100", "200"} {
+		item, err := suite.GetItem(ctx, id)
+		suite.Require().NoError(err)
+		suite.Equal(expected, item.Timestamp.UTC(), id)
 	}
 }
 
@@ -1192,7 +1197,6 @@ func TestValidateLabels(t *testing.T) {
 
 func benchmarkCountItems(b *testing.B, db Database) {
 	ctx := b.Context()
-	// Insert 10,000 items
 	items := make([]Item, 100000)
 	for i := range items {
 		items[i] = Item{ItemId: strconv.Itoa(i)}

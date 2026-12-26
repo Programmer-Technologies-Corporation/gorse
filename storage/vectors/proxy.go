@@ -70,10 +70,7 @@ func (p *ProxyServer) DescribeCollection(ctx context.Context, request *protocol.
 		Name:       info.Name,
 		Dimensions: int32(info.Dimension),
 		Distance:   distance,
-		Config: &protocol.VectorConfig{
-			QuantizationType: string(info.Type),
-			QuantizationBits: int32(info.Bits),
-		},
+		Config:     vectorConfigToProtoVectorConfig(info.VectorConfig),
 	}, nil
 }
 
@@ -107,22 +104,7 @@ func (p *ProxyServer) CountVectors(ctx context.Context, request *protocol.CountV
 }
 
 func (p *ProxyServer) AddVectors(ctx context.Context, request *protocol.AddVectorsRequest) (*protocol.AddVectorsResponse, error) {
-	vectors := make([]Vector, len(request.Vectors))
-	for i, vector := range request.Vectors {
-		timestamp := time.Time{}
-		if vector.GetTimestamp() != nil {
-			timestamp = vector.GetTimestamp().AsTime()
-		}
-		vectors[i] = Vector{
-			Id:         vector.GetId(),
-			Values:     vector.GetValues(),
-			HValues:    Float16Values(vector.GetHValues()),
-			Indices:    vector.GetIndices(),
-			IsHidden:   vector.GetIsHidden(),
-			Categories: vector.GetCategories(),
-			Timestamp:  timestamp,
-		}
-	}
+	vectors := vectorsFromPB(request.GetVectors())
 	err := p.database.AddVectors(ctx, request.GetCollection(), vectors)
 	if err != nil {
 		return nil, toStatus(err)
@@ -135,19 +117,7 @@ func (p *ProxyServer) GetVectors(ctx context.Context, request *protocol.GetVecto
 	if err != nil {
 		return nil, toStatus(err)
 	}
-	pbVectors := make([]*protocol.Vector, len(vectors))
-	for i, vector := range vectors {
-		pbVectors[i] = &protocol.Vector{
-			Id:         vector.Id,
-			Values:     vector.Values,
-			HValues:    Float16Bytes(vector.HValues),
-			Indices:    vector.Indices,
-			IsHidden:   vector.IsHidden,
-			Categories: vector.Categories,
-			Timestamp:  timestamppb.New(vector.Timestamp),
-		}
-	}
-	return &protocol.GetVectorsResponse{Vectors: pbVectors}, nil
+	return &protocol.GetVectorsResponse{Vectors: vectorsToPB(vectors)}, nil
 }
 
 func (p *ProxyServer) DeleteVectors(ctx context.Context, request *protocol.DeleteVectorsRequest) (*protocol.DeleteVectorsResponse, error) {
@@ -228,16 +198,11 @@ func (p ProxyClient) DescribeCollection(ctx context.Context, name string) (*Coll
 	if err != nil {
 		return nil, fromStatus(err)
 	}
-	config := VectorConfig{}
-	if resp.GetConfig() != nil {
-		config.Type = QuantizationType(resp.GetConfig().GetQuantizationType())
-		config.Bits = int(resp.GetConfig().GetQuantizationBits())
-	}
 	return &CollectionInfo{
 		Name:         resp.GetName(),
 		Dimension:    int(resp.GetDimensions()),
 		Distance:     distance,
-		VectorConfig: config,
+		VectorConfig: protoVectorConfigToVectorConfig(resp.GetConfig()),
 	}, nil
 }
 
@@ -269,21 +234,9 @@ func (p ProxyClient) CountVectors(ctx context.Context, collection string) (int64
 }
 
 func (p ProxyClient) AddVectors(ctx context.Context, collection string, vectors []Vector) error {
-	pbVectors := make([]*protocol.Vector, len(vectors))
-	for i, vector := range vectors {
-		pbVectors[i] = &protocol.Vector{
-			Id:         vector.Id,
-			Values:     vector.Values,
-			HValues:    Float16Bytes(vector.HValues),
-			Indices:    vector.Indices,
-			IsHidden:   vector.IsHidden,
-			Categories: vector.Categories,
-			Timestamp:  timestamppb.New(vector.Timestamp),
-		}
-	}
 	_, err := p.VectorStoreClient.AddVectors(ctx, &protocol.AddVectorsRequest{
 		Collection: collection,
-		Vectors:    pbVectors,
+		Vectors:    vectorsToPB(vectors),
 	})
 	return fromStatus(err)
 }
@@ -296,23 +249,7 @@ func (p ProxyClient) GetVectors(ctx context.Context, collection string, ids []st
 	if err != nil {
 		return nil, fromStatus(err)
 	}
-	vectors := make([]Vector, len(resp.GetVectors()))
-	for i, vector := range resp.GetVectors() {
-		timestamp := time.Time{}
-		if vector.GetTimestamp() != nil {
-			timestamp = vector.GetTimestamp().AsTime()
-		}
-		vectors[i] = Vector{
-			Id:         vector.GetId(),
-			Values:     vector.GetValues(),
-			HValues:    Float16Values(vector.GetHValues()),
-			Indices:    vector.GetIndices(),
-			IsHidden:   vector.GetIsHidden(),
-			Categories: vector.GetCategories(),
-			Timestamp:  timestamp,
-		}
-	}
-	return vectors, nil
+	return vectorsFromPB(resp.GetVectors()), nil
 }
 
 func (p ProxyClient) DeleteVectors(ctx context.Context, collection string, timestamp time.Time) error {
@@ -379,6 +316,42 @@ func protoDistanceToDistance(distance protocol.Distance) (Distance, error) {
 	default:
 		return Cosine, fmt.Errorf("distance method %w", storage.ErrNotSupported)
 	}
+}
+
+func vectorsFromPB(input []*protocol.Vector) []Vector {
+	vectors := make([]Vector, len(input))
+	for i, vector := range input {
+		timestamp := time.Time{}
+		if vector.GetTimestamp() != nil {
+			timestamp = vector.GetTimestamp().AsTime()
+		}
+		vectors[i] = Vector{
+			Id:         vector.GetId(),
+			Values:     vector.GetValues(),
+			HValues:    Float16Values(vector.GetHValues()),
+			Indices:    vector.GetIndices(),
+			IsHidden:   vector.GetIsHidden(),
+			Categories: vector.GetCategories(),
+			Timestamp:  timestamp,
+		}
+	}
+	return vectors
+}
+
+func vectorsToPB(vectors []Vector) []*protocol.Vector {
+	pbVectors := make([]*protocol.Vector, len(vectors))
+	for i, vector := range vectors {
+		pbVectors[i] = &protocol.Vector{
+			Id:         vector.Id,
+			Values:     vector.Values,
+			HValues:    Float16Bytes(vector.HValues),
+			Indices:    vector.Indices,
+			IsHidden:   vector.IsHidden,
+			Categories: vector.Categories,
+			Timestamp:  timestamppb.New(vector.Timestamp),
+		}
+	}
+	return pbVectors
 }
 
 func vectorConfigToProtoVectorConfig(config VectorConfig) *protocol.VectorConfig {

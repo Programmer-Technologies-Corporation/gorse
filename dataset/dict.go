@@ -32,18 +32,10 @@ func (d *FreqDict) Count() int32 {
 	return int32(len(d.is))
 }
 
-func (d *FreqDict) Add(s string) (y int32) {
-	if y, ok := d.si[s]; ok {
-		d.cnt[y]++
-		return y
-	}
-
-	y = int32(len(d.is))
-	d.si[s] = y
-	d.is = append(d.is, s)
-	d.cnt = append(d.cnt, 1)
-	d.mu = append(d.mu, sync.Mutex{})
-	return
+func (d *FreqDict) Add(s string) int32 {
+	y := d.AddNoCount(s)
+	d.cnt[y]++
+	return y
 }
 
 func (d *FreqDict) AddNoCount(s string) (y int32) {

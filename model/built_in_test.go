@@ -14,21 +14,45 @@
 package model
 
 import (
-	"github.com/stretchr/testify/assert"
+	"archive/zip"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUnzip(t *testing.T) {
-	// Download
-	zipName, err := downloadFromUrl("https://cdn.gorse.io/datasets/yelp.zip", os.TempDir())
-	assert.Nil(t, err, "download file failed ")
-	// Extract files
-	fileNames, err := unzip(zipName, DataSetDir)
-	// Check
-	assert.Nil(t, err, "unzip file failed ")
-	assert.Equal(t, 2, len(fileNames), "Number of file doesn't match")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		archive := zip.NewWriter(w)
+		for _, name := range []string{"train", "test"} {
+			file, err := archive.Create("example/" + name + ".txt")
+			if !assert.NoError(t, err) {
+				return
+			}
+			_, err = file.Write([]byte(name))
+			assert.NoError(t, err)
+		}
+		assert.NoError(t, archive.Close())
+	}))
+	defer server.Close()
+	oldDataset, oldTemp := DataSetDir, TempDir
+	DataSetDir, TempDir = t.TempDir(), t.TempDir()
+	builtInDataSets["example"] = _BuiltInDataSet{downloadURL: server.URL, trainFile: "example/train.txt", testFile: "example/test.txt", format: FormatNCF}
+	t.Cleanup(func() {
+		DataSetDir, TempDir = oldDataset, oldTemp
+		delete(builtInDataSets, "example")
+	})
+	train, test, err := LocateBuiltInDataset("example", FormatNCF)
+	require.NoError(t, err)
+	for path, want := range map[string]string{train: "train", test: "test"} {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(data))
+	}
 }
 
 func TestLocateBuiltInDataset(t *testing.T) {

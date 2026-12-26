@@ -19,30 +19,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-const (
-	LabelStep = "step"
-	LabelData = "data"
-)
-
 var (
 	UpdateUserRecommendTotal = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: "gorse",
 		Subsystem: "worker",
 		Name:      "update_user_recommend_total",
 	})
-	OfflineRecommendStepSecondsVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: "gorse",
-		Subsystem: "worker",
-		Name:      "offline_recommend_step_seconds",
-	}, []string{LabelStep})
 	OfflineRecommendTotalSeconds = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: "gorse",
 		Subsystem: "worker",
 		Name:      "offline_recommend_total_seconds",
 	})
-	MemoryInuseBytesVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: "gorse",
-		Subsystem: "worker",
-		Name:      "memory_inuse_bytes",
-	}, []string{LabelData})
 )

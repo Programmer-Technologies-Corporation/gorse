@@ -62,10 +62,14 @@ func TestMySQLYouTubeCountsUpgradeAndTransitions(t *testing.T) {
 	require.Len(t, batch, 1)
 	require.Equal(t, float64(1000), viewCount(t, batch[0]))
 	stream, streamErrors := store.GetItemStream(ctx, 10, nil)
+	var streamed []data.Item
 	for batch := range stream {
-		require.Equal(t, float64(1000), viewCount(t, batch[0]))
+		streamed = append(streamed, batch...)
 	}
 	require.NoError(t, <-streamErrors)
+	require.Len(t, streamed, 1)
+	require.Equal(t, item.ItemId, streamed[0].ItemId)
+	require.Equal(t, float64(1000), viewCount(t, streamed[0]))
 	item.Labels.(map[string]any)["viewCount"] = int64(2000)
 	require.NoError(t, store.BatchInsertItems(ctx, []data.Item{item}))
 	check(2000, true)
@@ -137,36 +141,19 @@ func TestMySQLYouTubeCountFailureRollsBackBatchAndRetries(t *testing.T) {
 
 func TestMySQLYouTubeCountAndEmbeddingPatchesAreAtomic(t *testing.T) {
 	ctx := context.Background()
-	_, store, _, _ := countFixture(t)
+	_, store, db, prefix := countFixture(t)
 	require.NoError(t, store.Init())
 	item := youtubeItem("a", 10)
 	require.NoError(t, store.BatchInsertItems(ctx, []data.Item{item}))
 	patcher := store.(data.AtomicItemLabelPatcher)
 	validate := func(data.Item) error { return nil }
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	for _, countWriter := range []bool{true, false} {
-		wg.Add(1)
-		go func(countWriter bool) {
-			defer wg.Done()
-			for i := 0; i < 30; i++ {
-				patch := map[string]any{"embedding": []float64{.75, .875}}
-				if countWriter {
-					patch = map[string]any{"viewCount": int64(11 + i)}
-				}
-				_, _, err := patcher.PatchItemLabelsAtomic(ctx, "a", patch, validate)
-				if err != nil {
-					errs <- err
-					return
-				}
-			}
-		}(countWriter)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		require.NoError(t, err)
-	}
+	patchWhileCountWriterWaits(t, db, prefix, patcher, "a", func(ctx context.Context) error {
+		_, handled, err := patcher.PatchItemLabelsAtomic(ctx, "a", map[string]any{"viewCount": int64(40)}, validate)
+		if !handled && err == nil {
+			return fmt.Errorf("count patch was not handled")
+		}
+		return err
+	})
 	got, err := store.GetItem(ctx, "a")
 	require.NoError(t, err)
 	require.Equal(t, float64(40), viewCount(t, got))
@@ -182,13 +169,37 @@ func TestMySQLYouTubeCountAndEmbeddingPatchesAreAtomic(t *testing.T) {
 
 func TestMySQLNativeProjectionComparisonPreservesChanges(t *testing.T) {
 	ctx := context.Background()
-	_, store, _, _ := countFixture(t)
+	_, store, db, prefix := countFixture(t)
 	require.NoError(t, store.Init())
 	item := youtubeItem("exact", 10)
 	item.Labels.(map[string]any)["integer"] = json.Number("9007199254740993")
 	item.Labels.(map[string]any)["embedding"] = []float64{1e-7, -0.09971780329942703, .047125864773988724}
 	require.NoError(t, store.BatchInsertItems(ctx, []data.Item{item}))
 	require.Equal(t, float64(1), counterDelta(t, data.ItemProjectionCommitsTotal, data.ItemProjectionBranchUnchanged, func() { require.NoError(t, store.BatchInsertItems(ctx, []data.Item{item})) }))
+	checkStored := func() {
+		t.Helper()
+		got, err := store.GetItem(ctx, item.ItemId)
+		require.NoError(t, err)
+		require.Equal(t, item.Comment, got.Comment)
+		require.Equal(t, item.Categories, got.Categories)
+		require.Equal(t, item.Timestamp, got.Timestamp)
+		labels := item.Labels.(map[string]any)
+		require.Equal(t, labels["platform"], got.Labels.(map[string]any)["platform"])
+		// MySQL can round a binary JSON double when rendering its text.
+		// Compare the vector before that conversion, including the one-ULP edit.
+		embedding, err := json.Marshal(labels["embedding"])
+		require.NoError(t, err)
+		var raw string
+		var sameEmbedding bool
+		require.NoError(t, db.QueryRow("SELECT labels, JSON_EXTRACT(labels, '$.embedding') = CAST(? AS JSON) FROM "+prefix+"items WHERE item_id=?", string(embedding), item.ItemId).Scan(&raw, &sameEmbedding))
+		require.True(t, sameEmbedding)
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.UseNumber()
+		var stored map[string]any
+		require.NoError(t, decoder.Decode(&stored))
+		require.Equal(t, labels["integer"], stored["integer"])
+	}
+	checkStored()
 	for _, change := range []func(){
 		func() { item.Labels.(map[string]any)["integer"] = json.Number("9007199254740992") },
 		func() {
@@ -202,6 +213,7 @@ func TestMySQLNativeProjectionComparisonPreservesChanges(t *testing.T) {
 	} {
 		change()
 		require.Equal(t, float64(1), counterDelta(t, data.ItemProjectionCommitsTotal, data.ItemProjectionBranchChanged, func() { require.NoError(t, store.BatchInsertItems(ctx, []data.Item{item})) }))
+		checkStored()
 	}
 }
 

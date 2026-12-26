@@ -130,7 +130,14 @@ func (suite *ItemToItemTestSuite) TestEmbedding() {
 			},
 		}, nil))
 	}
+	suite.NoError(item2item.Add(&data.Item{ItemId: "no-labels"}, nil))
+	suite.NoError(item2item.Add(&data.Item{ItemId: "no-column", Labels: map[string]any{}}, nil))
+	suite.NoError(item2item.Add(&data.Item{ItemId: "empty", Labels: map[string]any{"description": []float32{}}}, nil))
 	suite.NoError(item2item.Clean())
+	added, skipped, invalid := item2item.VectorWriterStats()
+	suite.Equal(100, added)
+	suite.Equal(3, skipped)
+	suite.Zero(invalid)
 
 	scores, err := QueryItemToItem(suite.T().Context(), suite.vectorClient, cfg, "0", nil, 10)
 	suite.NoError(err)

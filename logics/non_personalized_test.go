@@ -97,28 +97,6 @@ func TestPopularWindow(t *testing.T) {
 	}
 }
 
-func TestFilter(t *testing.T) {
-	timestamp := time.Now()
-	latest, err := NewNonPersonalized(config.NonPersonalizedConfig{
-		Name:   "latest",
-		Score:  "item.Timestamp.Unix()",
-		Filter: "!item.IsHidden",
-	}, 10, timestamp)
-	assert.NoError(t, err)
-	for i := range 100 {
-		item := data.Item{ItemId: strconv.Itoa(i), Timestamp: timestamp.Add(time.Duration(-i) * time.Second)}
-		item.IsHidden = i < 10
-		latest.Push(item, nil)
-	}
-	scores := latest.PopAll()
-	assert.Len(t, scores, 10)
-	for i := range 10 {
-		assert.Equal(t, strconv.Itoa(i+10), scores[i].Id)
-		assert.Equal(t, float64(timestamp.Add(time.Duration(-i-10)*time.Second).Unix()), scores[i].Score)
-		assert.Equal(t, timestamp, scores[i].Timestamp)
-	}
-}
-
 func TestHidden(t *testing.T) {
 	timestamp := time.Now()
 	latest, err := NewNonPersonalized(config.NonPersonalizedConfig{

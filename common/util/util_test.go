@@ -23,9 +23,9 @@ import (
 func TestNewMatrix32(t *testing.T) {
 	a := NewMatrix32(3, 4)
 	assert.Equal(t, 3, len(a))
-	assert.Equal(t, 4, len(a[0]))
-	assert.Equal(t, 4, len(a[0]))
-	assert.Equal(t, 4, len(a[0]))
+	for _, row := range a {
+		assert.Len(t, row, 4)
+	}
 }
 
 func TestRangeInt(t *testing.T) {

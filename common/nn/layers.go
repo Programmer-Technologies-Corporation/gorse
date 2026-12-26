@@ -239,11 +239,13 @@ func Load(o any, r io.Reader) error {
 	place = func(o any, key []string, pb *protocol.Tensor) error {
 		switch typed := o.(type) {
 		case *Tensor:
-			typed.fromPB(pb)
+			return typed.fromPB(pb)
 		default:
 			tp := reflect.TypeOf(o)
 			if tp.Kind() == reflect.Pointer {
 				return place(reflect.ValueOf(o).Elem().Interface(), key, pb)
+			} else if len(key) == 0 {
+				return errors.New("missing tensor path component")
 			} else if tp.Kind() == reflect.Struct {
 				field := reflect.ValueOf(o).FieldByName(key[0])
 				if field.IsValid() {
@@ -256,12 +258,11 @@ func Load(o any, r io.Reader) error {
 				if err != nil {
 					return err
 				}
-				elem := reflect.ValueOf(o).Index(index)
-				if elem.IsValid() {
-					if err := place(elem.Interface(), key[1:], pb); err != nil {
-						return err
-					}
+				items := reflect.ValueOf(o)
+				if index < 0 || index >= items.Len() {
+					return errors.Errorf("tensor index %d out of range for length %d", index, items.Len())
 				}
+				return place(items.Index(index).Interface(), key[1:], pb)
 			} else {
 				return errors.New("unexpected type")
 			}

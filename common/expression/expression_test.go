@@ -21,6 +21,21 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestFeedbackTypeExpression_FromString(t *testing.T) {
+	var f FeedbackTypeExpression
+	assert.NoError(t, f.FromString("read>=3"))
+	assert.True(t, f.Match("read", 3))
+	assert.False(t, f.Match("read", 2))
+	for _, input := range []string{"rating=4", "rating==4", "rating>", "rating<=", "rating>=.", "rating.5"} {
+		assert.Error(t, f.FromString(input), input)
+		assert.Equal(t, FeedbackTypeExpression{FeedbackType: "read", ExprType: GreaterOrEqual, Value: 3}, f)
+	}
+	assert.NoError(t, f.FromString("rating<.5"))
+	assert.Equal(t, FeedbackTypeExpression{FeedbackType: "rating", ExprType: Less, Value: 0.5}, f)
+	assert.NoError(t, f.FromString("engagement_low"))
+	assert.Equal(t, FeedbackTypeExpression{FeedbackType: "engagement_low"}, f)
+}
+
 func TestFeedbackTypeExpression_UnmarshalJSON(t *testing.T) {
 	var f FeedbackTypeExpression
 	err := f.UnmarshalJSON([]byte(`"test"`))
@@ -165,6 +180,7 @@ func TestMatchFeedbackTypeExpressions(t *testing.T) {
 		{FeedbackType: "c"},
 	}
 	assert.True(t, MatchFeedbackTypeExpressions(expressions, "a", 0))
+	assert.True(t, MatchFeedbackTypeExpressions(expressions, "c", 0))
 	assert.False(t, MatchFeedbackTypeExpressions(expressions, "d", 0))
 }
 

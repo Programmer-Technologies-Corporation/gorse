@@ -45,18 +45,6 @@ CREATE TABLE IF NOT EXISTS nodes (
 		return err
 	}
 	if _, err := s.db.Exec(`
-CREATE TABLE IF NOT EXISTS cron_jobs (
-	name TEXT PRIMARY KEY,
-	description TEXT,
-	current INTEGER,
-	total INTEGER,
-	start_time TIMESTAMP,
-	end_time TIMESTAMP,
-	update_time TIMESTAMP
-);`); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS key_values (
 	key TEXT PRIMARY KEY,
 	value TEXT
@@ -96,6 +84,9 @@ WHERE update_time > datetime('now', ?)
 			return nil, err
 		}
 		nodes = append(nodes, &node)
+	}
+	if err := rs.Err(); err != nil {
+		return nil, err
 	}
 	// Delete outdated nodes
 	if _, err = s.db.Exec(`

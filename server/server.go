@@ -60,7 +60,6 @@ type Server struct {
 	masterPort   int
 	tlsConfig    *util.TLSConfig
 	testMode     bool
-	cacheFile    string
 	done         chan struct{}
 	started      atomic.Bool
 	stopped      chan struct{}
@@ -74,14 +73,13 @@ func NewServer(
 	masterPort int,
 	serverHost string,
 	serverPort int,
-	cacheFile string,
+	_ string, // Cache path is unused.
 	tlsConfig *util.TLSConfig,
 ) *Server {
 	s := &Server{
 		masterHost: masterHost,
 		masterPort: masterPort,
 		tlsConfig:  tlsConfig,
-		cacheFile:  cacheFile,
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
 		RestServer: RestServer{

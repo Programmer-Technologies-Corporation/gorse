@@ -20,14 +20,12 @@ import (
 )
 
 func TestTopKFilter(t *testing.T) {
-	// Test a adjacent vec
 	a := NewTopKFilter[int32, float32](3)
 	a.Push(10, 2)
 	a.Push(20, 8)
 	a.Push(30, 1)
 	values := a.PopAllValues()
 	assert.Equal(t, []int32{20, 10, 30}, values)
-	// Test a full adjacent vec
 	a = NewTopKFilter[int32, float32](3)
 	a.Push(10, 2)
 	a.Push(20, 8)
@@ -46,7 +44,6 @@ func TestTopKFilter(t *testing.T) {
 }
 
 func TestTopKStringFilter(t *testing.T) {
-	// Test a adjacent vec
 	a := NewTopKFilter[string, float64](3)
 	a.Push("10", 2)
 	a.Push("20", 8)
@@ -57,7 +54,6 @@ func TestTopKStringFilter(t *testing.T) {
 		{Value: "10", Weight: 2},
 		{Value: "30", Weight: 1},
 	}, elems)
-	// Test a full adjacent vec
 	a = NewTopKFilter[string, float64](3)
 	a.Push("10", 2)
 	a.Push("20", 8)

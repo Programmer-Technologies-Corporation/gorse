@@ -40,13 +40,11 @@ var oneCommand = &cobra.Command{
 	Use:   "gorse-in-one",
 	Short: "The all in one distribution of gorse recommender system.",
 	Run: func(cmd *cobra.Command, args []string) {
-		// Show version
 		if showVersion, _ := cmd.PersistentFlags().GetBool("version"); showVersion {
 			fmt.Println(version.BuildInfo())
 			return
 		}
 
-		// setup logger
 		debug, _ := cmd.PersistentFlags().GetBool("debug")
 		log.SetLogger(cmd.PersistentFlags(), debug)
 
@@ -79,13 +77,11 @@ var oneCommand = &cobra.Command{
 			log.Logger().Info("load config", zap.String("config", configPath))
 		}
 
-		// load config
 		conf, err := config.LoadConfig(configPath)
 		if err != nil {
 			log.Logger().Fatal("failed to load config", zap.Error(err))
 		}
 
-		// create master
 		m := master.NewMaster(conf, cachePath, true, configPath)
 
 		if playground != "" {

@@ -46,7 +46,6 @@ type ServerTestSuite struct {
 
 func (suite *ServerTestSuite) SetupSuite() {
 	log.SetTestLogger(suite.T())
-	// create mock redis server
 	var err error
 	// open database
 	suite.Config = config.GetDefaultConfig()
@@ -125,6 +124,7 @@ func (suite *ServerTestSuite) TestEmitRequest() {
 
 	suite.Require().Len(requests, 1)
 	req := requests[0]
+	suite.NotEmpty(req.RequestID)
 	suite.Equal(result.Response.Header.Get("X-Request-ID"), req.RequestID)
 	suite.EqualValues(len(body), req.RequestBytes)
 	suite.Equal(http.MethodPost, req.Method)
@@ -934,6 +934,7 @@ func (suite *ServerTestSuite) TestFeedback() {
 		Header("X-API-Key", apiKey).
 		JSON([]data.Feedback{{
 			FeedbackKey: data.FeedbackKey{FeedbackType: "click", UserId: "0", ItemId: "0"},
+			Value:       2,
 			Comment:     "override",
 		}}).
 		Expect(t).
@@ -941,8 +942,9 @@ func (suite *ServerTestSuite) TestFeedback() {
 		Body(`{"RowAffected": 1}`).
 		End()
 	ret, err := suite.DataClient.GetUserFeedback(ctx, "0", suite.Config.Now(), expression.MustParseFeedbackTypeExpression("click"))
-	assert.NoError(t, err)
-	assert.Equal(t, 1, len(ret))
+	suite.Require().NoError(err)
+	suite.Require().Len(ret, 1)
+	suite.Equal(2.0, ret[0].Value)
 	assert.Equal(t, "override", ret[0].Comment)
 	// test not overwrite
 	apitest.New().
@@ -951,6 +953,7 @@ func (suite *ServerTestSuite) TestFeedback() {
 		Header("X-API-Key", apiKey).
 		JSON([]data.Feedback{{
 			FeedbackKey: data.FeedbackKey{FeedbackType: "click", UserId: "0", ItemId: "0"},
+			Value:       3,
 			Comment:     "not_override",
 		}}).
 		Expect(t).
@@ -958,8 +961,9 @@ func (suite *ServerTestSuite) TestFeedback() {
 		Body(`{"RowAffected": 1}`).
 		End()
 	ret, err = suite.DataClient.GetUserFeedback(ctx, "0", suite.Config.Now(), expression.MustParseFeedbackTypeExpression("click"))
-	assert.NoError(t, err)
-	assert.Equal(t, 1, len(ret))
+	suite.Require().NoError(err)
+	suite.Require().Len(ret, 1)
+	suite.Equal(5.0, ret[0].Value)
 	assert.Equal(t, "not_override", ret[0].Comment)
 
 	// insert feedback without timestamp
@@ -972,6 +976,22 @@ func (suite *ServerTestSuite) TestFeedback() {
 		Status(http.StatusOK).
 		Body(`{"RowAffected": 1}`).
 		End()
+}
+
+func (suite *ServerTestSuite) TestNeighborPagination() {
+	suite.Config.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "default", Type: "embedding", Column: "item.Labels.embedding"}}
+	suite.Config.Recommend.UserToUser = []config.UserToUserConfig{{Name: "default", Type: "items"}}
+	for _, endpoint := range []string{"/api/item-to-item/default/source", "/api/user-to-user/default/source", "/api/item/source/neighbors", "/api/user/source/neighbors"} {
+		for _, query := range [][2]string{{"offset", "-1"}, {"n", "-1"}, {"offset", "bad"}, {"n", "bad"}, {"offset", "9223372036854775807"}} {
+			apitest.New().Handler(suite.handler).Get(endpoint).Query(query[0], query[1]).Header("X-API-Key", apiKey).
+				Expect(suite.T()).Status(http.StatusBadRequest).End()
+		}
+	}
+	scores := []cache.Score{{Id: "a"}, {Id: "b"}, {Id: "c"}}
+	suite.Equal(scores[1:2], neighborScores(scores, 1, 1))
+	suite.Equal(scores[1:], neighborScores(scores, 1, 0))
+	suite.Nil(neighborScores(scores, len(scores), 1))
+	suite.Nil(neighborScores(nil, 1, 1))
 }
 
 func (suite *ServerTestSuite) TestItemToItem() {
@@ -1015,7 +1035,6 @@ func (suite *ServerTestSuite) TestItemToItem() {
 
 func (suite *ServerTestSuite) TestNonPersonalizedRecommend() {
 	ctx := suite.T().Context()
-	suite.Config.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "default"}}
 	type ListOperator struct {
 		Name       string
 		Collection string
@@ -1025,7 +1044,6 @@ func (suite *ServerTestSuite) TestNonPersonalizedRecommend() {
 	}
 	operators := []ListOperator{
 		// TODO: Support hide users in the future.
-		//{"User Neighbors", cache.Collection(cache.UserNeighbors, "0"), "/api/user/0/neighbors"},
 		{"NonPersonalized", cache.NonPersonalized, "trending", "", "/api/non-personalized/trending"},
 		{"NonPersonalizedCategory", cache.NonPersonalized, "trending", "0", "/api/non-personalized/trending"},
 		{"CollaborativeFiltering", cache.Recommend, "0", "", "/api/collaborative-filtering/0"},
@@ -1200,6 +1218,7 @@ func (suite *ServerTestSuite) TestDeleteFeedback() {
 		{FeedbackKey: data.FeedbackKey{FeedbackType: "type3", UserId: "2", ItemId: "3"}},
 		{FeedbackKey: data.FeedbackKey{FeedbackType: "type1", UserId: "1", ItemId: "6"}},
 		{FeedbackKey: data.FeedbackKey{FeedbackType: "type1", UserId: "4", ItemId: "8"}},
+		{FeedbackKey: data.FeedbackKey{FeedbackType: "type2", UserId: "4", ItemId: "8"}},
 	}
 	apitest.New().
 		Handler(suite.handler).
@@ -1208,7 +1227,7 @@ func (suite *ServerTestSuite) TestDeleteFeedback() {
 		JSON(feedback).
 		Expect(t).
 		Status(http.StatusOK).
-		Body(`{"RowAffected": 5}`).
+		Body(`{"RowAffected": 6}`).
 		End()
 	// Get Feedback
 	apitest.New().
@@ -1245,6 +1264,14 @@ func (suite *ServerTestSuite) TestDeleteFeedback() {
 		Expect(t).
 		Status(http.StatusOK).
 		Body(`{"RowAffected": 1}`).
+		End()
+	apitest.New().
+		Handler(suite.handler).
+		Get("/api/feedback/4/8").
+		Header("X-API-Key", apiKey).
+		Expect(t).
+		Status(http.StatusOK).
+		Body(suite.marshal([]data.Feedback{feedback[5]})).
 		End()
 }
 
@@ -1361,6 +1388,7 @@ func (suite *ServerTestSuite) TestGetRecommends() {
 		Status(http.StatusOK).
 		Body(suite.marshal([]string{"1", "3", "5"})).
 		End()
+	earliest := time.Now().Add(10 * time.Minute)
 	apitest.New().
 		Handler(suite.handler).
 		Get("/api/recommend/0").
@@ -1374,6 +1402,16 @@ func (suite *ServerTestSuite) TestGetRecommends() {
 		Status(http.StatusOK).
 		Body(suite.marshal([]string{"6", "7", "8"})).
 		End()
+	latest := time.Now().Add(10 * time.Minute)
+	reads, err := suite.DataClient.GetUserFeedback(ctx, "0", &latest, expression.MustParseFeedbackTypeExpression("read"))
+	suite.Require().NoError(err)
+	var delayed []string
+	for _, read := range reads {
+		if !read.Timestamp.Before(earliest) {
+			delayed = append(delayed, read.ItemId)
+		}
+	}
+	suite.ElementsMatch([]string{"6", "7", "8"}, delayed)
 	apitest.New().
 		Handler(suite.handler).
 		Get("/api/recommend/0").
@@ -1475,7 +1513,6 @@ func (suite *ServerTestSuite) TestGetRecommendsFallbackItemToItem() {
 	suite.Config.Recommend.ContextSize = 4
 	suite.Config.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{
 		expression.MustParseFeedbackTypeExpression("a")}
-	suite.Config.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "default"}}
 	// insert recommendation
 	err := suite.CacheClient.AddScores(ctx, cache.Recommend, "0", []cache.Score{
 		{Id: "1", Score: 99},
@@ -1532,7 +1569,6 @@ func (suite *ServerTestSuite) TestGetRecommendsFallbackItemToItem() {
 		Status(http.StatusOK).
 		Body(suite.marshal([]string{"9", "8", "7"})).
 		End()
-	suite.Config.Recommend.Fallback.Recommenders = []string{"item-to-item/default"}
 	apitest.New().
 		Handler(suite.handler).
 		Get("/api/recommend/0/*").
@@ -1684,6 +1720,7 @@ func (suite *ServerTestSuite) TestGetRecommendsFallbackCollaborativeFiltering() 
 	suite.NoError(err)
 	// insert collaborative filtering recommendation
 	err = suite.CacheClient.AddScores(ctx, cache.CollaborativeFiltering, "0", []cache.Score{
+		{Id: "12", Score: 80, Categories: []string{"other"}},
 		{Id: "13", Score: 79, Categories: []string{"*"}},
 		{Id: "14", Score: 78, Categories: []string{"*"}},
 		{Id: "15", Score: 77, Categories: []string{"*"}},
@@ -1700,7 +1737,7 @@ func (suite *ServerTestSuite) TestGetRecommendsFallbackCollaborativeFiltering() 
 		}).
 		Expect(suite.T()).
 		Status(http.StatusOK).
-		Body(suite.marshal([]string{"1", "2", "3", "4", "13", "14", "15", "16"})).
+		Body(suite.marshal([]string{"1", "2", "3", "4", "12", "13", "14", "15"})).
 		End()
 	apitest.New().
 		Handler(suite.handler).
@@ -1861,7 +1898,6 @@ func (suite *ServerTestSuite) TestSessionRecommend() {
 		Status(http.StatusOK).
 		Body(suite.marshal([]cache.Score(nil))).
 		End()
-	suite.Config.Recommend.Fallback.Recommenders = []string{"item_based"}
 	apitest.New().
 		Handler(suite.handler).
 		Post("/api/session/recommend/*").
@@ -1892,9 +1928,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Post("/api/items").
 		Header("X-API-Key", apiKey).
-		QueryParams(map[string]string{
-			"n": "3",
-		}).
 		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
@@ -1930,7 +1963,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Delete("/api/item/0").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		End()
@@ -1958,7 +1990,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/latest").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(documents[:2])).
@@ -1967,7 +1998,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/item/100/neighbors/").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(neighborDocuments[:2])).
@@ -1976,7 +2006,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/recommend/100/").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(cache.ConvertDocumentsToValues(documents[:2]))).
@@ -2015,7 +2044,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/latest").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(documents)).
@@ -2024,7 +2052,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/item/100/neighbors/").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(neighborDocuments)).
@@ -2033,7 +2060,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/recommend/100/").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(cache.ConvertDocumentsToValues(documents))).
@@ -2044,7 +2070,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Delete("/api/item/0/category/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		End()
@@ -2072,7 +2097,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/latest/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(documents[:2])).
@@ -2081,7 +2105,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/item/100/neighbors/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(neighborDocuments[:2])).
@@ -2090,18 +2113,15 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/recommend/100/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(cache.ConvertDocumentsToValues(documents[:2]))).
 		End()
 
-	// delete category
 	apitest.New().
 		Handler(suite.handler).
 		Put("/api/item/0/category/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		End()
@@ -2129,7 +2149,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/latest/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(documents)).
@@ -2138,7 +2157,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/item/100/neighbors/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(neighborDocuments)).
@@ -2147,7 +2165,6 @@ func (suite *ServerTestSuite) TestVisibility() {
 		Handler(suite.handler).
 		Get("/api/recommend/100/a").
 		Header("X-API-Key", apiKey).
-		JSON(items).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(suite.marshal(cache.ConvertDocumentsToValues(documents))).

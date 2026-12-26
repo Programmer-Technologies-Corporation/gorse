@@ -15,11 +15,14 @@
 package cache
 
 import (
+	"context"
 	"os"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gorse-io/gorse/common/log"
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -28,7 +31,6 @@ var (
 )
 
 func init() {
-	// os.Setenv("MONGO_URI", "mongodb://root:password@127.0.0.1:27017/")
 	mongoUri = os.Getenv("MONGO_URI")
 }
 
@@ -38,33 +40,41 @@ type MongoTestSuite struct {
 
 func (suite *MongoTestSuite) SetupSuite() {
 	log.SetTestLogger(suite.T())
-	ctx := suite.T().Context()
-	var err error
-	// create database
-	suite.Database, err = Open(mongoUri, "gorse_")
-	suite.NoError(err)
-	dbName := "gorse_cache_test"
-	databaseComm := suite.getMongoDB()
-	suite.NoError(err)
-	err = databaseComm.client.Database(dbName).Drop(ctx)
-	if err == nil {
-		suite.T().Log("delete existed database:", dbName)
-	}
-	err = suite.Close()
-	suite.NoError(err)
-	// create schema
-	suite.Database, err = Open(mongoUri+dbName+"?authSource=admin&connect=direct", "gorse_")
-	suite.NoError(err)
-	err = suite.Init()
-	suite.NoError(err)
+	suite.Database = resetMongo(suite.T(), "gorse_cache_test")
 }
 
-func (suite *MongoTestSuite) getMongoDB() *MongoDB {
-	var mongoDatabase *MongoDB
-	var ok bool
-	mongoDatabase, ok = suite.Database.(*MongoDB)
-	suite.True(ok)
-	return mongoDatabase
+func resetMongo(t testing.TB, dbName string) Database {
+	t.Helper()
+	database, err := Open(mongoUri+dbName+"?authSource=admin&connect=direct", "gorse_")
+	require.NoError(t, err)
+	if err := database.(*MongoDB).client.Database(dbName).Drop(t.Context()); err != nil {
+		_ = database.Close()
+		t.Fatalf("drop %s: %v", dbName, err)
+	}
+	require.NoError(t, database.Init())
+	return database
+}
+
+func (suite *MongoTestSuite) TestScanScoresCancelledBetweenBatches() {
+	// MongoDB returns 101 small documents in the initial find batch.
+	const firstBatch = 101
+	ctx, cancel := context.WithCancel(suite.T().Context())
+	defer cancel()
+	scores := make([]Score, firstBatch+1)
+	for i := range scores {
+		scores[i].Id = strconv.Itoa(i)
+	}
+	suite.Require().NoError(suite.AddScores(ctx, "collection", "subset", scores))
+	scanned := 0
+	err := suite.ScanScores(ctx, func(string, string, string, time.Time) error {
+		scanned++
+		if scanned == firstBatch {
+			cancel()
+		}
+		return nil
+	})
+	suite.Equal(firstBatch, scanned)
+	suite.ErrorIs(err, context.Canceled)
 }
 
 func TestMongo(t *testing.T) {
@@ -79,20 +89,7 @@ func BenchmarkMongo(b *testing.B) {
 		b.Skip("MONGO_URI is not set, skipping MongoDB benchmark")
 	}
 	log.CloseLogger()
-	ctx := b.Context()
-	// create database
-	database, err := Open(mongoUri, "gorse_")
-	assert.NoError(b, err)
-	dbName := "gorse_cache_benchmark"
-	databaseComm := database.(*MongoDB)
-	_ = databaseComm.client.Database(dbName).Drop(ctx)
-	err = database.Close()
-	assert.NoError(b, err)
-	// create schema
-	database, err = Open(mongoUri+dbName+"?authSource=admin&connect=direct", "gorse_")
-	assert.NoError(b, err)
-	err = database.Init()
-	assert.NoError(b, err)
-	// benchmark
+	database := resetMongo(b, "gorse_cache_benchmark")
+	defer database.Close()
 	benchmark(b, database)
 }

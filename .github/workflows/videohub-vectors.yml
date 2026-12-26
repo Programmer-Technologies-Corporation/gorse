@@ -3,7 +3,7 @@ name: VideoHub focused Go checks
 on:
   pull_request:
     branches: [videohub]
-    paths:
+    paths: &focused_paths
       - storage/data/**
       - storage/options.go
       - config/**
@@ -26,27 +26,7 @@ on:
       - .github/workflows/videohub-vectors.yml
   push:
     branches: [videohub]
-    paths:
-      - storage/data/**
-      - storage/options.go
-      - config/**
-      - model/ctr/**
-      - storage/vectors/**
-      - logics/**
-      - server/**
-      - master/**
-      - worker/**
-      - common/floats/**
-      - common/monitor/**
-      - common/nn/**
-      - common/parallel/**
-      - cmd/gorse-bench/**
-      - dataset/**
-      - internal/cluster/**
-      - protocol/**
-      - go.mod
-      - go.sum
-      - .github/workflows/videohub-vectors.yml
+    paths: *focused_paths
   # Manual trigger for the synthetic paired write experiment below.
   workflow_dispatch:
 

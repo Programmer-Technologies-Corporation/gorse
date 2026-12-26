@@ -79,16 +79,10 @@ func (a *AzureBlob) Open(name string) (io.ReadCloser, error) {
 
 func (a *AzureBlob) Create(name string) (io.WriteCloser, chan struct{}, error) {
 	fullPath := filepath.Join(a.prefix, name)
-	pr, pw := io.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, err := a.client.UploadStream(context.Background(), a.container, fullPath, pr, nil)
-		if err != nil {
-			log.Logger().Error("failed to upload file to Azure Blob", zap.String("file", fullPath), zap.Error(err))
-		}
-	}()
-	return pw, done, nil
+	return startUpload(func(reader io.Reader) error {
+		_, err := a.client.UploadStream(context.Background(), a.container, fullPath, reader, nil)
+		return err
+	})
 }
 
 func (a *AzureBlob) List() ([]string, error) {

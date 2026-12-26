@@ -16,65 +16,51 @@ package nn
 
 import (
 	"fmt"
+	"slices"
 )
 
 func Neg(x *Tensor) *Tensor {
 	return apply(&neg{}, x)
 }
 
-// Add returns the element-wise sum of two tensors. The shape of the second tensor must be a suffix sequence of the shape of the first tensor.
+func requireShapeSuffix(shape, suffix []int) {
+	offset := len(shape) - len(suffix)
+	if offset < 0 || !slices.Equal(shape[offset:], suffix) {
+		panic(fmt.Sprintf("shape %v must be a suffix of %v", suffix, shape))
+	}
+}
+
+// Add sums tensors element-wise, broadcasting the shorter shape at each step.
 func Add(x0 *Tensor, x ...*Tensor) *Tensor {
 	output := x0
 	for _, x1 := range x {
-		if len(x0.shape) < len(x1.shape) {
+		if len(output.shape) < len(x1.shape) {
 			output, x1 = x1, output
 		}
-		for i := 0; i < len(x1.shape); i++ {
-			if x0.shape[len(x0.shape)-len(x1.shape)+i] != x1.shape[i] {
-				panic(fmt.Sprintf("the shape of one tensor %v must be a suffix sequence of the shape of the other tensor %v", x0.shape, x1.shape))
-			}
-		}
+		requireShapeSuffix(output.shape, x1.shape)
 		output = apply(&add{}, output, x1)
 	}
 	return output
 }
 
-// Sub returns the element-wise difference of two tensors. The shape of the second tensor must be a suffix sequence of the shape of the first tensor.
+// Sub subtracts x1 element-wise. Its shape must be a suffix of x0's shape.
 func Sub(x0, x1 *Tensor) *Tensor {
-	if len(x0.shape) < len(x1.shape) {
-		panic(fmt.Sprintf("the shape of the second tensor %v must be a suffix sequence of the shape of the first tensor %v", x1.shape, x0.shape))
-	}
-	for i := 0; i < len(x1.shape); i++ {
-		if x0.shape[len(x0.shape)-len(x1.shape)+i] != x1.shape[i] {
-			panic("the shape of the second tensor must be a suffix sequence of the shape of the first tensor")
-		}
-	}
+	requireShapeSuffix(x0.shape, x1.shape)
 	return apply(&sub{}, x0, x1)
 }
 
-// Mul returns the element-wise product of two tensors. The shape of the second tensor must be a suffix sequence of the shape of the first tensor.
+// Mul multiplies element-wise, broadcasting the shorter shape.
 func Mul(x0, x1 *Tensor) *Tensor {
 	if len(x0.shape) < len(x1.shape) {
 		x0, x1 = x1, x0
 	}
-	for i := 0; i < len(x1.shape); i++ {
-		if x0.shape[len(x0.shape)-len(x1.shape)+i] != x1.shape[i] {
-			panic(fmt.Sprintf("the shape of the second tensor %v must be a suffix sequence of the shape of the first tensor %v", x1.shape, x0.shape))
-		}
-	}
+	requireShapeSuffix(x0.shape, x1.shape)
 	return apply(&mul{}, x0, x1)
 }
 
-// Div returns the element-wise division of two tensors. The shape of the second tensor must be a suffix sequence of the shape of the first tensor.
+// Div divides by x1 element-wise. Its shape must be a suffix of x0's shape.
 func Div(x0, x1 *Tensor) *Tensor {
-	if len(x0.shape) < len(x1.shape) {
-		panic(fmt.Sprintf("the shape of the second tensor %v must be a suffix sequence of the shape of the first tensor %v", x1.shape, x0.shape))
-	}
-	for i := 0; i < len(x1.shape); i++ {
-		if x0.shape[len(x0.shape)-len(x1.shape)+i] != x1.shape[i] {
-			panic("the shape of the second tensor must be a suffix sequence of the shape of the first tensor")
-		}
-	}
+	requireShapeSuffix(x0.shape, x1.shape)
 	return apply(&div{}, x0, x1)
 }
 
@@ -85,14 +71,7 @@ func Square(x *Tensor) *Tensor {
 
 // Pow returns the element-wise power of a tensor. The shape of the second tensor must be a suffix sequence of the shape of the first tensor.
 func Pow(x *Tensor, n *Tensor) *Tensor {
-	if len(x.shape) < len(n.shape) {
-		panic("the shape of the second tensor must be a suffix sequence of the shape of the first tensor")
-	}
-	for i := 0; i < len(n.shape); i++ {
-		if n.shape[len(n.shape)-len(x.shape)+i] != x.shape[i] {
-			panic("the shape of the second tensor must be a suffix sequence of the shape of the first tensor")
-		}
-	}
+	requireShapeSuffix(x.shape, n.shape)
 	return apply(&pow{}, x, n)
 }
 

@@ -183,10 +183,14 @@ func (suite *UserToUserTestSuite) TestAuto() {
 	suite.NoError(user2user.Clean())
 	scores0, err := QueryUserToUser(suite.T().Context(), opts.VectorClient, cfg, "0", 10)
 	suite.NoError(err)
-	suite.Len(scores0, 10)
+	suite.Require().Len(scores0, 10)
 	scores1, err := QueryUserToUser(suite.T().Context(), opts.VectorClient, cfg, "1", 10)
 	suite.NoError(err)
-	suite.Len(scores1, 10)
+	suite.Require().Len(scores1, 10)
+	for i := 1; i <= 10; i++ {
+		suite.Equal(strconv.Itoa(i*2), scores0[i-1].Id)
+		suite.Equal(strconv.Itoa(i*2+1), scores1[i-1].Id)
+	}
 }
 
 func TestUserToUser(t *testing.T) {

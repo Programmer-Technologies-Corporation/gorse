@@ -32,16 +32,14 @@ type Model interface {
 // BaseModel model must be included by every recommendation model. Hyper-parameters,
 // ID sets, random generator and fitting options are managed the BaseModel model.
 type BaseModel struct {
-	Params    Params               // Hyper-parameters
-	rng       util.RandomGenerator // Random generator
-	randState int64                // Random seed
+	Params Params               // Hyper-parameters
+	rng    util.RandomGenerator // Random generator
 }
 
 // SetParams sets hyper-parameters for the BaseModel model.
 func (model *BaseModel) SetParams(params Params) {
 	model.Params = params
-	model.randState = model.Params.GetInt64(RandomState, 0)
-	model.rng = util.NewRandomGenerator(model.randState)
+	model.rng = util.NewRandomGenerator(params.GetInt64(RandomState, 0))
 }
 
 // GetParams returns all hyper-parameters.

@@ -93,6 +93,7 @@ func TestHNSWRefreshPreservesResultsAndGauges(t *testing.T) {
 			checkGauges()
 			before, err := db.QueryVectors(ctx, name, batch[0], []string{"live"}, 2)
 			require.NoError(t, err)
+			require.Len(t, before, 2)
 			unchanged := metricValue(hnswUpsertsTotal.WithLabelValues(name, "unchanged"))
 			refreshed := now.Add(time.Hour)
 			for i := range batch {
@@ -104,7 +105,7 @@ func TestHNSWRefreshPreservesResultsAndGauges(t *testing.T) {
 			require.NoError(t, db.DeleteVectors(ctx, name, refreshed))
 			after, err := db.QueryVectors(ctx, name, batch[0], []string{"live"}, 2)
 			require.NoError(t, err)
-			require.Len(t, after, len(before))
+			require.Len(t, after, 2)
 			for i := range before {
 				require.True(t, after[i].Timestamp.Equal(refreshed))
 				before[i].Timestamp = after[i].Timestamp

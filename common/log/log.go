@@ -39,13 +39,11 @@ var (
 )
 
 func init() {
-	// setup default logger
 	var err error
 	logger, err = zap.NewProduction()
 	if err != nil {
 		panic(err)
 	}
-	// setup OpenAI logger
 	if testing.Testing() {
 		openaiLogger, err = zap.NewDevelopment()
 		if err != nil {
@@ -120,7 +118,6 @@ func AddFlags(flagSet *pflag.FlagSet) {
 }
 
 func SetLogger(flagSet *pflag.FlagSet, debug bool) {
-	// enable or disable debug mode
 	var (
 		encoder zapcore.Encoder
 		level   zapcore.LevelEnabler
@@ -132,40 +129,25 @@ func SetLogger(flagSet *pflag.FlagSet, debug bool) {
 		encoder = zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
 		level = zap.InfoLevel
 	}
-	// create lumberjack logger
+	rotatingWriter := func(path string) zapcore.WriteSyncer {
+		maxSize, _ := flagSet.GetInt("log-max-size")
+		maxAge, _ := flagSet.GetInt("log-max-age")
+		maxBackups, _ := flagSet.GetInt("log-max-backups")
+		return zapcore.AddSync(&lumberjack.Logger{Filename: path, MaxSize: maxSize, MaxBackups: maxBackups, MaxAge: maxAge})
+	}
 	writers := []zapcore.WriteSyncer{zapcore.AddSync(os.Stdout)}
 	if flagSet.Changed("log-path") {
 		path, _ := flagSet.GetString("log-path")
-		maxSize, _ := flagSet.GetInt("log-max-size")
-		maxAge, _ := flagSet.GetInt("log-max-age")
-		maxBackups, _ := flagSet.GetInt("log-max-backups")
-		writers = append(writers, zapcore.AddSync(&lumberjack.Logger{
-			Filename:   path,
-			MaxSize:    maxSize,
-			MaxBackups: maxBackups,
-			MaxAge:     maxAge,
-			Compress:   false,
-		}))
+		writers = append(writers, rotatingWriter(path))
 	}
-	// create zap logger
 	core := zapcore.NewCore(encoder, zap.CombineWriteSyncers(writers...), level)
 	logger = zap.New(core)
 
-	// setup access logger if access-log-path is set
 	if accessLogPath, _ := flagSet.GetString("access-log-path"); accessLogPath != "" {
-		maxSize, _ := flagSet.GetInt("log-max-size")
-		maxAge, _ := flagSet.GetInt("log-max-age")
-		maxBackups, _ := flagSet.GetInt("log-max-backups")
 		accessLogger = zap.New(
 			zapcore.NewCore(
 				zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()),
-				zapcore.AddSync(&lumberjack.Logger{
-					Filename:   accessLogPath,
-					MaxSize:    maxSize,
-					MaxBackups: maxBackups,
-					MaxAge:     maxAge,
-					Compress:   false,
-				}),
+				rotatingWriter(accessLogPath),
 				zap.InfoLevel))
 	}
 }

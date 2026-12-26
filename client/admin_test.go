@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -175,6 +176,23 @@ func (suite *AdminClientTestSuite) TestGetUser() {
 	user, err := suite.client.GetUser(suite.T().Context(), "alice")
 	suite.NoError(err)
 	suite.Equal("alice", user.UserId)
+}
+
+func TestDumpBoundsErrorsWithoutWritingBackupData(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/dump" {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, strings.Repeat("x", 4096)+"trailing body", http.StatusBadGateway)
+	}))
+	defer server.Close()
+	var output bytes.Buffer
+	err := client.NewAdminClient(server.URL, "").Dump(&output)
+	require.ErrorContains(t, err, "status=502")
+	require.Contains(t, err.Error(), strings.Repeat("x", 4096))
+	require.NotContains(t, err.Error(), "trailing body")
+	require.Empty(t, output.Bytes())
 }
 
 func TestAdminClient(t *testing.T) {

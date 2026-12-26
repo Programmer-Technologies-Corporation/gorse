@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"github.com/weaviate/weaviate-go-client/v4/weaviate"
 	"github.com/weaviate/weaviate-go-client/v4/weaviate/auth"
+	"github.com/weaviate/weaviate/entities/models"
 )
 
 var (
@@ -61,6 +62,33 @@ func (suite *WeaviateTestSuite) TestQuantization() {
 	suite.testQuantization(QuantizationRQ, 1)
 	suite.testQuantization(QuantizationRQ, 8)
 	suite.testQuantization(QuantizationPQ, 0)
+}
+
+func TestWeaviateCollectionInfo(t *testing.T) {
+	for name, index := range map[string]map[string]any{
+		"missing distance": {},
+		"invalid distance": {"distance": 1},
+		"invalid config":   {"distance": "cosine", "pq": true},
+		"missing enabled":  {"distance": "cosine", "rq": map[string]any{}},
+		"invalid enabled":  {"distance": "cosine", "sq": map[string]any{"enabled": "true"}},
+		"missing bits":     {"distance": "cosine", "rq": map[string]any{"enabled": true}},
+		"invalid bits":     {"distance": "cosine", "rq": map[string]any{"enabled": true, "bits": "8"}},
+		"fractional bits":  {"distance": "cosine", "rq": map[string]any{"enabled": true, "bits": 1.5}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := weaviateCollectionInfo("test", &models.Class{VectorIndexConfig: index})
+			require.Error(t, err)
+		})
+	}
+	info, err := weaviateCollectionInfo("test", &models.Class{
+		Description: "gorse.dimensions=16",
+		VectorIndexConfig: map[string]any{
+			"distance": "dot", "rq": map[string]any{"enabled": true, "bits": float64(8)},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, &CollectionInfo{Name: "test", Dimension: 16, Distance: Dot,
+		VectorConfig: VectorConfig{Type: QuantizationRQ, Bits: 8}}, info)
 }
 
 func TestWeaviateURL(t *testing.T) {

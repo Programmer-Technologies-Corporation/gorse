@@ -43,6 +43,7 @@ func (s *MasterTestSuite) TestRunTaskRecoversPanic() {
 	s.Error(err)
 	s.Equal(failuresBefore+2, metricValue(TaskFailuresTotalVec.WithLabelValues("boom")))
 
+	TaskDurationSecondsVec.WithLabelValues("boom").Set(-1)
 	s.NoError(s.runTask("boom", func() error { return nil }))
 	s.Greater(metricValue(TaskLastSuccessTimestampVec.WithLabelValues("boom")), float64(0))
 	s.GreaterOrEqual(metricValue(TaskDurationSecondsVec.WithLabelValues("boom")), float64(0))

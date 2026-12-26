@@ -74,19 +74,10 @@ func ReadBytes(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	data := make([]byte, length)
-	readCount := 0
-	for {
-		n, err := r.Read(data[readCount:])
-		if err != nil {
-			return nil, err
-		}
-		readCount += n
-		if readCount == len(data) {
-			return data, nil
-		} else if n == 0 {
-			return nil, errors.New("fail to read string")
-		}
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, err
 	}
+	return data, nil
 }
 
 // WriteGob writes object to byte stream.

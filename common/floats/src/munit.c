@@ -1040,7 +1040,6 @@ typedef struct {
 } MunitReport;
 
 typedef struct {
-  const char* prefix;
   const MunitSuite* suite;
   const char** tests;
   munit_uint32_t seed;
@@ -1334,7 +1333,7 @@ munit_test_runner_run_test_with_params(MunitTestRunner* runner, const MunitTest*
 #endif
   if (stderr_buf == NULL) {
     munit_log_errno(MUNIT_LOG_ERROR, stderr, "unable to create buffer for stderr");
-    result = MUNIT_ERROR;
+    report.errored++;
     goto print_result;
   }
 
@@ -1344,7 +1343,7 @@ munit_test_runner_run_test_with_params(MunitTestRunner* runner, const MunitTest*
     pipefd[1] = -1;
     if (pipe(pipefd) != 0) {
       munit_log_errno(MUNIT_LOG_ERROR, stderr, "unable to create pipe");
-      result = MUNIT_ERROR;
+      report.errored++;
       goto print_result;
     }
 
@@ -1851,7 +1850,6 @@ munit_suite_main_custom(const MunitSuite* suite, void* user_data,
   unsigned int tests_run;
   unsigned int tests_total;
 
-  runner.prefix = NULL;
   runner.suite = NULL;
   runner.tests = NULL;
   runner.seed = 0;

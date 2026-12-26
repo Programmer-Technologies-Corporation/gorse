@@ -104,6 +104,9 @@ func TestSplitItemViewCount(t *testing.T) {
 			require.Equal(t, test.split, count != nil)
 			require.Contains(t, labels, "viewCount", "the caller's projection must not be mutated")
 			if test.split {
+				expected, err := test.count.(json.Number).Int64()
+				require.NoError(t, err)
+				require.Equal(t, expected, *count)
 				require.NotContains(t, cold.Labels, "viewCount")
 				require.Contains(t, cold.Labels, "embedding")
 			}

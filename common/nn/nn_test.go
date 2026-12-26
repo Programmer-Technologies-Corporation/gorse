@@ -17,7 +17,6 @@ package nn
 import (
 	"bufio"
 	"bytes"
-	"encoding/csv"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -31,9 +30,12 @@ import (
 	"github.com/chewxy/math32"
 	"github.com/gorse-io/gorse/common/datautil"
 	"github.com/gorse-io/gorse/common/util"
+	"github.com/gorse-io/gorse/protocol"
+	"github.com/matttproud/golang_protobuf_extensions/pbutil"
 	"github.com/samber/lo"
 	"github.com/schollz/progressbar/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/cpu"
 )
 
@@ -92,45 +94,11 @@ func TestNeuralNetwork(t *testing.T) {
 	assert.InDelta(t, float64(0), l, 0.2)
 }
 
-func iris() (*Tensor, *Tensor, error) {
-	// Download dataset
-	path, err := datautil.DownloadAndUnzip("iris")
-	if err != nil {
-		return nil, nil, err
-	}
-	dataFile := filepath.Join(path, "iris.data")
-	// Load data
-	f, err := os.Open(dataFile)
-	if err != nil {
-		return nil, nil, err
-	}
-	reader := csv.NewReader(f)
-	rows, err := reader.ReadAll()
-	if err != nil {
-		return nil, nil, err
-	}
-	// Parse data
-	data := make([]float32, len(rows)*4)
-	target := make([]float32, len(rows))
-	types := make(map[string]int)
-	for i, row := range rows {
-		for j, cell := range row[:4] {
-			data[i*4+j], err = util.ParseFloat[float32](cell)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		if _, exist := types[row[4]]; !exist {
-			types[row[4]] = len(types)
-		}
-		target[i] = float32(types[row[4]])
-	}
-	return NewTensor(data, len(rows), 4), NewTensor(target, len(rows)), nil
-}
-
 func TestIris(t *testing.T) {
-	x, y, err := iris()
-	assert.NoError(t, err)
+	rows, labels, err := datautil.LoadIris()
+	require.NoError(t, err)
+	x := NewTensor(lo.Flatten(rows), len(rows), 4)
+	y := NewTensor(lo.Map(labels, func(label, _ int) float32 { return float32(label) }), len(labels))
 
 	model := NewSequential(
 		NewLinear(4, 100),
@@ -155,12 +123,12 @@ func TestIris(t *testing.T) {
 
 func mnist() (lo.Tuple2[*Tensor, *Tensor], lo.Tuple2[*Tensor, *Tensor], error) {
 	var train, test lo.Tuple2[*Tensor, *Tensor]
-	// Download and unzip dataset
+
 	path, err := datautil.DownloadAndUnzip("mnist")
 	if err != nil {
 		return train, test, err
 	}
-	// Open dataset
+
 	train.A, train.B, err = openMNISTFile(filepath.Join(path, "train.libfm"))
 	if err != nil {
 		return train, test, err
@@ -173,13 +141,12 @@ func mnist() (lo.Tuple2[*Tensor, *Tensor], lo.Tuple2[*Tensor, *Tensor], error) {
 }
 
 func openMNISTFile(path string) (*Tensor, *Tensor, error) {
-	// Open file
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer f.Close()
-	// Read data line by line
+
 	var (
 		images []float32
 		labels []float32
@@ -188,13 +155,13 @@ func openMNISTFile(path string) (*Tensor, *Tensor, error) {
 	for scanner.Scan() {
 		line := scanner.Text()
 		splits := strings.Split(line, " ")
-		// Parse label
+
 		label, err := util.ParseFloat[float32](splits[0])
 		if err != nil {
 			return nil, nil, err
 		}
 		labels = append(labels, label)
-		// Parse image
+
 		image := make([]float32, 784)
 		for _, split := range splits[1:] {
 			kv := strings.Split(split, ":")
@@ -210,7 +177,19 @@ func openMNISTFile(path string) (*Tensor, *Tensor, error) {
 		}
 		images = append(images, image...)
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, nil, err
+	}
 	return NewTensor(images, len(labels), 784), NewTensor(labels, len(labels)), nil
+}
+
+func TestOpenMNISTFileReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "truncated.libfm")
+	require.NoError(t, os.WriteFile(path, []byte("1 0:1\n"+strings.Repeat("2", bufio.MaxScanTokenSize)), 0600))
+	images, labels, err := openMNISTFile(path)
+	require.Error(t, err)
+	assert.Nil(t, images)
+	assert.Nil(t, labels)
 }
 
 func accuracy(prediction, target *Tensor) float32 {
@@ -233,7 +212,7 @@ func TestMNIST(t *testing.T) {
 	}
 
 	train, test, err := mnist()
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	model := NewSequential(
 		NewLinear(784, 1000),
@@ -279,7 +258,7 @@ func TestMNIST(t *testing.T) {
 	assert.Greater(t, float64(testAcc), 0.95)
 }
 
-func spiral() (*Tensor, *Tensor, error) {
+func spiral() (*Tensor, *Tensor) {
 	numData, numClass, inputDim := 100, 3, 2
 	dataSize := numClass * numData
 	x := Zeros(dataSize, inputDim)
@@ -300,12 +279,11 @@ func spiral() (*Tensor, *Tensor, error) {
 	indices := rand.Perm(dataSize)
 	x = x.SliceIndices(indices...)
 	t = t.SliceIndices(indices...)
-	return x, t, nil
+	return x, t
 }
 
 func TestSaveAndLoad(t *testing.T) {
-	x, y, err := spiral()
-	assert.NoError(t, err)
+	x, y := spiral()
 
 	model := NewSequential(
 		NewLinear(2, 10),
@@ -314,7 +292,6 @@ func TestSaveAndLoad(t *testing.T) {
 	)
 	optimizer := NewAdam(model.Parameters(), 0.01)
 
-	var expected float32
 	for range 300 {
 		yPred := model.Forward(x)
 		loss := SoftmaxCrossEntropy(yPred, y)
@@ -323,20 +300,44 @@ func TestSaveAndLoad(t *testing.T) {
 		loss.Backward()
 
 		optimizer.Step()
-		expected = loss.data[0]
 	}
 
 	buffer := bytes.NewBuffer(nil)
-	err = Save(model, buffer)
-	assert.NoError(t, err)
+	require.NoError(t, Save(model, buffer))
 	modelLoaded := NewSequential(
 		NewLinear(2, 10),
 		NewSigmoid(),
 		NewLinear(10, 3),
 	)
-	err = Load(modelLoaded, buffer)
-	assert.NoError(t, err)
-	yPred := modelLoaded.Forward(x)
-	loss := SoftmaxCrossEntropy(yPred, y)
-	assert.InDelta(t, float64(expected), float64(loss.data[0]), 0.01)
+	require.NoError(t, Load(modelLoaded, buffer))
+	expected, actual := model.Parameters(), modelLoaded.Parameters()
+	require.Len(t, actual, len(expected))
+	for i, p := range expected {
+		assert.Equal(t, p.shape, actual[i].shape)
+		assert.Equal(t, p.data, actual[i].data)
+	}
+}
+
+func TestLoadInvalidSliceKey(t *testing.T) {
+	for _, key := range [][]string{nil, {"-1"}, {"1"}, {"bogus"}} {
+		var buffer bytes.Buffer
+		_, err := pbutil.WriteDelimited(&buffer, &protocol.Tensor{Key: key, Data: []float32{1}})
+		require.NoError(t, err)
+		assert.Error(t, Load([]*Tensor{Zeros(1)}, &buffer), "key %v", key)
+	}
+}
+
+func TestLoadInvalidTensorShape(t *testing.T) {
+	for _, pb := range []*protocol.Tensor{
+		{Shape: []int32{2, 2}, Data: []float32{1}},
+		{Shape: []int32{-1, -1}, Data: []float32{1}},
+		{Shape: []int32{1 << 30, 1 << 30, 16}},
+	} {
+		var buffer bytes.Buffer
+		_, err := pbutil.WriteDelimited(&buffer, pb)
+		require.NoError(t, err)
+		dst := NewScalar(5)
+		require.ErrorContains(t, Load(dst, &buffer), "does not match data size")
+		assert.Equal(t, float32(5), dst.data[0])
+	}
 }

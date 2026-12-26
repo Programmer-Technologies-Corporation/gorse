@@ -55,8 +55,9 @@ func TestSlice(t *testing.T) {
 	c := [][]int{integers, {20}, {30}, {40}}
 	err = Copy(&c, a)
 	assert.NoError(t, err)
-	integers[0] = 100
-	assert.Equal(t, 100, c[0][0])
+	assert.Equal(t, a, c)
+	integers[0] = 101
+	assert.Equal(t, 101, c[0][0])
 	// copy to interface
 	var d any
 	err = Copy(&d, a)

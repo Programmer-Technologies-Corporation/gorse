@@ -24,6 +24,11 @@ type projectionRecorder struct {
 	reads      int
 }
 
+func (d *projectionRecorder) GetItem(ctx context.Context, id string) (data.Item, error) {
+	d.reads++
+	return d.Database.GetItem(ctx, id)
+}
+
 func (d *projectionRecorder) BatchGetItems(ctx context.Context, ids []string, opts data.GetOptions) ([]data.Item, error) {
 	d.reads++
 	return d.Database.BatchGetItems(ctx, ids, opts)
@@ -104,17 +109,26 @@ func (suite *ServerTestSuite) TestMySQLTwitchProjectionKeepsPatchedVectorInIndex
 	suite.Require().Len(indexed, 1)
 	suite.Equal([]float32{1, 0}, indexed[0].Values)
 
+	suite.Require().NoError(db.BatchInsertItems(suite.T().Context(), []data.Item{{ItemId: "legacy", Labels: []any{"tag"}}}))
+	apitest.New().Handler(suite.handler).Patch("/api/item/legacy/labels").Header("X-API-Key", apiKey).
+		JSON(map[string]any{"extra": "value"}).Expect(suite.T()).Status(http.StatusBadRequest).End()
+
 	// An atomic label patch also completes its post-commit refresh after the
 	// caller cancels, without restoring an old viewer count.
 	patchCtx, cancelPatch := context.WithCancel(context.Background())
 	defer cancelPatch()
-	suite.DataClient = &projectionRecorder{Database: db, afterWrite: cancelPatch}
+	recorder := &projectionRecorder{Database: db, afterWrite: cancelPatch}
+	suite.DataClient = recorder
 	request := httptest.NewRequest(http.MethodPatch, "/api/item/live/labels", strings.NewReader(`{"embedding":[0,1]}`)).WithContext(patchCtx)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-API-Key", apiKey)
 	response := httptest.NewRecorder()
 	suite.handler.ServeHTTP(response, request)
 	suite.Require().ErrorIs(patchCtx.Err(), context.Canceled)
+	suite.Zero(recorder.reads, "atomic patches must not validate an unlocked snapshot")
+	stored, err = db.GetItem(suite.T().Context(), "live")
+	suite.Require().NoError(err)
+	suite.Equal(float64(1001), stored.Labels.(map[string]any)["viewCount"])
 	suite.Equal(http.StatusOK, response.Code, response.Body.String())
 	indexed, err = suite.VectorClient.GetVectors(suite.T().Context(), vectors.ItemToItemCollection("neighbors"), []string{"live"})
 	suite.Require().NoError(err)
@@ -152,8 +166,19 @@ func (suite *ServerTestSuite) TestMySQLYouTubeCountProjectionKeepsRecommendation
 	suite.Equal(float64(2000), stored.Labels.(map[string]any)["viewCount"])
 	suite.Equal([]string{"near"}, suite.neighborIds("/api/item/source/neighbors"))
 	// A persistent no-op still repairs derived vectors after their loss.
-	suite.NoError(suite.VectorClient.DeleteVectors(suite.T().Context(), vectors.ItemToItemCollection("neighbors"), time.Now().Add(time.Minute)))
+	collection := vectors.ItemToItemCollection("neighbors")
+	suite.Require().NoError(suite.VectorClient.DeleteVectors(suite.T().Context(), collection, time.Now().Add(time.Minute)))
+	count, err := suite.VectorClient.CountVectors(suite.T().Context(), collection)
+	suite.Require().NoError(err)
+	suite.Require().Zero(count)
 	project()
+	restored, err := suite.VectorClient.GetVectors(suite.T().Context(), collection, []string{"source", "near"})
+	suite.Require().NoError(err)
+	suite.Require().Len(restored, 2)
+	suite.Equal("source", restored[0].Id)
+	suite.Equal([]float32{0, 0}, restored[0].Values)
+	suite.Equal("near", restored[1].Id)
+	suite.InDeltaSlice([]float32{.1, 0}, restored[1].Values, .0001)
 	suite.Equal([]string{"near"}, suite.neighborIds("/api/item/source/neighbors"))
 	apitest.New().Handler(suite.handler).Patch("/api/item/source/labels").Header("X-API-Key", apiKey).
 		JSON(map[string]any{"embedding": []float64{1, 0}}).Expect(suite.T()).Status(http.StatusOK).End()

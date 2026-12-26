@@ -57,6 +57,72 @@ func (p *ProxyServer) Ping(_ context.Context, _ *protocol.PingRequest) (*protoco
 	return &protocol.PingResponse{}, p.database.Ping()
 }
 
+func convertBatch[From, To any](input []From, convert func(From) (To, error)) ([]To, error) {
+	result := make([]To, len(input))
+	for i, v := range input {
+		converted, err := convert(v)
+		if err != nil {
+			return nil, err
+		}
+		result[i] = converted
+	}
+	return result, nil
+}
+
+func itemToPB(item Item) (*protocol.Item, error) {
+	labels, err := json.Marshal(item.Labels)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.Item{
+		ItemId:     item.ItemId,
+		IsHidden:   item.IsHidden,
+		Categories: item.Categories,
+		Timestamp:  timestamppb.New(item.Timestamp),
+		Labels:     labels,
+		Comment:    item.Comment,
+	}, nil
+}
+
+func itemFromPB(item *protocol.Item) (Item, error) {
+	var labels any
+	if err := json.Unmarshal(item.Labels, &labels); err != nil {
+		return Item{}, err
+	}
+	return Item{
+		ItemId:     item.ItemId,
+		IsHidden:   item.IsHidden,
+		Categories: item.Categories,
+		Timestamp:  item.Timestamp.AsTime(),
+		Labels:     labels,
+		Comment:    item.Comment,
+	}, nil
+}
+
+func userToPB(user User) (*protocol.User, error) {
+	labels, err := json.Marshal(user.Labels)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.User{
+		UserId:  user.UserId,
+		Labels:  labels,
+		Comment: user.Comment,
+	}, nil
+}
+
+func userFromPB(user *protocol.User) (User, error) {
+	var labels any
+	if err := json.Unmarshal(user.Labels, &labels); err != nil {
+		return User{}, err
+	}
+	return User{
+		UserId:  user.UserId,
+		Labels:  labels,
+		Comment: user.Comment,
+	}, nil
+}
+
 func feedbackToPB(feedback []Feedback) ([]*protocol.Feedback, error) {
 	pbFeedback := make([]*protocol.Feedback, len(feedback))
 	for i, f := range feedback {
@@ -109,23 +175,11 @@ func (p *ProxyServer) Reconcile(_ context.Context, in *protocol.ReconcileRequest
 }
 
 func (p *ProxyServer) BatchInsertItems(ctx context.Context, in *protocol.BatchInsertItemsRequest) (*protocol.BatchInsertItemsResponse, error) {
-	items := make([]Item, len(in.Items))
-	for i, item := range in.Items {
-		var labels any
-		err := json.Unmarshal(item.Labels, &labels)
-		if err != nil {
-			return nil, err
-		}
-		items[i] = Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  item.Timestamp.AsTime(),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
+	items, err := convertBatch(in.Items, itemFromPB)
+	if err != nil {
+		return nil, err
 	}
-	err := p.database.BatchInsertItems(ctx, items)
+	err = p.database.BatchInsertItems(ctx, items)
 	return &protocol.BatchInsertItemsResponse{}, err
 }
 
@@ -144,20 +198,9 @@ func (p *ProxyServer) BatchGetItems(ctx context.Context, in *protocol.BatchGetIt
 	if err != nil {
 		return nil, err
 	}
-	pbItems := make([]*protocol.Item, len(items))
-	for i, item := range items {
-		labels, err := json.Marshal(item.Labels)
-		if err != nil {
-			return nil, err
-		}
-		pbItems[i] = &protocol.Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  timestamppb.New(item.Timestamp),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
+	pbItems, err := convertBatch(items, itemToPB)
+	if err != nil {
+		return nil, err
 	}
 	return &protocol.BatchGetItemsResponse{Items: pbItems}, nil
 }
@@ -175,20 +218,11 @@ func (p *ProxyServer) GetItem(ctx context.Context, in *protocol.GetItemRequest) 
 		}
 		return nil, err
 	}
-	labels, err := json.Marshal(item.Labels)
+	pbItem, err := itemToPB(item)
 	if err != nil {
 		return nil, err
 	}
-	return &protocol.GetItemResponse{
-		Item: &protocol.Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  timestamppb.New(item.Timestamp),
-			Labels:     labels,
-			Comment:    item.Comment,
-		},
-	}, nil
+	return &protocol.GetItemResponse{Item: pbItem}, nil
 }
 
 func (p *ProxyServer) SearchItems(ctx context.Context, in *protocol.SearchItemsRequest) (*protocol.SearchItemsResponse, error) {
@@ -198,21 +232,11 @@ func (p *ProxyServer) SearchItems(ctx context.Context, in *protocol.SearchItemsR
 	}
 	pbItems := make([]*protocol.ScoredItem, len(items))
 	for i, item := range items {
-		labels, err := json.Marshal(item.Labels)
+		pbItem, err := itemToPB(item.Item)
 		if err != nil {
 			return nil, err
 		}
-		pbItems[i] = &protocol.ScoredItem{
-			Item: &protocol.Item{
-				ItemId:     item.ItemId,
-				IsHidden:   item.IsHidden,
-				Categories: item.Categories,
-				Timestamp:  timestamppb.New(item.Timestamp),
-				Labels:     labels,
-				Comment:    item.Comment,
-			},
-			Score: item.Score,
-		}
+		pbItems[i] = &protocol.ScoredItem{Item: pbItem, Score: item.Score}
 	}
 	return &protocol.SearchItemsResponse{Items: pbItems}, nil
 }
@@ -274,20 +298,9 @@ func (p *ProxyServer) GetItems(ctx context.Context, in *protocol.GetItemsRequest
 	if err != nil {
 		return nil, err
 	}
-	pbItems := make([]*protocol.Item, len(items))
-	for i, item := range items {
-		labels, err := json.Marshal(item.Labels)
-		if err != nil {
-			return nil, err
-		}
-		pbItems[i] = &protocol.Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  timestamppb.New(item.Timestamp),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
+	pbItems, err := convertBatch(items, itemToPB)
+	if err != nil {
+		return nil, err
 	}
 	return &protocol.GetItemsResponse{Cursor: cursor, Items: pbItems}, nil
 }
@@ -309,20 +322,11 @@ func (p *ProxyServer) GetItemFeedback(ctx context.Context, in *protocol.GetItemF
 }
 
 func (p *ProxyServer) BatchInsertUsers(ctx context.Context, in *protocol.BatchInsertUsersRequest) (*protocol.BatchInsertUsersResponse, error) {
-	users := make([]User, len(in.Users))
-	for i, user := range in.Users {
-		var labels any
-		err := json.Unmarshal(user.Labels, &labels)
-		if err != nil {
-			return nil, err
-		}
-		users[i] = User{
-			UserId:  user.UserId,
-			Labels:  labels,
-			Comment: user.Comment,
-		}
+	users, err := convertBatch(in.Users, userFromPB)
+	if err != nil {
+		return nil, err
 	}
-	err := p.database.BatchInsertUsers(ctx, users)
+	err = p.database.BatchInsertUsers(ctx, users)
 	return &protocol.BatchInsertUsersResponse{}, err
 }
 
@@ -339,17 +343,11 @@ func (p *ProxyServer) GetUser(ctx context.Context, in *protocol.GetUserRequest) 
 		}
 		return nil, err
 	}
-	labels, err := json.Marshal(user.Labels)
+	pbUser, err := userToPB(user)
 	if err != nil {
 		return nil, err
 	}
-	return &protocol.GetUserResponse{
-		User: &protocol.User{
-			UserId:  user.UserId,
-			Labels:  labels,
-			Comment: user.Comment,
-		},
-	}, nil
+	return &protocol.GetUserResponse{User: pbUser}, nil
 }
 
 func (p *ProxyServer) ModifyUser(ctx context.Context, in *protocol.ModifyUserRequest) (*protocol.ModifyUserResponse, error) {
@@ -372,17 +370,9 @@ func (p *ProxyServer) GetUsers(ctx context.Context, in *protocol.GetUsersRequest
 	if err != nil {
 		return nil, err
 	}
-	pbUsers := make([]*protocol.User, len(users))
-	for i, user := range users {
-		labels, err := json.Marshal(user.Labels)
-		if err != nil {
-			return nil, err
-		}
-		pbUsers[i] = &protocol.User{
-			UserId:  user.UserId,
-			Labels:  labels,
-			Comment: user.Comment,
-		}
+	pbUsers, err := convertBatch(users, userToPB)
+	if err != nil {
+		return nil, err
 	}
 	return &protocol.GetUsersResponse{Cursor: cursor, Users: pbUsers}, nil
 }
@@ -463,19 +453,11 @@ func (p *ProxyServer) GetFeedback(ctx context.Context, in *protocol.GetFeedbackR
 func (p *ProxyServer) GetUserStream(in *protocol.GetUserStreamRequest, stream grpc.ServerStreamingServer[protocol.GetUserStreamResponse]) error {
 	usersChan, errChan := p.database.GetUserStream(stream.Context(), int(in.BatchSize))
 	for users := range usersChan {
-		pbUsers := make([]*protocol.User, len(users))
-		for i, user := range users {
-			labels, err := json.Marshal(user.Labels)
-			if err != nil {
-				return err
-			}
-			pbUsers[i] = &protocol.User{
-				UserId:  user.UserId,
-				Labels:  labels,
-				Comment: user.Comment,
-			}
+		pbUsers, err := convertBatch(users, userToPB)
+		if err != nil {
+			return err
 		}
-		err := stream.Send(&protocol.GetUserStreamResponse{Users: pbUsers})
+		err = stream.Send(&protocol.GetUserStreamResponse{Users: pbUsers})
 		if err != nil {
 			return err
 		}
@@ -490,22 +472,11 @@ func (p *ProxyServer) GetItemStream(in *protocol.GetItemStreamRequest, stream gr
 	}
 	itemsChan, errChan := p.database.GetItemStream(stream.Context(), int(in.BatchSize), timeLimit)
 	for items := range itemsChan {
-		pbItems := make([]*protocol.Item, len(items))
-		for i, item := range items {
-			labels, err := json.Marshal(item.Labels)
-			if err != nil {
-				return err
-			}
-			pbItems[i] = &protocol.Item{
-				ItemId:     item.ItemId,
-				IsHidden:   item.IsHidden,
-				Categories: item.Categories,
-				Timestamp:  timestamppb.New(item.Timestamp),
-				Labels:     labels,
-				Comment:    item.Comment,
-			}
+		pbItems, err := convertBatch(items, itemToPB)
+		if err != nil {
+			return err
 		}
-		err := stream.Send(&protocol.GetItemStreamResponse{Items: pbItems})
+		err = stream.Send(&protocol.GetItemStreamResponse{Items: pbItems})
 		if err != nil {
 			return err
 		}
@@ -582,20 +553,9 @@ func (p *ProxyServer) GetLatestItems(ctx context.Context, in *protocol.GetLatest
 	if err != nil {
 		return nil, err
 	}
-	pbItems := make([]*protocol.Item, len(items))
-	for i, item := range items {
-		labels, err := json.Marshal(item.Labels)
-		if err != nil {
-			return nil, err
-		}
-		pbItems[i] = &protocol.Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  timestamppb.New(item.Timestamp),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
+	pbItems, err := convertBatch(items, itemToPB)
+	if err != nil {
+		return nil, err
 	}
 	return &protocol.GetLatestItemsResponse{Items: pbItems}, nil
 }
@@ -637,22 +597,11 @@ func (p ProxyClient) Purge() error {
 }
 
 func (p ProxyClient) BatchInsertItems(ctx context.Context, items []Item) error {
-	pbItems := make([]*protocol.Item, len(items))
-	for i, item := range items {
-		labels, err := json.Marshal(item.Labels)
-		if err != nil {
-			return err
-		}
-		pbItems[i] = &protocol.Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  timestamppb.New(item.Timestamp),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
+	pbItems, err := convertBatch(items, itemToPB)
+	if err != nil {
+		return err
 	}
-	_, err := p.DataStoreClient.BatchInsertItems(ctx, &protocol.BatchInsertItemsRequest{Items: pbItems})
+	_, err = p.DataStoreClient.BatchInsertItems(ctx, &protocol.BatchInsertItemsRequest{Items: pbItems})
 	return err
 }
 
@@ -673,23 +622,7 @@ func (p ProxyClient) BatchGetItems(ctx context.Context, itemIds []string, opts G
 	if err != nil {
 		return nil, err
 	}
-	items := make([]Item, len(resp.Items))
-	for i, item := range resp.Items {
-		var labels any
-		err = json.Unmarshal(item.Labels, &labels)
-		if err != nil {
-			return nil, err
-		}
-		items[i] = Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  item.Timestamp.AsTime(),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
-	}
-	return items, nil
+	return convertBatch(resp.Items, itemFromPB)
 }
 
 func (p ProxyClient) DeleteItem(ctx context.Context, itemId string) error {
@@ -705,18 +638,7 @@ func (p ProxyClient) GetItem(ctx context.Context, itemId string) (Item, error) {
 	if resp.Item == nil {
 		return Item{}, fmt.Errorf("item %s %w", itemId, storage.ErrNotFound)
 	}
-	var labels any
-	if err = json.Unmarshal(resp.Item.Labels, &labels); err != nil {
-		return Item{}, err
-	}
-	return Item{
-		ItemId:     resp.Item.ItemId,
-		IsHidden:   resp.Item.IsHidden,
-		Categories: resp.Item.Categories,
-		Timestamp:  resp.Item.Timestamp.AsTime(),
-		Labels:     labels,
-		Comment:    resp.Item.Comment,
-	}, nil
+	return itemFromPB(resp.Item)
 }
 
 func (p ProxyClient) SearchItems(ctx context.Context, query string, n int) ([]ScoredItem, error) {
@@ -726,21 +648,11 @@ func (p ProxyClient) SearchItems(ctx context.Context, query string, n int) ([]Sc
 	}
 	items := make([]ScoredItem, len(resp.Items))
 	for i, item := range resp.Items {
-		var labels any
-		if err = json.Unmarshal(item.Item.Labels, &labels); err != nil {
+		decoded, err := itemFromPB(item.Item)
+		if err != nil {
 			return nil, err
 		}
-		items[i] = ScoredItem{
-			Item: Item{
-				ItemId:     item.Item.ItemId,
-				IsHidden:   item.Item.IsHidden,
-				Categories: item.Item.Categories,
-				Timestamp:  item.Item.Timestamp.AsTime(),
-				Labels:     labels,
-				Comment:    item.Item.Comment,
-			},
-			Score: item.Score,
-		}
+		items[i] = ScoredItem{Item: decoded, Score: item.Score}
 	}
 	return items, nil
 }
@@ -754,22 +666,7 @@ func (p ProxyClient) GetLatestItems(ctx context.Context, n int, categories []str
 	if err != nil {
 		return nil, err
 	}
-	items := make([]Item, len(resp.Items))
-	for i, item := range resp.Items {
-		var labels any
-		if err = json.Unmarshal(item.Labels, &labels); err != nil {
-			return nil, err
-		}
-		items[i] = Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  item.Timestamp.AsTime(),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
-	}
-	return items, nil
+	return convertBatch(resp.Items, itemFromPB)
 }
 
 func (p ProxyClient) ModifyItem(ctx context.Context, itemId string, patch ItemPatch) error {
@@ -808,21 +705,9 @@ func (p ProxyClient) GetItems(ctx context.Context, cursor string, n int, beginTi
 	if err != nil {
 		return "", nil, err
 	}
-	items := make([]Item, len(resp.Items))
-	for i, item := range resp.Items {
-		var labels any
-		err = json.Unmarshal(item.Labels, &labels)
-		if err != nil {
-			return "", nil, err
-		}
-		items[i] = Item{
-			ItemId:     item.ItemId,
-			IsHidden:   item.IsHidden,
-			Categories: item.Categories,
-			Timestamp:  item.Timestamp.AsTime(),
-			Labels:     labels,
-			Comment:    item.Comment,
-		}
+	items, err := convertBatch(resp.Items, itemFromPB)
+	if err != nil {
+		return "", nil, err
 	}
 	return resp.Cursor, items, nil
 }
@@ -839,27 +724,15 @@ func (p ProxyClient) GetItemFeedback(ctx context.Context, itemId string, feedbac
 	if err != nil {
 		return nil, err
 	}
-	feedback, err := feedbackFromPB(resp.Feedback)
-	if err != nil {
-		return nil, err
-	}
-	return feedback, nil
+	return feedbackFromPB(resp.Feedback)
 }
 
 func (p ProxyClient) BatchInsertUsers(ctx context.Context, users []User) error {
-	pbUsers := make([]*protocol.User, len(users))
-	for i, user := range users {
-		labels, err := json.Marshal(user.Labels)
-		if err != nil {
-			return err
-		}
-		pbUsers[i] = &protocol.User{
-			UserId:  user.UserId,
-			Labels:  labels,
-			Comment: user.Comment,
-		}
+	pbUsers, err := convertBatch(users, userToPB)
+	if err != nil {
+		return err
 	}
-	_, err := p.DataStoreClient.BatchInsertUsers(ctx, &protocol.BatchInsertUsersRequest{Users: pbUsers})
+	_, err = p.DataStoreClient.BatchInsertUsers(ctx, &protocol.BatchInsertUsersRequest{Users: pbUsers})
 	return err
 }
 
@@ -876,15 +749,7 @@ func (p ProxyClient) GetUser(ctx context.Context, userId string) (User, error) {
 	if resp.User == nil {
 		return User{}, fmt.Errorf("user %s %w", userId, storage.ErrNotFound)
 	}
-	var labels any
-	if err = json.Unmarshal(resp.User.Labels, &labels); err != nil {
-		return User{}, err
-	}
-	return User{
-		UserId:  resp.User.UserId,
-		Labels:  labels,
-		Comment: resp.User.Comment,
-	}, nil
+	return userFromPB(resp.User)
 }
 
 func (p ProxyClient) ModifyUser(ctx context.Context, userId string, patch UserPatch) error {
@@ -911,18 +776,9 @@ func (p ProxyClient) GetUsers(ctx context.Context, cursor string, n int) (string
 	if err != nil {
 		return "", nil, err
 	}
-	users := make([]User, len(resp.Users))
-	for i, user := range resp.Users {
-		var labels any
-		err = json.Unmarshal(user.Labels, &labels)
-		if err != nil {
-			return "", nil, err
-		}
-		users[i] = User{
-			UserId:  user.UserId,
-			Labels:  labels,
-			Comment: user.Comment,
-		}
+	users, err := convertBatch(resp.Users, userFromPB)
+	if err != nil {
+		return "", nil, err
 	}
 	return resp.Cursor, users, nil
 }
@@ -943,11 +799,7 @@ func (p ProxyClient) GetUserFeedback(ctx context.Context, userId string, endTime
 	if err != nil {
 		return nil, err
 	}
-	feedback, err := feedbackFromPB(resp.Feedback)
-	if err != nil {
-		return nil, err
-	}
-	return feedback, nil
+	return feedbackFromPB(resp.Feedback)
 }
 
 func (p ProxyClient) GetUserItemFeedback(ctx context.Context, userId, itemId string, feedbackTypes ...string) ([]Feedback, error) {
@@ -963,11 +815,7 @@ func (p ProxyClient) GetUserItemFeedback(ctx context.Context, userId, itemId str
 	if err != nil {
 		return nil, err
 	}
-	feedback, err := feedbackFromPB(resp.Feedback)
-	if err != nil {
-		return nil, err
-	}
-	return feedback, nil
+	return feedbackFromPB(resp.Feedback)
 }
 
 func (p ProxyClient) DeleteUserItemFeedback(ctx context.Context, userId, itemId string, feedbackTypes ...string) (int, error) {
@@ -1045,18 +893,10 @@ func (p ProxyClient) GetUserStream(ctx context.Context, batchSize int) (chan []U
 				errChan <- err
 				return
 			}
-			users := make([]User, len(resp.Users))
-			for i, user := range resp.Users {
-				var labels any
-				if err = json.Unmarshal(user.Labels, &labels); err != nil {
-					errChan <- err
-					return
-				}
-				users[i] = User{
-					UserId:  user.UserId,
-					Labels:  labels,
-					Comment: user.Comment,
-				}
+			users, err := convertBatch(resp.Users, userFromPB)
+			if err != nil {
+				errChan <- err
+				return
 			}
 			if err := sendBatch(ctx, usersChan, users); err != nil {
 				errChan <- err
@@ -1073,7 +913,11 @@ func (p ProxyClient) GetItemStream(ctx context.Context, batchSize int, timeLimit
 	go func() {
 		defer close(itemsChan)
 		defer close(errChan)
-		stream, err := p.DataStoreClient.GetItemStream(ctx, &protocol.GetItemStreamRequest{BatchSize: int32(batchSize)})
+		request := &protocol.GetItemStreamRequest{BatchSize: int32(batchSize)}
+		if timeLimit != nil {
+			request.TimeLimit = timestamppb.New(*timeLimit)
+		}
+		stream, err := p.DataStoreClient.GetItemStream(ctx, request)
 		if err != nil {
 			errChan <- err
 			return
@@ -1087,21 +931,10 @@ func (p ProxyClient) GetItemStream(ctx context.Context, batchSize int, timeLimit
 				errChan <- err
 				return
 			}
-			items := make([]Item, len(resp.Items))
-			for i, item := range resp.Items {
-				var labels any
-				if err = json.Unmarshal(item.Labels, &labels); err != nil {
-					errChan <- err
-					return
-				}
-				items[i] = Item{
-					ItemId:     item.ItemId,
-					IsHidden:   item.IsHidden,
-					Categories: item.Categories,
-					Timestamp:  item.Timestamp.AsTime(),
-					Labels:     labels,
-					Comment:    item.Comment,
-				}
+			items, err := convertBatch(resp.Items, itemFromPB)
+			if err != nil {
+				errChan <- err
+				return
 			}
 			if err := sendBatch(ctx, itemsChan, items); err != nil {
 				errChan <- err

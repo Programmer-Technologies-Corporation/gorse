@@ -176,7 +176,7 @@ func (f *hnswFrozen) writeFileWithLimits(path string, compressed bool, decodedLi
 	// Larger valid collections retain the original writer's capacity. Never
 	// install a compressed checkpoint that this reader would reject.
 	decodedBytes, allocationBytes := f.snapshotSizes()
-	compressed = compressed && decodedBytes <= decodedLimit && allocationBytes <= min(allocationLimit, 4*decodedBytes)
+	compressed = decodedBytes <= decodedLimit && allocationBytes <= min(allocationLimit, 4*decodedBytes)
 	size, err := f.writeFileEncoded(path, compressed, decodedLimit)
 	if errors.Is(err, errHNSWCompressedSizeLimit) {
 		return f.writeFileEncoded(path, false, decodedLimit)
@@ -362,7 +362,7 @@ func (f *hnswFrozen) encode(w *snapshotWriter) {
 		w.f32s(f.vec32)
 	}
 	w.f32s(f.norms)
-	w.bytes(f.levels)
+	w.write(f.levels)
 	w.u16s(f.count0)
 	w.i32s(f.links0)
 	upper := 0
@@ -759,8 +759,6 @@ func (w *snapshotWriter) str(s string) {
 	}
 }
 
-func (w *snapshotWriter) bytes(p []byte) { w.write(p) }
-
 func (w *snapshotWriter) bools(values []bool) {
 	for _, value := range values {
 		b := byte(0)
@@ -929,12 +927,7 @@ func (r *snapshotReader) bools(n int) []bool {
 }
 
 // words reads n little-endian words of the given width in chunks.
-func (r *snapshotReader) words(n, width int, store func(i int, word []byte)) bool {
-	// The typed caller already charged the allocated array. This repeated
-	// bounds check protects slab decoding without charging that memory twice.
-	if !r.checkSize(n, width) {
-		return false
-	}
+func (r *snapshotReader) words(n, width int, store func(i int, word []byte)) {
 	for i := 0; i < n && r.err == nil; {
 		m := min(n-i, len(r.chunk)/width)
 		r.read(r.chunk[:m*width])
@@ -946,7 +939,6 @@ func (r *snapshotReader) words(n, width int, store func(i int, word []byte)) boo
 		}
 		i += m
 	}
-	return r.err == nil
 }
 
 func (r *snapshotReader) u16s(n int) []uint16 {

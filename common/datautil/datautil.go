@@ -17,13 +17,13 @@ package datautil
 import (
 	"archive/zip"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
-	"strings"
 
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/common/util"
@@ -45,23 +45,21 @@ func init() {
 }
 
 func LoadIris() ([][]float32, []int, error) {
-	// Download dataset
 	path, err := DownloadAndUnzip("iris")
 	if err != nil {
 		return nil, nil, err
 	}
 	dataFile := filepath.Join(path, "iris.data")
-	// Load data
 	f, err := os.Open(dataFile)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer f.Close()
 	reader := csv.NewReader(f)
 	rows, err := reader.ReadAll()
 	if err != nil {
 		return nil, nil, err
 	}
-	// Parse data
 	data := make([][]float32, len(rows))
 	target := make([]int, len(rows))
 	types := make(map[string]int)
@@ -84,102 +82,77 @@ func LoadIris() ([][]float32, []int, error) {
 func DownloadAndUnzip(name string) (string, error) {
 	url := fmt.Sprintf("https://cdn.gorse.io/datasets/%s.zip", name)
 	path := filepath.Join(datasetDir, name)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		zipFileName, _ := downloadFromUrl(url, tempDir)
-		if _, err := unzip(zipFileName, datasetDir); err != nil {
-			return "", err
-		}
+	if err := EnsureDataset(url, tempDir, datasetDir, path); err != nil {
+		return "", err
 	}
 	return path, nil
 }
 
-// downloadFromUrl downloads file from URL.
-func downloadFromUrl(src, dst string) (string, error) {
-	log.Logger().Info("Download dataset", zap.String("source", src), zap.String("destination", dst))
-	// Extract file name
-	tokens := strings.Split(src, "/")
-	fileName := filepath.Join(dst, tokens[len(tokens)-1])
-	// Create file
-	if err := os.MkdirAll(filepath.Dir(fileName), os.ModePerm); err != nil {
-		return fileName, err
+// EnsureDataset extracts the dataset archive if its expected path is missing.
+func EnsureDataset(url, tempDir, datasetDir, expectedPath string) error {
+	if _, err := os.Stat(expectedPath); !os.IsNotExist(err) {
+		return err
 	}
-	output, err := os.Create(fileName)
+	log.Logger().Info("Download dataset", zap.String("source", url))
+	response, err := http.Get(url)
 	if err != nil {
-		log.Logger().Error("failed to create file", zap.Error(err), zap.String("filename", fileName))
-		return fileName, err
-	}
-	defer output.Close()
-	// Download file
-	response, err := http.Get(src)
-	if err != nil {
-		log.Logger().Error("failed to download", zap.Error(err), zap.String("source", src))
-		return fileName, err
+		return err
 	}
 	defer response.Body.Close()
-	// Save file
-	_, err = io.Copy(output, response.Body)
-	if err != nil {
-		log.Logger().Error("failed to download", zap.Error(err), zap.String("source", src))
-		return fileName, err
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("download %s: %s", url, response.Status)
 	}
-	return fileName, nil
+	if err := os.MkdirAll(tempDir, os.ModePerm); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(tempDir, "dataset-*.zip")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	size, err := io.Copy(tmp, response.Body)
+	if err != nil {
+		return err
+	}
+	archive, err := zip.NewReader(tmp, size)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(datasetDir, os.ModePerm); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(datasetDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, f := range archive.File {
+		if err := extract(root, f); err != nil {
+			return err
+		}
+	}
+	_, err = os.Stat(expectedPath)
+	return err
 }
 
-// unzip zip file.
-func unzip(src, dst string) ([]string, error) {
-	var fileNames []string
-	// Open zip file
-	r, err := zip.OpenReader(src)
+func extract(root *os.Root, f *zip.File) error {
+	path := filepath.FromSlash(f.Name)
+	if f.FileInfo().IsDir() {
+		return root.MkdirAll(path, os.ModePerm)
+	}
+	if err := root.MkdirAll(filepath.Dir(path), os.ModePerm); err != nil {
+		return err
+	}
+	src, err := f.Open()
 	if err != nil {
-		return fileNames, err
+		return err
 	}
-	defer r.Close()
-	// Extract files
-	for _, f := range r.File {
-		// Open file
-		rc, err := f.Open()
-		if err != nil {
-			return fileNames, err
-		}
-		// Store filename/path for returning and using later on
-		filePath := filepath.Join(dst, f.Name)
-		// Check for ZipSlip. More Info: http://bit.ly/2MsjAWE
-		if !strings.HasPrefix(filePath, filepath.Clean(dst)+string(os.PathSeparator)) {
-			return fileNames, fmt.Errorf("%s: illegal file path", filePath)
-		}
-		// Add filename
-		fileNames = append(fileNames, filePath)
-		if f.FileInfo().IsDir() {
-			// Create folder
-			if err = os.MkdirAll(filePath, os.ModePerm); err != nil {
-				return fileNames, err
-			}
-		} else {
-			// Create all folders
-			if err = os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
-				return fileNames, err
-			}
-			// Create file
-			outFile, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
-			if err != nil {
-				return fileNames, err
-			}
-			// Save file
-			_, err = io.Copy(outFile, rc)
-			if err != nil {
-				return nil, err
-			}
-			// Close the file without defer to close before next iteration of loop
-			err = outFile.Close()
-			if err != nil {
-				return nil, err
-			}
-		}
-		// Close file
-		err = rc.Close()
-		if err != nil {
-			return nil, err
-		}
+	defer src.Close()
+	dst, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+	if err != nil {
+		return err
 	}
-	return fileNames, nil
+	_, err = io.Copy(dst, src)
+	return errors.Join(err, dst.Close())
 }

@@ -135,10 +135,7 @@ func newEmbeddingItemToItem(cfg config.ItemToItemConfig, timestamp time.Time, op
 }
 
 func (e *embeddingItemToItem) Add(item *data.Item, _ []int32) error {
-	embedding, ok := ExtractItemEmbedding(item, e.columnFunc)
-	if !ok || len(embedding) == 0 {
-		return nil
-	}
+	embedding, _ := ExtractItemEmbedding(item, e.columnFunc)
 	return e.VectorWriter.Add(vectors.Vector{
 		Id:         item.ItemId,
 		HValues:    embedding,

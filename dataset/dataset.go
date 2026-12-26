@@ -152,6 +152,14 @@ func (d *Dataset) GetCategories() map[string]int {
 	return d.categories
 }
 
+func inverseFrequencies(dict *FreqDict, population int) []float32 {
+	idf := make([]float32, dict.Count())
+	for i := range dict.Count() {
+		idf[i] = math32.Log(1 + float32(population)/float32(dict.Freq(i)))
+	}
+	return idf
+}
+
 // GetUserIDF returns the IDF of users.
 //
 //	IDF(u) = log(1 + I/freq(u))
@@ -159,11 +167,7 @@ func (d *Dataset) GetCategories() map[string]int {
 // I is the number of items.
 // freq(u) is the frequency of user u in all feedback.
 func (d *Dataset) GetUserIDF() []float32 {
-	idf := make([]float32, d.userDict.Count())
-	for i := int32(0); i < d.userDict.Count(); i++ {
-		idf[i] = math32.Log(1 + float32(len(d.items))/float32(d.userDict.Freq(i)))
-	}
-	return idf
+	return inverseFrequencies(d.userDict, len(d.items))
 }
 
 // GetItemIDF returns the IDF of items.
@@ -173,27 +177,15 @@ func (d *Dataset) GetUserIDF() []float32 {
 // U is the number of users.
 // freq(i) is the frequency of item i in all feedback.
 func (d *Dataset) GetItemIDF() []float32 {
-	idf := make([]float32, d.itemDict.Count())
-	for i := int32(0); i < d.itemDict.Count(); i++ {
-		idf[i] = math32.Log(1 + float32(len(d.users))/float32(d.itemDict.Freq(i)))
-	}
-	return idf
+	return inverseFrequencies(d.itemDict, len(d.users))
 }
 
 func (d *Dataset) GetUserColumnValuesIDF() []float32 {
-	idf := make([]float32, d.userLabels.values.Count())
-	for i := int32(0); i < d.userLabels.values.Count(); i++ {
-		idf[i] = math32.Log(1 + float32(len(d.users))/float32(d.userLabels.values.Freq(i)))
-	}
-	return idf
+	return inverseFrequencies(d.userLabels.values, len(d.users))
 }
 
 func (d *Dataset) GetItemColumnValuesIDF() []float32 {
-	idf := make([]float32, d.itemLabels.values.Count())
-	for i := int32(0); i < d.itemLabels.values.Count(); i++ {
-		idf[i] = math32.Log(1 + float32(len(d.items))/float32(d.itemLabels.values.Freq(i)))
-	}
-	return idf
+	return inverseFrequencies(d.itemLabels.values, len(d.items))
 }
 
 func (d *Dataset) AddUser(user data.User) {
@@ -262,65 +254,56 @@ func (d *Dataset) SampleUserNegatives(excludeSet CFSplit, numCandidates int) [][
 	return d.negatives
 }
 
-// SplitCF splits dataset by user-leave-one-out method. The argument `numTestUsers` determines the number of users in the test
-// set. If numTestUsers is equal or greater than the number of total users or numTestUsers <= 0, all users are presented
-// in the test set.
+func (d *Dataset) emptySplit() *Dataset {
+	return &Dataset{
+		users: d.users, items: d.items,
+		userDict: d.userDict, itemDict: d.itemDict,
+		userFeedback: make([][]int32, d.CountUsers()),
+		itemFeedback: make([][]int32, d.CountItems()),
+		timestamps:   make([][]time.Time, d.CountUsers()),
+	}
+}
+
+// Splits share dictionaries with the source, so copying a row must not increment dictionary frequencies.
+func (d *Dataset) appendSplitFeedback(user, item int32, timestamp time.Time) {
+	d.userFeedback[user] = append(d.userFeedback[user], item)
+	d.itemFeedback[item] = append(d.itemFeedback[item], user)
+	d.timestamps[user] = append(d.timestamps[user], timestamp)
+	d.numFeedback.Add(1)
+}
+
+// SplitCF holds out one random interaction per selected user. A nonpositive
+// sample size or one at least as large as the population selects everyone.
 func (d *Dataset) SplitCF(numTestUsers int, seed int64) (CFSplit, CFSplit) {
-	trainSet, testSet := new(Dataset), new(Dataset)
-	trainSet.users, testSet.users = d.users, d.users
-	trainSet.items, testSet.items = d.items, d.items
-	trainSet.userFeedback, testSet.userFeedback = make([][]int32, d.CountUsers()), make([][]int32, d.CountUsers())
-	trainSet.itemFeedback, testSet.itemFeedback = make([][]int32, d.CountItems()), make([][]int32, d.CountItems())
-	trainSet.timestamps, testSet.timestamps = make([][]time.Time, d.CountUsers()), make([][]time.Time, d.CountUsers())
-	trainSet.userDict, testSet.userDict = d.userDict, d.userDict
-	trainSet.itemDict, testSet.itemDict = d.itemDict, d.itemDict
+	trainSet, testSet := d.emptySplit(), d.emptySplit()
 	rng := util.NewRandomGenerator(seed)
-	if numTestUsers >= d.CountUsers() || numTestUsers <= 0 {
-		for userIndex := range int32(d.CountUsers()) {
-			if len(d.userFeedback[userIndex]) > 0 {
-				k := rng.IntN(len(d.userFeedback[userIndex]))
-				testSet.userFeedback[userIndex] = append(testSet.userFeedback[userIndex], d.userFeedback[userIndex][k])
-				testSet.itemFeedback[d.userFeedback[userIndex][k]] = append(testSet.itemFeedback[d.userFeedback[userIndex][k]], userIndex)
-				testSet.timestamps[userIndex] = append(testSet.timestamps[userIndex], d.timestamps[userIndex][k])
-				testSet.numFeedback.Add(1)
-				for i, itemIndex := range d.userFeedback[userIndex] {
-					if i != k {
-						trainSet.userFeedback[userIndex] = append(trainSet.userFeedback[userIndex], itemIndex)
-						trainSet.itemFeedback[itemIndex] = append(trainSet.itemFeedback[itemIndex], userIndex)
-						trainSet.timestamps[userIndex] = append(trainSet.timestamps[userIndex], d.timestamps[userIndex][i])
-						trainSet.numFeedback.Add(1)
-					}
-				}
+	splitUser := func(user int32, holdOut bool) {
+		items := d.userFeedback[user]
+		held := -1
+		if holdOut && len(items) > 0 {
+			held = rng.IntN(len(items))
+		}
+		for i, item := range items {
+			dst := trainSet
+			if i == held {
+				dst = testSet
 			}
+			dst.appendSplitFeedback(user, item, d.timestamps[user][i])
+		}
+	}
+	if numTestUsers >= d.CountUsers() || numTestUsers <= 0 {
+		for user := range int32(d.CountUsers()) {
+			splitUser(user, true)
 		}
 	} else {
 		testUsers := rng.SampleInt32(0, int32(d.CountUsers()), numTestUsers)
-		for _, userIndex := range testUsers {
-			if len(d.userFeedback[userIndex]) > 0 {
-				k := rng.IntN(len(d.userFeedback[userIndex]))
-				testSet.userFeedback[userIndex] = append(testSet.userFeedback[userIndex], d.userFeedback[userIndex][k])
-				testSet.itemFeedback[d.userFeedback[userIndex][k]] = append(testSet.itemFeedback[d.userFeedback[userIndex][k]], userIndex)
-				testSet.timestamps[userIndex] = append(testSet.timestamps[userIndex], d.timestamps[userIndex][k])
-				testSet.numFeedback.Add(1)
-				for i, itemIndex := range d.userFeedback[userIndex] {
-					if i != k {
-						trainSet.userFeedback[userIndex] = append(trainSet.userFeedback[userIndex], itemIndex)
-						trainSet.itemFeedback[itemIndex] = append(trainSet.itemFeedback[itemIndex], userIndex)
-						trainSet.timestamps[userIndex] = append(trainSet.timestamps[userIndex], d.timestamps[userIndex][i])
-						trainSet.numFeedback.Add(1)
-					}
-				}
-			}
+		for _, user := range testUsers {
+			splitUser(user, true)
 		}
-		testUserSet := mapset.NewSet(testUsers...)
-		for userIndex := range int32(d.CountUsers()) {
-			if !testUserSet.Contains(userIndex) {
-				for idx, itemIndex := range d.userFeedback[userIndex] {
-					trainSet.userFeedback[userIndex] = append(trainSet.userFeedback[userIndex], itemIndex)
-					trainSet.itemFeedback[itemIndex] = append(trainSet.itemFeedback[itemIndex], userIndex)
-					trainSet.timestamps[userIndex] = append(trainSet.timestamps[userIndex], d.timestamps[userIndex][idx])
-					trainSet.numFeedback.Add(1)
-				}
+		selected := mapset.NewSet(testUsers...)
+		for user := range int32(d.CountUsers()) {
+			if !selected.Contains(user) {
+				splitUser(user, false)
 			}
 		}
 	}
@@ -330,14 +313,7 @@ func (d *Dataset) SplitCF(numTestUsers int, seed int64) (CFSplit, CFSplit) {
 // SplitLatest holds out each user's most recently touched item. Other signals
 // on that item must not leak into the history or use up the shot budget.
 func (d *Dataset) SplitLatest(shots int) (CFSplit, CFSplit) {
-	trainSet, testSet := new(Dataset), new(Dataset)
-	trainSet.users, testSet.users = d.users, d.users
-	trainSet.items, testSet.items = d.items, d.items
-	trainSet.userFeedback, testSet.userFeedback = make([][]int32, d.CountUsers()), make([][]int32, d.CountUsers())
-	trainSet.itemFeedback, testSet.itemFeedback = make([][]int32, d.CountItems()), make([][]int32, d.CountItems())
-	trainSet.timestamps, testSet.timestamps = make([][]time.Time, d.CountUsers()), make([][]time.Time, d.CountUsers())
-	trainSet.userDict, testSet.userDict = d.userDict, d.userDict
-	trainSet.itemDict, testSet.itemDict = d.itemDict, d.itemDict
+	trainSet, testSet := d.emptySplit(), d.emptySplit()
 	for userIndex := range int32(d.CountUsers()) {
 		if len(d.userFeedback[userIndex]) == 0 {
 			continue
@@ -352,10 +328,7 @@ func (d *Dataset) SplitLatest(shots int) (CFSplit, CFSplit) {
 			return d.items[d.userFeedback[userIndex][a]].ItemId < d.items[d.userFeedback[userIndex][b]].ItemId
 		})
 		target := d.userFeedback[userIndex][idxs[0]]
-		testSet.timestamps[userIndex] = append(testSet.timestamps[userIndex], d.timestamps[userIndex][idxs[0]])
-		testSet.itemFeedback[target] = append(testSet.itemFeedback[target], userIndex)
-		testSet.userFeedback[userIndex] = append(testSet.userFeedback[userIndex], target)
-		testSet.numFeedback.Add(1)
+		testSet.appendSplitFeedback(userIndex, target, d.timestamps[userIndex][idxs[0]])
 		seen := map[int32]bool{target: true}
 		for _, i := range idxs[1:] {
 			if len(trainSet.userFeedback[userIndex]) >= shots {
@@ -366,10 +339,7 @@ func (d *Dataset) SplitLatest(shots int) (CFSplit, CFSplit) {
 				continue
 			}
 			seen[itemIndex] = true
-			trainSet.userFeedback[userIndex] = append(trainSet.userFeedback[userIndex], itemIndex)
-			trainSet.itemFeedback[itemIndex] = append(trainSet.itemFeedback[itemIndex], userIndex)
-			trainSet.timestamps[userIndex] = append(trainSet.timestamps[userIndex], d.timestamps[userIndex][i])
-			trainSet.numFeedback.Add(1)
+			trainSet.appendSplitFeedback(userIndex, itemIndex, d.timestamps[userIndex][i])
 		}
 	}
 	return trainSet, testSet
@@ -421,12 +391,10 @@ func isSliceOf[T any](v []any) bool {
 }
 
 func LoadDataFromBuiltIn(dataSetName string) (*Dataset, *Dataset, error) {
-	// Extract Data set information
 	trainFilePath, testFilePath, err := model.LocateBuiltInDataset(dataSetName, model.FormatNCF)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Load dataset
 	train, err := loadTrain(trainFilePath)
 	if err != nil {
 		return nil, nil, err
@@ -447,18 +415,15 @@ func LoadDataFromBuiltIn(dataSetName string) (*Dataset, *Dataset, error) {
 
 func loadTrain(path string) (*Dataset, error) {
 	dataset := NewDataset(time.Now(), 0, 0)
-	// Open
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	// Read lines
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()
 		fields := strings.Split(line, "\t")
-		// add users
 		userId, err := util.ParseInt[int32](fields[0])
 		if err != nil {
 			return nil, err
@@ -466,7 +431,6 @@ func loadTrain(path string) (*Dataset, error) {
 		for i := dataset.userDict.Count(); i <= userId; i++ {
 			dataset.AddUser(data.User{UserId: util.FormatInt(i)})
 		}
-		// add items
 		itemId, err := util.ParseInt[int32](fields[1])
 		if err != nil {
 			return nil, err
@@ -474,24 +438,20 @@ func loadTrain(path string) (*Dataset, error) {
 		for i := dataset.itemDict.Count(); i <= itemId; i++ {
 			dataset.AddItem(data.Item{ItemId: util.FormatInt(i)})
 		}
-		// add feedback
 		dataset.AddFeedback(fields[0], fields[1], time.Time{})
 	}
 	return dataset, scanner.Err()
 }
 
 func loadTest(dataset *Dataset, path string) error {
-	// Open
 	file, err := os.Open(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer file.Close()
-	// Read lines
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()
-		// parse line
 		fields := strings.Split(line, "\t")
 		positive, negatives := fields[0], fields[1:]
 		if positive[0] != '(' || positive[len(positive)-1] != ')' {
@@ -499,9 +459,7 @@ func loadTest(dataset *Dataset, path string) error {
 		}
 		positive = positive[1 : len(positive)-1]
 		fields = strings.Split(positive, ",")
-		// add feedback
 		dataset.AddFeedback(fields[0], fields[1], time.Time{})
-		// add negatives
 		userId, err := strconv.Atoi(fields[0])
 		if err != nil {
 			return err

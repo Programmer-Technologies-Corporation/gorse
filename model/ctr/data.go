@@ -39,18 +39,14 @@ type Label struct {
 }
 
 func ConvertLabels(o any) []Label {
-	features := make([]Label, 0)
-	return convertLabels(features, "", o)
+	return convertLabels(nil, "", o)
 }
 
 func convertLabels(result []Label, prefix string, o any) []Label {
-	if o == nil {
-		return nil
-	}
 	switch labels := o.(type) {
 	case []any:
 		if len(labels) == 0 {
-			return nil
+			return result
 		}
 		switch labels[0].(type) {
 		case string:
@@ -74,6 +70,8 @@ func convertLabels(result []Label, prefix string, o any) []Label {
 			Name:  prefix + labels,
 			Value: 1,
 		})
+	case float64:
+		result = append(result, Label{Name: prefix, Value: float32(labels)})
 	case json.Number:
 		value, _ := labels.Float64()
 		result = append(result, Label{
@@ -107,52 +105,15 @@ func ConvertEmbeddingLabels(o any) any {
 }
 
 func ConvertEmbeddings(o any) []Embedding {
-	embeddings := make([]Embedding, 0)
-	return convertEmbeddings(embeddings, "", o)
+	return convertEmbeddings(nil, "", o)
 }
 
 func convertEmbeddings(result []Embedding, prefix string, o any) []Embedding {
-	if o == nil {
-		return nil
-	}
 	switch embeddings := o.(type) {
-	case []any:
-		if len(embeddings) == 0 {
-			return nil
+	case []any, []float64, []float32, []uint16:
+		if value, ok := floats.FromAny(embeddings); ok && len(value) != 0 {
+			result = append(result, Embedding{Name: prefix, Value: value})
 		}
-		var value []float32
-		for _, val := range embeddings {
-			switch v := val.(type) {
-			case float64:
-				value = append(value, float32(v))
-			case float32:
-				value = append(value, v)
-			case int:
-				value = append(value, float32(v))
-			case json.Number:
-			default:
-				return result
-			}
-		}
-		result = append(result, Embedding{
-			Name:  prefix,
-			Value: floats.FromFloat32(value),
-		})
-	case []float64:
-		result = append(result, Embedding{
-			Name:  prefix,
-			Value: floats.FromFloat32(lo.Map(embeddings, func(f float64, _ int) float32 { return float32(f) })),
-		})
-	case []float32:
-		result = append(result, Embedding{
-			Name:  prefix,
-			Value: floats.FromFloat32(embeddings),
-		})
-	case []uint16:
-		result = append(result, Embedding{
-			Name:  prefix,
-			Value: embeddings,
-		})
 	case map[string]any:
 		for key, val := range embeddings {
 			if prefix == "" {
@@ -308,26 +269,24 @@ func LoadLibFMFile(path string) (features [][]lo.Tuple2[int32, float32], targets
 		// fetch features
 		lineFeatures := make([]lo.Tuple2[int32, float32], 0, len(fields[1:]))
 		for _, field := range fields[1:] {
-			if len(strings.TrimSpace(field)) > 0 {
-				k, v, ok := strings.Cut(field, ":")
-				if !ok || k == "" || v == "" {
-					return nil, []float32{}, 0, errors.Errorf("invalid libFM feature %q on line %d: expected index:value", field, lineNumber)
-				}
-				// append feature
-				feature, err := strconv.Atoi(k)
-				if err != nil {
-					return nil, []float32{}, 0, errors.WithStack(err)
-				}
-				value, err := strconv.ParseFloat(v, 32)
-				if err != nil {
-					return nil, []float32{}, 0, errors.WithStack(err)
-				}
-				lineFeatures = append(lineFeatures, lo.Tuple2[int32, float32]{
-					A: int32(feature),
-					B: float32(value),
-				})
-				maxLabel = max(maxLabel, int32(feature))
+			k, v, ok := strings.Cut(field, ":")
+			if !ok || k == "" || v == "" {
+				return nil, []float32{}, 0, errors.Errorf("invalid libFM feature %q on line %d: expected index:value", field, lineNumber)
 			}
+			// append feature
+			feature, err := strconv.Atoi(k)
+			if err != nil {
+				return nil, []float32{}, 0, errors.WithStack(err)
+			}
+			value, err := strconv.ParseFloat(v, 32)
+			if err != nil {
+				return nil, []float32{}, 0, errors.WithStack(err)
+			}
+			lineFeatures = append(lineFeatures, lo.Tuple2[int32, float32]{
+				A: int32(feature),
+				B: float32(value),
+			})
+			maxLabel = max(maxLabel, int32(feature))
 		}
 		features = append(features, lineFeatures)
 	}
@@ -358,58 +317,28 @@ func LoadDataFromBuiltIn(name string) (train, test *Dataset, err error) {
 	return
 }
 
+func (dataset *Dataset) emptySplit() *Dataset {
+	return &Dataset{
+		Index:                  dataset.Index,
+		UserLabels:             dataset.UserLabels,
+		ItemLabels:             dataset.ItemLabels,
+		ItemEmbeddings:         dataset.ItemEmbeddings,
+		ItemEmbeddingIndex:     dataset.ItemEmbeddingIndex,
+		ItemEmbeddingDimension: dataset.ItemEmbeddingDimension,
+	}
+}
+
 // Split a dataset to training set and test set.
 func (dataset *Dataset) Split(ratio float32, seed int64) (*Dataset, *Dataset) {
-	// create train/test dataset
-	trainSet := &Dataset{
-		Index:                  dataset.Index,
-		UserLabels:             dataset.UserLabels,
-		ItemLabels:             dataset.ItemLabels,
-		ItemEmbeddings:         dataset.ItemEmbeddings,
-		ItemEmbeddingIndex:     dataset.ItemEmbeddingIndex,
-		ItemEmbeddingDimension: dataset.ItemEmbeddingDimension,
-	}
-	testSet := &Dataset{
-		Index:                  dataset.Index,
-		UserLabels:             dataset.UserLabels,
-		ItemLabels:             dataset.ItemLabels,
-		ItemEmbeddings:         dataset.ItemEmbeddings,
-		ItemEmbeddingIndex:     dataset.ItemEmbeddingIndex,
-		ItemEmbeddingDimension: dataset.ItemEmbeddingDimension,
-	}
-	// split by random
+	trainSet, testSet := dataset.emptySplit(), dataset.emptySplit()
 	numTestSize := int(float32(dataset.Count()) * ratio)
 	rng := util.NewRandomGenerator(seed)
 	sampledIndex := mapset.NewSet(rng.Sample(0, dataset.Count(), numTestSize)...)
-	for i := 0; i < len(dataset.Target); i++ {
+	for i := range dataset.Target {
 		if sampledIndex.Contains(i) {
-			// add samples into test set
-			testSet.Users = append(testSet.Users, dataset.Users[i])
-			testSet.Items = append(testSet.Items, dataset.Items[i])
-			if dataset.ContextLabels != nil {
-				testSet.ContextLabels = append(testSet.ContextLabels, dataset.ContextLabels[i])
-			}
-			testSet.Target = append(testSet.Target, dataset.Target[i])
-			testSet.Timestamps = append(testSet.Timestamps, dataset.Timestamps[i])
-			if dataset.Target[i] > 0 {
-				testSet.PositiveCount++
-			} else {
-				testSet.NegativeCount++
-			}
+			dataset.appendSample(testSet, i)
 		} else {
-			// add samples into train set
-			trainSet.Users = append(trainSet.Users, dataset.Users[i])
-			trainSet.Items = append(trainSet.Items, dataset.Items[i])
-			if dataset.ContextLabels != nil {
-				trainSet.ContextLabels = append(trainSet.ContextLabels, dataset.ContextLabels[i])
-			}
-			trainSet.Target = append(trainSet.Target, dataset.Target[i])
-			trainSet.Timestamps = append(trainSet.Timestamps, dataset.Timestamps[i])
-			if dataset.Target[i] > 0 {
-				trainSet.PositiveCount++
-			} else {
-				trainSet.NegativeCount++
-			}
+			dataset.appendSample(trainSet, i)
 		}
 	}
 	return trainSet, testSet
@@ -419,22 +348,7 @@ func (dataset *Dataset) Split(ratio float32, seed int64) (*Dataset, *Dataset) {
 // training and the latest samples are used for testing. At least one sample is kept in train for
 // every user with two or more samples.
 func (dataset *Dataset) SplitByUserTime(ratio float32) (*Dataset, *Dataset) {
-	trainSet := &Dataset{
-		Index:                  dataset.Index,
-		UserLabels:             dataset.UserLabels,
-		ItemLabels:             dataset.ItemLabels,
-		ItemEmbeddings:         dataset.ItemEmbeddings,
-		ItemEmbeddingIndex:     dataset.ItemEmbeddingIndex,
-		ItemEmbeddingDimension: dataset.ItemEmbeddingDimension,
-	}
-	testSet := &Dataset{
-		Index:                  dataset.Index,
-		UserLabels:             dataset.UserLabels,
-		ItemLabels:             dataset.ItemLabels,
-		ItemEmbeddings:         dataset.ItemEmbeddings,
-		ItemEmbeddingIndex:     dataset.ItemEmbeddingIndex,
-		ItemEmbeddingDimension: dataset.ItemEmbeddingDimension,
-	}
+	trainSet, testSet := dataset.emptySplit(), dataset.emptySplit()
 
 	userSamples := make([][]int, dataset.CountUsers())
 	for i, userIndex := range dataset.Users {

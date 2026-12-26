@@ -36,7 +36,6 @@ var rootCmd = &cobra.Command{
 	Use:   "gorse-cli",
 	Short: "Gorse command line tool for cluster management",
 	Run: func(cmd *cobra.Command, args []string) {
-		// Show version
 		if showVersion, _ := cmd.PersistentFlags().GetBool("version"); showVersion {
 			cmd.Println(version.BuildInfo())
 			return
@@ -89,7 +88,6 @@ func newClient(cmd *cobra.Command) *adminclient.AdminClient {
 	return adminclient.NewAdminClient(endpoint, apiKey)
 }
 
-// getCmd is the parent command for get operations
 var getCmd = &cobra.Command{
 	Use:   "get",
 	Short: "Get items, users and feedback",
@@ -117,7 +115,6 @@ var pipelineCmd = &cobra.Command{
 	},
 }
 
-// getClusterCmd gets cluster nodes
 var getClusterCmd = &cobra.Command{
 	Use:   "cluster-info",
 	Short: "List cluster nodes",
@@ -162,8 +159,7 @@ var pipelineGetCmd = &cobra.Command{
 		if err != nil {
 			fatalErr(cmd, "admin API request failed", err)
 		}
-		configMap := formatConfigMap(configValue)
-		_, recommend, ok := getConfigValue(configMap, "recommend", "Recommend")
+		_, recommend, ok := getConfigValue(configValue, "recommend", "Recommend")
 		if !ok {
 			fatal(cmd, "recommend config not found")
 		}
@@ -211,6 +207,14 @@ var dumpCmd = &cobra.Command{
 	},
 }
 
+func confirmed(cmd *cobra.Command) bool {
+	input, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		fatalErr(cmd, "failed to read confirmation", err)
+	}
+	return strings.EqualFold(strings.TrimSpace(input), "y")
+}
+
 var restoreCmd = &cobra.Command{
 	Use:   "restore <file>",
 	Short: "Restore Gorse data from a binary backup",
@@ -219,11 +223,7 @@ var restoreCmd = &cobra.Command{
 	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		fmt.Fprintf(cmd.OutOrStdout(), "Restore data from %s? Existing users, items, feedback, and cache will be overwritten. Confirm [y/N]: ", args[0])
-		input, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			fatalErr(cmd, "failed to read confirmation", err)
-		}
-		if !strings.EqualFold(strings.TrimSpace(input), "y") {
+		if !confirmed(cmd) {
 			fmt.Fprintln(cmd.OutOrStdout(), "Restore canceled")
 			return
 		}
@@ -293,11 +293,7 @@ var pipelineResetCmd = &cobra.Command{
 	Short: "Reset recommendation pipeline configuration to the file defaults",
 	Run: func(cmd *cobra.Command, args []string) {
 		fmt.Fprint(cmd.OutOrStdout(), "Reset recommendation pipeline configuration to file defaults? Current pipeline settings will be overwritten. Confirm [y/N]: ")
-		input, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			fatalErr(cmd, "failed to read confirmation", err)
-		}
-		if !strings.EqualFold(strings.TrimSpace(input), "y") {
+		if !confirmed(cmd) {
 			fmt.Fprintln(cmd.OutOrStdout(), "Pipeline reset canceled")
 			return
 		}
@@ -363,14 +359,19 @@ var getItemCmd = &cobra.Command{
 	},
 }
 
+func resultCount(cmd *cobra.Command) int {
+	n := lo.Must(cmd.Flags().GetInt("n"))
+	if n == 0 {
+		return 10
+	}
+	return n
+}
+
 var getUsersCmd = &cobra.Command{
 	Use:   "users",
 	Short: "Get users",
 	Run: func(cmd *cobra.Command, args []string) {
-		n := lo.Must(cmd.Flags().GetInt("n"))
-		if n == 0 {
-			n = 10
-		}
+		n := resultCount(cmd)
 		users, err := newClient(cmd).GetUsers(cmd.Context(), n, "")
 		if err != nil {
 			fatalErr(cmd, "API request failed", err)
@@ -384,10 +385,7 @@ var getItemsCmd = &cobra.Command{
 	Short: "Get or search items",
 	Args:  cobra.ArbitraryArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		n := lo.Must(cmd.Flags().GetInt("n"))
-		if n == 0 {
-			n = 10
-		}
+		n := resultCount(cmd)
 		client := newClient(cmd)
 		var (
 			items gorse.ItemIterator
@@ -410,10 +408,7 @@ var getFeedbackCmd = &cobra.Command{
 	Short: "Get feedback",
 	Args:  cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		n := lo.Must(cmd.Flags().GetInt("n"))
-		if n == 0 {
-			n = 10
-		}
+		n := resultCount(cmd)
 		feedbackType := lo.Must(cmd.Flags().GetString("type"))
 		userID := lo.Must(cmd.Flags().GetString("user"))
 		itemID := lo.Must(cmd.Flags().GetString("item"))
@@ -462,10 +457,7 @@ var getLatestCmd = &cobra.Command{
 	Short: "Get latest items",
 	Run: func(cmd *cobra.Command, args []string) {
 		categories := lo.Must(cmd.Flags().GetStringArray("category"))
-		n := lo.Must(cmd.Flags().GetInt("n"))
-		if n == 0 {
-			n = 10
-		}
+		n := resultCount(cmd)
 		latest, err := newClient(cmd).GetLatest(n, categories)
 		if err != nil {
 			fatalErr(cmd, "admin API request failed", err)
@@ -498,10 +490,7 @@ var recommendUserCmd = &cobra.Command{
 	Args:  cobra.RangeArgs(1, 3),
 	Run: func(cmd *cobra.Command, args []string) {
 		categories := lo.Must(cmd.Flags().GetStringArray("category"))
-		n := lo.Must(cmd.Flags().GetInt("n"))
-		if n == 0 {
-			n = 10
-		}
+		n := resultCount(cmd)
 		var recommender, name string
 		if len(args) > 1 {
 			recommender = args[1]

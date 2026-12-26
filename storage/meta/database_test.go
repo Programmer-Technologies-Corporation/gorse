@@ -138,5 +138,4 @@ func TestModel_Equal(t *testing.T) {
 
 	a.Params["param2"] = "different"
 	assert.False(t, a.Equal(b))
-	a.Params["param2"] = "value2"
 }

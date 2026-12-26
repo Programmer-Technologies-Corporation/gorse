@@ -308,9 +308,11 @@ func (db *Xvec) AddVectors(ctx context.Context, name string, vectors []Vector) e
 	schema := collection.Schema()
 	documents := make([]xvec.Document, len(vectors))
 	for i, vector := range vectors {
-		var value any = xvecVectorFP16(vector)
+		var value any
 		if vector.IsSparse() {
 			value = xvec.SparseVectorFP32{Indices: vector.Indices, Values: vector.Values}
+		} else {
+			value = xvecVectorFP16(vector)
 		}
 		document := xvec.Document{PrimaryKey: vector.Id, Fields: map[string]any{
 			xvecVectorField:     value,
@@ -401,7 +403,7 @@ func (db *Xvec) QueryVectors(ctx context.Context, name string, q Vector, categor
 		TopK:   topK,
 		Filter: filter,
 		Projection: xvec.Projection{
-			OutputFields:   []string{xvecCategoriesField, xvecTimestampField, xvecHiddenField},
+			OutputFields: []string{xvecCategoriesField, xvecTimestampField, xvecHiddenField},
 			// VideoHub fork: no caller reads the vectors of a result; decoding
 			// them (and shipping them through the master proxy) was pure cost.
 			IncludeVectors: false,
@@ -442,15 +444,6 @@ func (db *Xvec) QueryVectors(ctx context.Context, name string, q Vector, categor
 		}
 		if value, found := document.Field(xvecHiddenField); found {
 			result.IsHidden = value.(bool)
-		}
-		if value, found := document.Field(xvecVectorField); found {
-			switch vector := value.(type) {
-			case xvec.VectorFP16:
-				result.Values = float32Vector(vector)
-			case xvec.SparseVectorFP32:
-				result.Indices = vector.Indices
-				result.Values = vector.Values
-			}
 		}
 		results = append(results, result)
 	}
