@@ -111,6 +111,15 @@ func (suite *baseTestSuite) TestKeyValues() {
 	suite.NoError(err)
 }
 
+func TestModelIntegerParamsSurviveJSON(t *testing.T) {
+	original := Model[int]{Params: model.Params{model.NFactors: 64, model.NEpochs: 12, model.BatchSize: 256}}
+	var restored Model[int]
+	assert.NoError(t, restored.FromJSON(original.ToJSON()))
+	assert.Equal(t, 64, restored.Params.GetInt(model.NFactors, 16))
+	assert.Equal(t, 12, restored.Params.GetInt(model.NEpochs, 50))
+	assert.Equal(t, 256, restored.Params.GetInt(model.BatchSize, 1024))
+}
+
 func TestModel_Equal(t *testing.T) {
 	a := Model[int]{
 		ID:   1,

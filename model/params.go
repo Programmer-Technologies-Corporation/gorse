@@ -84,15 +84,19 @@ func (parameters Params) GetBool(name ParamName, _default bool) bool {
 	return _default
 }
 
-// GetInt gets a integer parameter by name. Returns _default if not exists or type doesn't match.
+// GetInt accepts native integers and exact integers from JSON model metadata.
 func (parameters Params) GetInt(name ParamName, _default int) int {
 	if val, exist := parameters[name]; exist {
 		switch val := val.(type) {
 		case int:
 			return val
-		default:
-			logTypeMismatch(name, val)
+		case float64:
+			// Larger values may already have lost precision during JSON decoding.
+			if val > -(1<<53) && val < 1<<53 && float64(int(val)) == val {
+				return int(val)
+			}
 		}
+		logTypeMismatch(name, val)
 	}
 	return _default
 }
