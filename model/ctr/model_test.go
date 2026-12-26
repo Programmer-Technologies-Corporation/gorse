@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/gorse-io/gorse/common/encoding"
 	"github.com/gorse-io/gorse/common/floats"
 	"github.com/gorse-io/gorse/dataset"
 	"github.com/gorse-io/gorse/model"
@@ -30,6 +31,16 @@ const classificationDelta = 0.01
 func newFitConfigWithTestTracker() *FitConfig {
 	cfg := NewFitConfig().SetVerbose(1).SetJobs(runtime.NumCPU())
 	return cfg
+}
+
+func TestRejectMismatchedAFMHeader(t *testing.T) {
+	for header, scale := range map[string]bool{headerAFM: true, headerAFM2: false} {
+		var buf bytes.Buffer
+		assert.NoError(t, encoding.WriteString(&buf, header))
+		assert.NoError(t, encoding.WriteGob(&buf, model.Params{model.AutoScale: scale}))
+		_, err := UnmarshalModel(&buf)
+		assert.ErrorContains(t, err, "conflicts with AutoScale")
+	}
 }
 
 func TestFactorizationMachines_Classification_Frappe(t *testing.T) {
@@ -135,7 +146,7 @@ func newSynthesisDataset() *Dataset {
 	builder.AddItemLabel("il1")
 	builder.AddItemLabel("il2")
 
-	dataSet := NewMapIndexDataset()
+	dataSet := new(Dataset)
 	dataSet.Index = builder.Build()
 	dataSet.UserLabels = [][]lo.Tuple2[int32, float32]{
 		{{A: 0, B: 1.0}, {A: 1, B: 0.5}, {A: 2, B: -1.0}},

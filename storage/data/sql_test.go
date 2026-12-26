@@ -17,6 +17,7 @@ package data
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -192,6 +193,73 @@ func TestFailedItemCursorDoesNotReportACompleteScan(t *testing.T) {
 	_, items, err := db.GetItems(t.Context(), "", 10, nil)
 	require.ErrorContains(t, err, "integer overflow")
 	require.Empty(t, items)
+}
+
+func TestBatchInsertFeedbackAcrossLookupBatches(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open("sqlite://"+t.TempDir()+"/lookup.db", "gorse_")
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Init())
+
+	feedback := make([]Feedback, 501)
+	for i := range feedback {
+		feedback[i].FeedbackKey = FeedbackKey{"read", fmt.Sprintf("user%d", i), fmt.Sprintf("item%d", i)}
+	}
+	require.NoError(t, db.BatchInsertFeedback(ctx, feedback, true, true, true))
+	for i := range feedback {
+		feedback[i].FeedbackType = "like"
+	}
+	feedback = append(feedback,
+		Feedback{FeedbackKey: FeedbackKey{"like", "missing", "item0"}},
+		Feedback{FeedbackKey: FeedbackKey{"like", "user0", "missing"}},
+	)
+	require.NoError(t, db.BatchInsertFeedback(ctx, feedback, false, false, true))
+	_, likes, err := db.GetFeedback(ctx, "", len(feedback), nil, nil, "like")
+	require.NoError(t, err)
+	require.Len(t, likes, 501)
+	for _, like := range likes {
+		require.NotEqual(t, "missing", like.UserId)
+		require.NotEqual(t, "missing", like.ItemId)
+	}
+}
+
+func TestBatchInsertFeedbackLookupFailure(t *testing.T) {
+	for _, table := range []string{"users", "items"} {
+		t.Run(table, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := Open("sqlite://"+t.TempDir()+"/lookup.db", "")
+			require.NoError(t, err)
+			defer db.Close()
+			require.NoError(t, db.Init())
+			require.NoError(t, db.BatchInsertUsers(ctx, []User{{UserId: "viewer"}}))
+			require.NoError(t, db.BatchInsertItems(ctx, []Item{{ItemId: "video"}}))
+
+			conn := db.(*SQLDatabase).client
+			_, err = conn.Exec("ALTER TABLE " + table + " RENAME TO originals")
+			require.NoError(t, err)
+			// The query returns one eligible ID before iteration fails.
+			_, err = conn.Exec("CREATE VIEW " + table + " AS SELECT * FROM originals UNION ALL SELECT * FROM originals WHERE abs(-9223372036854775808) > 0")
+			require.NoError(t, err)
+			feedback := []Feedback{{FeedbackKey: FeedbackKey{"like", "viewer", "video"}}}
+			err = db.BatchInsertFeedback(ctx, feedback, false, false, true)
+			require.ErrorContains(t, err, "integer overflow")
+			count, err := db.CountFeedback(ctx)
+			require.NoError(t, err)
+			require.Zero(t, count)
+		})
+	}
+}
+
+func (suite *SQLiteTestSuite) TestRejectInvalidLabels() {
+	ctx := suite.T().Context()
+	labels := map[string]any{"score": math.NaN()}
+	suite.ErrorContains(suite.BatchInsertItems(ctx, []Item{{ItemId: "first"}, {ItemId: "bad", Labels: labels}}), "marshal item labels")
+	_, err := suite.GetItem(ctx, "first")
+	suite.ErrorIs(err, storage.ErrNotFound)
+	suite.ErrorContains(suite.BatchInsertUsers(ctx, []User{{UserId: "first"}, {UserId: "bad", Labels: labels}}), "marshal user labels")
+	_, err = suite.GetUser(ctx, "first")
+	suite.ErrorIs(err, storage.ErrNotFound)
 }
 
 func TestSQLJSONReads(t *testing.T) {

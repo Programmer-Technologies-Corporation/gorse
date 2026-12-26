@@ -49,12 +49,20 @@ type Tensor struct {
 	op    op
 }
 
-func NewTensor(data []float32, shape ...int) *Tensor {
+// shapeSize returns -1 for negative dimensions or a product that cannot fit in an int.
+func shapeSize(shape []int) int {
 	size := 1
-	for i := range shape {
-		size *= shape[i]
+	for _, dim := range shape {
+		if dim < 0 || dim > 0 && size > math.MaxInt/dim {
+			return -1
+		}
+		size *= dim
 	}
-	if len(data) != size {
+	return size
+}
+
+func NewTensor(data []float32, shape ...int) *Tensor {
+	if len(data) != shapeSize(shape) {
 		panic(fmt.Sprintf("shape %v does not match data size %v", shape, len(data)))
 	}
 	return &Tensor{
@@ -71,10 +79,7 @@ func NewScalar(data float32) *Tensor {
 }
 
 func LinSpace(start, end float32, shape ...int) *Tensor {
-	n := 1
-	for _, s := range shape {
-		n *= s
-	}
+	n := shapeSize(shape)
 	data := make([]float32, n)
 	delta := (end - start) / float32(n-1)
 	for i := range data {
@@ -91,10 +96,7 @@ func Rand(rng *rand.Rand, shape ...int) *Tensor {
 	if rng != nil {
 		random = rng.Float32
 	}
-	n := 1
-	for _, s := range shape {
-		n *= s
-	}
+	n := shapeSize(shape)
 	data := make([]float32, n)
 	for i := range data {
 		data[i] = random()
@@ -106,10 +108,7 @@ func Rand(rng *rand.Rand, shape ...int) *Tensor {
 }
 
 func Uniform(low, high float32, shape ...int) *Tensor {
-	n := 1
-	for _, s := range shape {
-		n *= s
-	}
+	n := shapeSize(shape)
 	data := make([]float32, n)
 	for i := range data {
 		data[i] = rand.Float32()*(high-low) + low
@@ -121,10 +120,7 @@ func Uniform(low, high float32, shape ...int) *Tensor {
 }
 
 func Normal(mean, std float32, shape ...int) *Tensor {
-	n := 1
-	for _, s := range shape {
-		n *= s
-	}
+	n := shapeSize(shape)
 	data := make([]float32, n)
 	for i := range data {
 		data[i] = float32(rand.NormFloat64())*std + mean
@@ -137,10 +133,7 @@ func Normal(mean, std float32, shape ...int) *Tensor {
 
 // Ones creates a tensor filled with ones.
 func Ones(shape ...int) *Tensor {
-	n := 1
-	for _, s := range shape {
-		n *= s
-	}
+	n := shapeSize(shape)
 	data := make([]float32, n)
 	for i := range data {
 		data[i] = 1
@@ -153,10 +146,7 @@ func Ones(shape ...int) *Tensor {
 
 // Zeros creates a tensor filled with zeros.
 func Zeros(shape ...int) *Tensor {
-	n := 1
-	for _, s := range shape {
-		n *= s
-	}
+	n := shapeSize(shape)
 	data := make([]float32, n)
 	return &Tensor{
 		data:  data,
@@ -315,10 +305,7 @@ func (t *Tensor) clone() *Tensor {
 }
 
 func (t *Tensor) add(other *Tensor) *Tensor {
-	wSize := 1
-	for i := range other.shape {
-		wSize *= other.shape[i]
-	}
+	wSize := len(other.data)
 	if wSize == 1 {
 		floats.AddConst(t.data, other.data[0])
 	} else {
@@ -329,21 +316,18 @@ func (t *Tensor) add(other *Tensor) *Tensor {
 	return t
 }
 
-// sub returns the element-wise addition of two tensors. The shape
+// sub returns the element-wise subtraction of two tensors. The shape
 // of the second tensor must be a suffix sequence of the shape of
 // the first tensor: (...,m,n) - (m,n) = (...,m,n).
 func (t *Tensor) sub(other *Tensor) *Tensor {
-	wSize := 1
-	for i := range other.shape {
-		wSize *= other.shape[i]
-	}
+	wSize := len(other.data)
 	for i := range t.data {
 		t.data[i] -= other.data[i%wSize]
 	}
 	return t
 }
 
-// bSub returns the element-wise addition of two tensors. The shape
+// bSub returns the element-wise subtraction of two tensors. The shape
 // of the second tensor must be a prefix sequence of the shape of
 // the first tensor: (m,n,...) - (m,n) = (m,n,...).
 func (t *Tensor) bSub(other *Tensor) *Tensor {
@@ -361,10 +345,7 @@ func (t *Tensor) bSub(other *Tensor) *Tensor {
 }
 
 func (t *Tensor) mul(other *Tensor) *Tensor {
-	wSize := 1
-	for i := range other.shape {
-		wSize *= other.shape[i]
-	}
+	wSize := len(other.data)
 	for i := range t.data {
 		t.data[i] *= other.data[i%wSize]
 	}
@@ -375,10 +356,7 @@ func (t *Tensor) mul(other *Tensor) *Tensor {
 // of the second tensor must be a suffix sequence of the shape of
 // the first tensor: (...,m,n) / (m,n) = (...,m,n).
 func (t *Tensor) div(other *Tensor) *Tensor {
-	wSize := 1
-	for i := range other.shape {
-		wSize *= other.shape[i]
-	}
+	wSize := len(other.data)
 	for i := range t.data {
 		t.data[i] /= other.data[i%wSize]
 	}
@@ -408,10 +386,7 @@ func (t *Tensor) square() *Tensor {
 }
 
 func (t *Tensor) pow(other *Tensor) *Tensor {
-	wSize := 1
-	for i := range other.shape {
-		wSize *= other.shape[i]
-	}
+	wSize := len(other.data)
 	for i := range t.data {
 		t.data[i] = math32.Pow(t.data[i], other.data[i%wSize])
 	}
@@ -460,39 +435,11 @@ func (t *Tensor) neg() *Tensor {
 	return t
 }
 
-func partition(n, p int) []lo.Tuple2[int, int] {
-	// If n is less than or equal to 0, return nil.
+func partition(n, jobs int) []parallel.Range {
 	if n <= 0 {
 		return nil
 	}
-
-	// If p is less than or equal to 1, return a single part covering the whole range.
-	if p <= 1 {
-		return []lo.Tuple2[int, int]{{A: 0, B: n}}
-	}
-
-	// If n is less than or equal to p, return each index as a separate part.
-	if n <= p {
-		return lo.Map(lo.Range(n), func(i int, _ int) lo.Tuple2[int, int] {
-			return lo.Tuple2[int, int]{A: i, B: i + 1}
-		})
-	}
-
-	// Otherwise, split n into p parts as evenly as possible.
-	minPartSize := n / p
-	maxPartCount := n % p
-	parts := make([]lo.Tuple2[int, int], 0, p)
-	for i := 0; i < n; {
-		partSize := minPartSize
-		if maxPartCount > 0 {
-			partSize++
-			maxPartCount--
-		}
-		end := min(i+partSize, n)
-		parts = append(parts, lo.Tuple2[int, int]{A: i, B: end})
-		i = end
-	}
-	return parts
+	return parallel.SplitRange(n, max(1, jobs))
 }
 
 func (t *Tensor) matMul(other *Tensor, transpose1, transpose2 bool, jobs int) *Tensor {
@@ -510,7 +457,7 @@ func (t *Tensor) matMul(other *Tensor, transpose1, transpose2 bool, jobs int) *T
 		result = make([]float32, m*n)
 		for _, p := range partition(m, jobs) {
 			wg.Go(func() {
-				floats.MM(transpose1, transpose2, p.B-p.A, n, k, t.data[p.A*k:], k, other.data, n, result[p.A*n:], n)
+				floats.MM(transpose1, transpose2, p.End-p.Start, n, k, t.data[p.Start*k:], k, other.data, n, result[p.Start*n:], n)
 			})
 		}
 	} else if transpose1 && !transpose2 {
@@ -521,7 +468,7 @@ func (t *Tensor) matMul(other *Tensor, transpose1, transpose2 bool, jobs int) *T
 		result = make([]float32, m*n)
 		for _, p := range partition(m, jobs) {
 			wg.Go(func() {
-				floats.MM(transpose1, transpose2, p.B-p.A, n, k, t.data[p.A:], m, other.data, n, result[p.A*n:], n)
+				floats.MM(transpose1, transpose2, p.End-p.Start, n, k, t.data[p.Start:], m, other.data, n, result[p.Start*n:], n)
 			})
 		}
 	} else if !transpose1 && transpose2 {
@@ -532,7 +479,7 @@ func (t *Tensor) matMul(other *Tensor, transpose1, transpose2 bool, jobs int) *T
 		result = make([]float32, m*n)
 		for _, p := range partition(m, jobs) {
 			wg.Go(func() {
-				floats.MM(transpose1, transpose2, p.B-p.A, n, k, t.data[p.A*k:], k, other.data, k, result[p.A*n:], n)
+				floats.MM(transpose1, transpose2, p.End-p.Start, n, k, t.data[p.Start*k:], k, other.data, k, result[p.Start*n:], n)
 			})
 		}
 	} else {
@@ -543,7 +490,7 @@ func (t *Tensor) matMul(other *Tensor, transpose1, transpose2 bool, jobs int) *T
 		result = make([]float32, m*n)
 		for _, p := range partition(m, jobs) {
 			wg.Go(func() {
-				floats.MM(transpose1, transpose2, p.B-p.A, n, k, t.data[p.A:], m, other.data, k, result[p.A*n:], n)
+				floats.MM(transpose1, transpose2, p.End-p.Start, n, k, t.data[p.Start:], m, other.data, k, result[p.Start*n:], n)
 			})
 		}
 	}
@@ -596,63 +543,31 @@ func (t *Tensor) batchMatMul(other *Tensor, transpose1, transpose2 bool, jobs in
 	}
 }
 
-func (t *Tensor) maximum(other *Tensor) {
-	if other.IsScalar() {
-		for i := range t.data {
-			t.data[i] = max(t.data[i], other.data[0])
-		}
-	} else {
-		for i := range t.data {
-			t.data[i] = max(t.data[i], other.data[i])
-		}
+func (t *Tensor) maximum(threshold float32) {
+	for i, v := range t.data {
+		t.data[i] = max(v, threshold)
 	}
 }
 
-func (t *Tensor) gt(other *Tensor) *Tensor {
-	if other.IsScalar() {
-		for i := range t.data {
-			if t.data[i] > other.data[0] {
-				t.data[i] = 1
-			} else {
-				t.data[i] = 0
-			}
-		}
-	} else {
-		for i := range t.data {
-			if t.data[i] > other.data[i] {
-				t.data[i] = 1
-			} else {
-				t.data[i] = 0
-			}
+func (t *Tensor) gt(threshold float32) *Tensor {
+	for i, v := range t.data {
+		if v > threshold {
+			t.data[i] = 1
+		} else {
+			t.data[i] = 0
 		}
 	}
 	return t
 }
 
-func (t *Tensor) transpose() *Tensor {
-	if len(t.shape) < 2 {
-		panic("transpose requires at least 2-D tensor")
+func (t *Tensor) reductionLayout(axis int, keepDim bool) (shape []int, before, width, after int) {
+	shape = slices.Clone(t.shape)
+	if keepDim {
+		shape[axis] = 1
+	} else {
+		shape = slices.Delete(shape, axis, axis+1)
 	}
-	shape := make([]int, 0, len(t.shape))
-	batchSize := 1
-	for i := 0; i < len(t.shape)-2; i++ {
-		batchSize *= t.shape[i]
-		shape = append(shape, t.shape[i])
-	}
-	m, n := t.shape[len(t.shape)-2], t.shape[len(t.shape)-1]
-	shape = append(shape, n, m)
-	data := make([]float32, batchSize*m*n)
-	for b := 0; b < batchSize; b++ {
-		for i := range m {
-			for j := range n {
-				data[b*m*n+j*m+i] = t.data[b*m*n+i*n+j]
-			}
-		}
-	}
-	return &Tensor{
-		data:  data,
-		shape: shape,
-	}
+	return shape, shapeSize(t.shape[:axis]), t.shape[axis], shapeSize(t.shape[axis+1:])
 }
 
 func (t *Tensor) max(axis int, keepDim bool) *Tensor {
@@ -662,22 +577,7 @@ func (t *Tensor) max(axis int, keepDim bool) *Tensor {
 	if len(t.shape) == 1 {
 		return NewScalar(lo.Max(t.data))
 	}
-	shape := make([]int, 0, len(t.shape)-1)
-	a, b, c := 1, 1, 1
-	for i := 0; i < len(t.shape); i++ {
-		if i < axis {
-			shape = append(shape, t.shape[i])
-			a *= t.shape[i]
-		} else if i == axis {
-			if keepDim {
-				shape = append(shape, 1)
-			}
-			b = t.shape[i]
-		} else {
-			shape = append(shape, t.shape[i])
-			c *= t.shape[i]
-		}
-	}
+	shape, a, b, c := t.reductionLayout(axis, keepDim)
 	data := make([]float32, a*c)
 	for i := 0; i < a; i++ {
 		for j := 0; j < c; j++ {
@@ -701,22 +601,7 @@ func (t *Tensor) sum(axis int, keepDim bool) *Tensor {
 	if len(t.shape) == 1 {
 		return NewScalar(lo.Sum(t.data))
 	}
-	shape := make([]int, 0, len(t.shape)-1)
-	a, b, c := 1, 1, 1
-	for i := 0; i < len(t.shape); i++ {
-		if i < axis {
-			shape = append(shape, t.shape[i])
-			a *= t.shape[i]
-		} else if i == axis {
-			if keepDim {
-				shape = append(shape, 1)
-			}
-			b = t.shape[i]
-		} else {
-			shape = append(shape, t.shape[i])
-			c *= t.shape[i]
-		}
-	}
+	shape, a, b, c := t.reductionLayout(axis, keepDim)
 	data := make([]float32, a*c)
 	for i := 0; i < a; i++ {
 		for j := 0; j < c; j++ {
@@ -760,12 +645,16 @@ func (t *Tensor) toPB() *protocol.Tensor {
 	}
 }
 
-func (t *Tensor) fromPB(pb *protocol.Tensor) {
-	t.shape = make([]int, len(pb.Shape))
-	for i := range t.shape {
-		t.shape[i] = int(pb.Shape[i])
+func (t *Tensor) fromPB(pb *protocol.Tensor) error {
+	shape := make([]int, len(pb.Shape))
+	for i, dim := range pb.Shape {
+		shape[i] = int(dim)
 	}
-	t.data = pb.Data
+	if len(pb.Data) != shapeSize(shape) {
+		return fmt.Errorf("shape %v does not match data size %v", shape, len(pb.Data))
+	}
+	t.shape, t.data = shape, pb.Data
+	return nil
 }
 
 func NormalInit(rng *rand.Rand, t *Tensor, mean, std float32) {

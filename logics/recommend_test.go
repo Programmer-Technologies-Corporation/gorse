@@ -326,7 +326,7 @@ func (suite *RecommenderTestSuite) TestExternal() {
 	cfg := config.RecommendConfig{
 		CacheSize: 10,
 		External: []config.ExternalConfig{{
-			Script: fmt.Sprintf(`fetch("%s?user_id=user_1").body`, ts.URL),
+			Script: fmt.Sprintf(`fetch("%s?user_id=" + encodeURIComponent(user_id)).body`, ts.URL),
 			Name:   "test",
 		}},
 	}

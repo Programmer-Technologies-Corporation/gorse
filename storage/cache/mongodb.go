@@ -140,7 +140,7 @@ func (m MongoDB) Scan(work func(string) error) error {
 		}
 	}
 
-	return nil
+	return errors.WithStack(valuesIterator.Err())
 }
 
 func (m MongoDB) Purge() error {
@@ -234,12 +234,8 @@ func (m MongoDB) SearchScores(ctx context.Context, collection, subset string, qu
 		return nil, errors.WithStack(err)
 	}
 	documents := make([]Score, 0)
-	for cur.Next(ctx) {
-		var document Score
-		if err = cur.Decode(&document); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		documents = append(documents, document)
+	if err := cur.All(ctx, &documents); err != nil {
+		return nil, errors.WithStack(err)
 	}
 	return documents, nil
 }
@@ -258,17 +254,17 @@ func (m MongoDB) UpdateScores(ctx context.Context, collections []string, subset 
 	if subset != nil {
 		filter["subset"] = *subset
 	}
-	update := bson.D{}
+	fields := bson.M{}
 	if patch.IsHidden != nil {
-		update = append(update, bson.E{Key: "$set", Value: bson.M{"is_hidden": *patch.IsHidden}})
+		fields["is_hidden"] = *patch.IsHidden
 	}
 	if patch.Categories != nil {
-		update = append(update, bson.E{Key: "$set", Value: bson.M{"categories": patch.Categories}})
+		fields["categories"] = patch.Categories
 	}
 	if patch.Score != nil {
-		update = append(update, bson.E{Key: "$set", Value: bson.M{"score": *patch.Score}})
+		fields["score"] = *patch.Score
 	}
-	_, err := m.client.Database(m.dbName).Collection(m.DocumentTable()).UpdateMany(ctx, filter, update)
+	_, err := m.client.Database(m.dbName).Collection(m.DocumentTable()).UpdateMany(ctx, filter, bson.M{"$set": fields})
 	return errors.WithStack(err)
 }
 
@@ -295,7 +291,7 @@ func (m MongoDB) ScanScores(ctx context.Context, callback func(collection string
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	defer cursor.Close(ctx)
+	defer cursor.Close(context.WithoutCancel(ctx))
 	for cursor.Next(ctx) {
 		// check context cancellation
 		select {
@@ -312,7 +308,7 @@ func (m MongoDB) ScanScores(ctx context.Context, callback func(collection string
 			return errors.WithStack(err)
 		}
 	}
-	return nil
+	return errors.WithStack(cursor.Err())
 }
 
 func (m MongoDB) AddTimeSeriesPoints(ctx context.Context, points []TimeSeriesPoint) error {

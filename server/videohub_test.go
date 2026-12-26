@@ -28,6 +28,7 @@ import (
 
 	"github.com/gorse-io/gorse/common/expression"
 	"github.com/gorse-io/gorse/config"
+	"github.com/gorse-io/gorse/storage"
 	"github.com/gorse-io/gorse/storage/cache"
 	"github.com/gorse-io/gorse/storage/data"
 	"github.com/gorse-io/gorse/storage/vectors"
@@ -398,6 +399,7 @@ func (suite *ServerTestSuite) TestPatchItemLabels() {
 	count, err := suite.VectorClient.CountVectors(ctx, vectors.ItemToItemCollection("neighbors"))
 	suite.NoError(err)
 	suite.Zero(count)
+	suite.Require().NoError(suite.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyItemTime, "a"), time.Now().Add(-time.Hour))))
 	apitest.New().Handler(suite.handler).Patch("/api/item/a/labels").Header("X-API-Key", apiKey).
 		JSON(map[string]any{"embedding": []float64{1, 0}}).
 		Expect(suite.T()).Status(http.StatusOK).End()
@@ -438,12 +440,12 @@ func (suite *ServerTestSuite) TestEmbeddingDimensionsValidation() {
 		{ItemId: "bad", Labels: map[string]any{"embedding": []float64{0, 0, 0}}},
 	}).Expect(suite.T()).Status(http.StatusBadRequest).End()
 	_, err := suite.DataClient.GetItem(suite.T().Context(), "bad")
-	suite.Error(err, "rejected items must not reach the data store")
+	suite.ErrorIs(err, storage.ErrNotFound, "rejected items must not reach the data store")
 	apitest.New().Handler(suite.handler).Post("/api/item").Header("X-API-Key", apiKey).
 		JSON(Item{ItemId: "overflow", Labels: map[string]any{"embedding": []float64{1, 1e6}}}).
 		Expect(suite.T()).Status(http.StatusBadRequest).End()
 	_, err = suite.DataClient.GetItem(suite.T().Context(), "overflow")
-	suite.Error(err, "an embedding outside the FP16 range must not reach the data store")
+	suite.ErrorIs(err, storage.ErrNotFound, "an embedding outside the FP16 range must not reach the data store")
 
 	apitest.New().Handler(suite.handler).Post("/api/item").Header("X-API-Key", apiKey).
 		JSON(Item{ItemId: "bad", Labels: map[string]any{"embedding": []float64{1}}}).

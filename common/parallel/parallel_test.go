@@ -56,22 +56,19 @@ func TestParallel(t *testing.T) {
 
 func TestFor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// multiple threads
-		a := util.RangeInt(10000)
-		b := make([]int, len(a))
-		err := For(t.Context(), len(a), 4, func(jobId int) {
-			b[jobId] = a[jobId]
-			time.Sleep(time.Microsecond)
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, a, b)
-		// single thread
-		err = For(t.Context(), len(a), 1, func(jobId int) {
-			b[jobId] = a[jobId]
-			time.Sleep(time.Microsecond)
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, a, b)
+		a := make([]int, 10000)
+		for i := range a {
+			a[i] = i + 1
+		}
+		for _, workers := range []int{1, 4} {
+			b := make([]int, len(a))
+			err := For(t.Context(), len(a), workers, func(i int) {
+				b[i] = a[i]
+				time.Sleep(time.Microsecond)
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, a, b)
+		}
 	})
 }
 
@@ -95,24 +92,19 @@ func TestForCancel(t *testing.T) {
 
 func TestForEach(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := util.RangeInt(10000)
-		b := make([]int, len(a))
-		// multiple threads
-		err := ForEach(t.Context(), a, 4, func(i, v int) {
-			assert.Equal(t, i, v)
-			b[i] = v
-			time.Sleep(time.Microsecond)
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, a, b)
-		// single thread
-		err = ForEach(t.Context(), a, 1, func(i, v int) {
-			assert.Equal(t, i, v)
-			b[i] = v
-			time.Sleep(time.Microsecond)
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, a, b)
+		a := make([]int, 10000)
+		for i := range a {
+			a[i] = i + 1
+		}
+		for _, workers := range []int{1, 4} {
+			b := make([]int, len(a))
+			err := ForEach(t.Context(), a, workers, func(i, v int) {
+				b[i] = v
+				time.Sleep(time.Microsecond)
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, a, b)
+		}
 	})
 }
 
@@ -131,6 +123,24 @@ func TestForEachCancel(t *testing.T) {
 
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Less(t, int(count.Load()), 1000)
+	})
+}
+
+func TestParallelReportsWorkerPanic(t *testing.T) {
+	for _, workers := range []int{1, 2} {
+		err := Parallel(t.Context(), 1, workers, func(_, _ int) error {
+			panic("failed computation")
+		})
+		assert.ErrorContains(t, err, "job 0: failed computation")
+	}
+}
+
+func TestParallelWorkerPanicsReleaseProducer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		err := Parallel(context.Background(), chanSize+3, 2, func(_, _ int) error {
+			panic("failed computation")
+		})
+		assert.ErrorContains(t, err, "job 0: failed computation")
 	})
 }
 
@@ -189,27 +199,21 @@ func TestSplit(t *testing.T) {
 }
 
 func TestDetachable(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		err := Detachable(t.Context(), 100, 1, 100, func(ctx *Context, jobId int) {
-			ctx.Detach()
-			time.Sleep(time.Second)
-			ctx.Attach()
+	for _, limit := range []int{10, 100} {
+		synctest.Test(t, func(t *testing.T) {
+			var completed atomic.Int32
+			start := time.Now()
+			err := Detachable(t.Context(), 100, 1, limit, func(ctx *Context, jobId int) {
+				ctx.Detach()
+				time.Sleep(time.Second)
+				ctx.Attach()
+				completed.Add(1)
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, int32(100), completed.Load())
+			assert.Equal(t, time.Duration(100/limit)*time.Second, time.Since(start))
 		})
-		assert.NoError(t, err)
-		assert.Less(t, time.Since(start), time.Second*2)
-	})
-
-	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		err := Detachable(t.Context(), 100, 1, 10, func(ctx *Context, jobId int) {
-			ctx.Detach()
-			time.Sleep(time.Second)
-			ctx.Attach()
-		})
-		assert.NoError(t, err)
-		assert.Less(t, time.Since(start), time.Second*11)
-	})
+	}
 }
 
 func TestDetachableCancel(t *testing.T) {

@@ -69,9 +69,6 @@ func (k *FeedbackKey) toString() (string, error) {
 }
 
 func unpack(o any) any {
-	if o == nil {
-		return nil
-	}
 	switch p := o.(type) {
 	case primitive.A:
 		return []any(p)
@@ -365,15 +362,16 @@ func (db *MongoDB) BatchGetItems(ctx context.Context, itemIds []string, opts Get
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	return readMongoItems(ctx, r)
+}
+
+func readMongoItems(ctx context.Context, r *mongo.Cursor) ([]Item, error) {
 	items := make([]Item, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var item Item
-		if err = r.Decode(&item); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		item.Labels = unpack(item.Labels)
-		items = append(items, item)
+	if err := r.All(ctx, &items); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	for i := range items {
+		items[i].Labels = unpack(items[i].Labels)
 	}
 	return items, nil
 }
@@ -478,15 +476,9 @@ func (db *MongoDB) GetItems(ctx context.Context, cursor string, n int, timeLimit
 	if err != nil {
 		return "", nil, err
 	}
-	items := make([]Item, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var item Item
-		if err = r.Decode(&item); err != nil {
-			return "", nil, err
-		}
-		item.Labels = unpack(item.Labels)
-		items = append(items, item)
+	items, err := readMongoItems(ctx, r)
+	if err != nil {
+		return "", nil, err
 	}
 	if len(items) == n {
 		cursor = items[n-1].ItemId
@@ -513,17 +505,7 @@ func (db *MongoDB) GetLatestItems(ctx context.Context, n int, categories []strin
 	if err != nil {
 		return nil, err
 	}
-	items := make([]Item, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var item Item
-		if err = r.Decode(&item); err != nil {
-			return nil, err
-		}
-		item.Labels = unpack(item.Labels)
-		items = append(items, item)
-	}
-	return items, nil
+	return readMongoItems(ctx, r)
 }
 
 // GetItemStream read items from MongoDB by stream.
@@ -568,27 +550,22 @@ func (db *MongoDB) GetItemFeedback(ctx context.Context, itemId string, feedbackT
 		"timestamp":          bson.M{"$lte": time.Now()},
 	}
 	if len(feedbackTypes) > 0 {
-		var conditions []bson.M
-		for _, feedbackType := range feedbackTypes {
-			conditions = append(conditions, bson.M{
-				"feedbackkey.feedbacktype": bson.M{"$eq": feedbackType},
-			})
-		}
-		filter["$or"] = conditions
+		filter["feedbackkey.feedbacktype"] = bson.M{"$in": feedbackTypes}
 	}
 	r, err = c.Find(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
+	return readMongoFeedback(ctx, r)
+}
+
+func readMongoFeedback(ctx context.Context, r *mongo.Cursor) ([]Feedback, error) {
 	feedbacks := make([]Feedback, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var feedback Feedback
-		if err = r.Decode(&feedback); err != nil {
-			return nil, err
-		}
-		feedback.Labels = unpack(feedback.Labels)
-		feedbacks = append(feedbacks, feedback)
+	if err := r.All(ctx, &feedbacks); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	for i := range feedbacks {
+		feedbacks[i].Labels = unpack(feedbacks[i].Labels)
 	}
 	return feedbacks, nil
 }
@@ -672,14 +649,11 @@ func (db *MongoDB) GetUsers(ctx context.Context, cursor string, n int) (string, 
 		return "", nil, err
 	}
 	users := make([]User, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var user User
-		if err = r.Decode(&user); err != nil {
-			return "", nil, err
-		}
-		user.Labels = unpack(user.Labels)
-		users = append(users, user)
+	if err := r.All(ctx, &users); err != nil {
+		return "", nil, errors.WithStack(err)
+	}
+	for i := range users {
+		users[i].Labels = unpack(users[i].Labels)
 	}
 	if len(users) == n {
 		cursor = users[n-1].UserId
@@ -738,17 +712,7 @@ func (db *MongoDB) GetUserFeedback(ctx context.Context, userId string, endTime *
 	if err != nil {
 		return nil, err
 	}
-	feedbacks := make([]Feedback, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var feedback Feedback
-		if err = r.Decode(&feedback); err != nil {
-			return nil, err
-		}
-		feedback.Labels = unpack(feedback.Labels)
-		feedbacks = append(feedbacks, feedback)
-	}
-	return feedbacks, nil
+	return readMongoFeedback(ctx, r)
 }
 
 // BatchInsertFeedback returns multiple feedback into MongoDB.
@@ -861,6 +825,20 @@ func (db *MongoDB) BatchInsertFeedback(ctx context.Context, feedback []Feedback,
 	return errors.WithStack(err)
 }
 
+func addFeedbackTimeFilter(filter bson.M, beginTime, endTime *time.Time) {
+	if beginTime == nil && endTime == nil {
+		return
+	}
+	bounds := bson.M{}
+	if beginTime != nil {
+		bounds["$gt"] = *beginTime
+	}
+	if endTime != nil {
+		bounds["$lte"] = *endTime
+	}
+	filter["timestamp"] = bounds
+}
+
 // GetFeedback returns multiple feedback from MongoDB.
 func (db *MongoDB) GetFeedback(ctx context.Context, cursor string, n int, beginTime, endTime *time.Time, feedbackTypes ...string) (string, []Feedback, error) {
 	buf, err := base64.StdEncoding.DecodeString(cursor)
@@ -882,36 +860,16 @@ func (db *MongoDB) GetFeedback(ctx context.Context, cursor string, n int, beginT
 	}
 	// pass feedback type to filter
 	if len(feedbackTypes) > 0 {
-		var conditions []bson.M
-		for _, feedbackType := range feedbackTypes {
-			conditions = append(conditions, bson.M{
-				"feedbackkey.feedbacktype": bson.M{"$eq": feedbackType},
-			})
-		}
-		filter["$or"] = conditions
+		filter["feedbackkey.feedbacktype"] = bson.M{"$in": feedbackTypes}
 	}
-	// pass time limit to filter
-	timestampConditions := bson.M{}
-	if beginTime != nil {
-		timestampConditions["$gt"] = *beginTime
-	}
-	if endTime != nil {
-		timestampConditions["$lte"] = *endTime
-	}
-	filter["timestamp"] = timestampConditions
+	addFeedbackTimeFilter(filter, beginTime, endTime)
 	r, err := c.Find(ctx, filter, opt)
 	if err != nil {
 		return "", nil, err
 	}
-	feedbacks := make([]Feedback, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var feedback Feedback
-		if err = r.Decode(&feedback); err != nil {
-			return "", nil, err
-		}
-		feedback.Labels = unpack(feedback.Labels)
-		feedbacks = append(feedbacks, feedback)
+	feedbacks, err := readMongoFeedback(ctx, r)
+	if err != nil {
+		return "", nil, err
 	}
 	if len(feedbacks) == n {
 		cursor, err = feedbacks[n-1].toString()
@@ -944,17 +902,7 @@ func (db *MongoDB) GetFeedbackStream(ctx context.Context, batchSize int, scanOpt
 			}
 			filter["$or"] = conditions
 		}
-		// pass time limit to filter
-		if scan.BeginTime != nil || scan.EndTime != nil {
-			timestampConditions := bson.M{}
-			if scan.BeginTime != nil {
-				timestampConditions["$gt"] = *scan.BeginTime
-			}
-			if scan.EndTime != nil {
-				timestampConditions["$lte"] = *scan.EndTime
-			}
-			filter["timestamp"] = timestampConditions
-		}
+		addFeedbackTimeFilter(filter, scan.BeginTime, scan.EndTime)
 		// pass user id to filter
 		if scan.BeginUserId != nil || scan.EndUserId != nil {
 			userIdConditions := bson.M{}
@@ -1005,29 +953,13 @@ func (db *MongoDB) GetUserItemFeedback(ctx context.Context, userId, itemId strin
 		"feedbackkey.itemid": bson.M{"$eq": itemId},
 	}
 	if len(feedbackTypes) > 0 {
-		var conditions []bson.M
-		for _, feedbackType := range feedbackTypes {
-			conditions = append(conditions, bson.M{
-				"feedbackkey.feedbacktype": bson.M{"$eq": feedbackType},
-			})
-		}
-		filter["$or"] = conditions
+		filter["feedbackkey.feedbacktype"] = bson.M{"$in": feedbackTypes}
 	}
 	r, err := c.Find(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
-	feedbacks := make([]Feedback, 0)
-	defer r.Close(ctx)
-	for r.Next(ctx) {
-		var feedback Feedback
-		if err = r.Decode(&feedback); err != nil {
-			return nil, err
-		}
-		feedback.Labels = unpack(feedback.Labels)
-		feedbacks = append(feedbacks, feedback)
-	}
-	return feedbacks, nil
+	return readMongoFeedback(ctx, r)
 }
 
 // DeleteUserItemFeedback deletes a feedback return the user id and item id from MongoDB.

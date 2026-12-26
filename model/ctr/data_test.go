@@ -65,6 +65,7 @@ func TestConvertLabels(t *testing.T) {
 	}, features)
 
 	// numerical features
+	assert.Equal(t, []Label{{Name: "views.", Value: 3.5}}, ConvertLabels(map[string]any{"views": float64(3.5)}))
 	features = ConvertLabels(json.Number("1"))
 	assert.Equal(t, []Label{{Name: "", Value: 1}}, features)
 	features = ConvertLabels(map[string]any{"city": "wenzhou", "tags": json.Number("0.5")})
@@ -78,6 +79,22 @@ func TestConvertLabels(t *testing.T) {
 	assert.Empty(t, features)
 	features = ConvertLabels(map[string]any{"city": "wenzhou", "tags": []any{float64(1), float64(2), float64(3)}})
 	assert.ElementsMatch(t, []Label{{Name: "city.wenzhou", Value: 1}}, features)
+}
+
+func TestEmptyChildrenPreserveFeatures(t *testing.T) {
+	labels := []Label{{Name: "city.wenzhou", Value: 1}}
+	embeddings := []Embedding{{Name: "profile", Value: floats.FromFloat32([]float32{1})}}
+	for _, child := range []any{nil, []any{}} {
+		assert.Equal(t, labels, convertLabels(labels, "empty.", child))
+		assert.Equal(t, embeddings, convertEmbeddings(embeddings, "empty", child))
+	}
+}
+
+func TestConvertJSONNumberEmbeddings(t *testing.T) {
+	want := []Embedding{{Value: floats.FromFloat32([]float32{1, -2.5, 3})}}
+	assert.Equal(t, want, ConvertEmbeddings([]any{json.Number("1"), json.Number("-2.5"), json.Number("3")}))
+	assert.Equal(t, want, ConvertEmbeddings([]any{1, json.Number("-2.5"), float64(3)}))
+	assert.Empty(t, ConvertEmbeddings([]any{1, json.Number("invalid"), 3}))
 }
 
 func TestConvertEmbeddings(t *testing.T) {
@@ -151,7 +168,7 @@ func TestLoadDataFromBuiltIn(t *testing.T) {
 func TestDataset_Split(t *testing.T) {
 	// create dataset
 	unifiedIndex := dataset.NewUnifiedMapIndexBuilder()
-	dataSet := NewMapIndexDataset()
+	dataSet := new(Dataset)
 	numUsers, numItems := 5, 6
 	for i := range numUsers {
 		unifiedIndex.AddUser(fmt.Sprintf("user%v", i))

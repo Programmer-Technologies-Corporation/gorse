@@ -20,7 +20,6 @@ import (
 
 	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
-	"github.com/gorse-io/gorse/common/util"
 	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/worker"
 	"github.com/spf13/cobra"
@@ -30,45 +29,28 @@ import (
 var workerCommand = &cobra.Command{
 	Use:   "gorse-worker",
 	Short: "The worker node of gorse recommender system.",
-	Run: func(cmd *cobra.Command, args []string) {
-		// show version
+	RunE: func(cmd *cobra.Command, args []string) error {
 		showVersion, _ := cmd.PersistentFlags().GetBool("version")
 		if showVersion {
 			fmt.Println(version.BuildInfo())
-			return
+			return nil
 		}
 		masterHost, _ := cmd.PersistentFlags().GetString("master-host")
 		masterPort, _ := cmd.PersistentFlags().GetInt("master-port")
 		httpHost, _ := cmd.PersistentFlags().GetString("http-host")
 		httpPort, _ := cmd.PersistentFlags().GetInt("http-port")
 		workingJobs, _ := cmd.PersistentFlags().GetInt("jobs")
-		// setup logger
 		debug, _ := cmd.PersistentFlags().GetBool("debug")
 		log.SetLogger(cmd.PersistentFlags(), debug)
-		// create worker
-		cachePath, _ := cmd.PersistentFlags().GetString("cache-path")
-		caFile, _ := cmd.PersistentFlags().GetString("ssl-ca")
-		certFile, _ := cmd.PersistentFlags().GetString("ssl-cert")
-		keyFile, _ := cmd.PersistentFlags().GetString("ssl-key")
-		var tlsConfig *util.TLSConfig
-		if caFile != "" && certFile != "" && keyFile != "" {
-			tlsConfig = &util.TLSConfig{
-				SSLCA:   caFile,
-				SSLCert: certFile,
-				SSLKey:  keyFile,
-			}
-		} else if caFile == "" && certFile == "" && keyFile == "" {
-			tlsConfig = nil
-		} else {
-			log.Logger().Fatal("incomplete SSL configuration",
-				zap.String("ssl_ca", caFile),
-				zap.String("ssl_cert", certFile),
-				zap.String("ssl_key", keyFile))
+		tlsConfig, err := cluster.TLSConfig(cmd.PersistentFlags())
+		if err != nil {
+			return err
 		}
 		interval, _ := cmd.PersistentFlags().GetDuration("interval")
-		w := worker.NewWorker(masterHost, masterPort, httpHost, httpPort, workingJobs, cachePath, tlsConfig, interval)
+		w := worker.NewWorker(masterHost, masterPort, httpHost, httpPort, workingJobs, "", tlsConfig, interval)
 		cluster.Serve(w)
 		log.Logger().Info("stop gorse worker successfully")
+		return nil
 	},
 }
 
@@ -81,10 +63,9 @@ func init() {
 	workerCommand.PersistentFlags().Int("http-port", 8089, "port for Prometheus metrics export")
 	workerCommand.PersistentFlags().Bool("debug", false, "use debug log mode")
 	workerCommand.PersistentFlags().IntP("jobs", "j", 1, "number of working jobs.")
-	workerCommand.PersistentFlags().String("cache-path", "worker_cache.data", "path of cache file")
-	workerCommand.PersistentFlags().String("ssl-ca", "", "path of SSL CA")
-	workerCommand.PersistentFlags().String("ssl-cert", "", "path to SSL certificate")
-	workerCommand.PersistentFlags().String("ssl-key", "", "path to SSL key")
+	workerCommand.PersistentFlags().String("cache-path", "", "unused")
+	_ = workerCommand.PersistentFlags().MarkDeprecated("cache-path", "this node does not use a local cache file")
+	cluster.AddTLSFlags(workerCommand.PersistentFlags())
 	workerCommand.PersistentFlags().Duration("interval", time.Minute, "interval between checking users")
 }
 

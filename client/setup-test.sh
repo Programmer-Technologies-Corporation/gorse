@@ -46,7 +46,7 @@ if [ $attempt -ge $max_attempts ]; then
 fi
 
 # Import MovieLens 100k dataset
-curl -X POST "http://localhost:8088/api/restore" --data-binary "@./ml-100k.bin"
+curl -fsS -X POST "http://localhost:8088/api/restore" --data-binary "@./ml-100k.bin"
 
 # Restart Gorse to apply changes
 docker compose restart master

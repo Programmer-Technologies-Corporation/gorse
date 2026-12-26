@@ -16,10 +16,11 @@ package meta
 
 import (
 	"fmt"
-	"github.com/gorse-io/gorse/common/log"
-	"github.com/stretchr/testify/suite"
 	"testing"
 	"time"
+
+	"github.com/gorse-io/gorse/common/log"
+	"github.com/stretchr/testify/suite"
 )
 
 type SQLiteTestSuite struct {
@@ -44,6 +45,21 @@ func (suite *SQLiteTestSuite) SetupTest() {
 
 func (suite *SQLiteTestSuite) TearDownTest() {
 	suite.NoError(suite.Close())
+}
+
+func (suite *SQLiteTestSuite) TestListNodesRejectsPartialResults() {
+	suite.Require().NoError(suite.UpdateNode(&Node{UUID: "first", UpdateTime: time.Now().Add(time.Hour)}))
+	db := suite.Database.(*SQLite).db
+	_, err := db.Exec(`
+ALTER TABLE nodes RENAME TO source_nodes;
+CREATE VIEW nodes AS
+SELECT * FROM source_nodes
+UNION ALL SELECT json('invalid'), hostname, type, version, update_time FROM source_nodes;`)
+	suite.Require().NoError(err)
+
+	nodes, err := suite.ListNodes()
+	suite.ErrorContains(err, "malformed JSON")
+	suite.Nil(nodes)
 }
 
 func TestSQLite(t *testing.T) {

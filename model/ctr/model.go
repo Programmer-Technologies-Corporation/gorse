@@ -139,8 +139,7 @@ func UnmarshalModel(r io.Reader) (FactorizationMachines, error) {
 	switch header {
 	case headerAFM, headerAFM2:
 		var fm AFM
-		fm.autoScale = header == headerAFM2
-		if err := fm.Unmarshal(r); err != nil {
+		if err := fm.unmarshal(r, header); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		return &fm, nil

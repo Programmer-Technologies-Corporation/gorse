@@ -89,7 +89,6 @@ func (rng RandomGenerator) Sample(low, high, n int, exclude ...mapset.Set[int]) 
 		for i := low; i < high; i++ {
 			if !excludeSet.Contains(i) {
 				sampled = append(sampled, i)
-				excludeSet.Add(i)
 			}
 		}
 	} else {
@@ -116,7 +115,6 @@ func (rng RandomGenerator) SampleInt32(low, high int32, n int, exclude ...mapset
 		for i := low; i < high; i++ {
 			if !excludeSet.Contains(i) {
 				sampled = append(sampled, i)
-				excludeSet.Add(i)
 			}
 		}
 	} else {

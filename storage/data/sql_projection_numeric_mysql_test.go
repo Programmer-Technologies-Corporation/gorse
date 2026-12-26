@@ -51,7 +51,7 @@ func TestMySQLNumericProjectionWriteExperiment(t *testing.T) {
 			logged++
 		}
 	}
-	snapshot := func() (uint64, map[string]uint64) {
+	snapshot := func() (string, uint64, map[string]uint64) {
 		var file, a, b, c string
 		var position uint64
 		require.NoError(t, db.QueryRow("SHOW MASTER STATUS").Scan(&file, &position, &a, &b, &c))
@@ -66,11 +66,11 @@ func TestMySQLNumericProjectionWriteExperiment(t *testing.T) {
 			stats[key] = value
 		}
 		require.NoError(t, rows.Err())
-		return position, stats
+		return file, position, stats
 	}
 	results := []map[string]any{}
 	for _, mode := range []string{"ordinary_identical", "patch_identical", "ordinary_actual_change"} {
-		before, statsBefore := snapshot()
+		beforeFile, before, statsBefore := snapshot()
 		start := time.Now()
 		var decisions map[string]float64
 		work := func() {
@@ -97,9 +97,13 @@ func TestMySQLNumericProjectionWriteExperiment(t *testing.T) {
 			decisions = countProjectionCommits(t, work)
 		}
 		elapsed := time.Since(start).Seconds()
-		after, statsAfter := snapshot()
+		afterFile, after, statsAfter := snapshot()
+		require.Equal(t, beforeFile, afterFile, "%s: binlog rotated during sample", mode)
+		require.GreaterOrEqual(t, after, before, "%s: binlog position decreased", mode)
 		delta := map[string]uint64{}
 		for key, value := range statsAfter {
+			require.Contains(t, statsBefore, key)
+			require.GreaterOrEqual(t, value, statsBefore[key], "%s: %s decreased", mode, key)
 			delta[key] = value - statsBefore[key]
 		}
 		results = append(results, map[string]any{"mode": mode, "operations": 500, "seconds": elapsed, "binlog_bytes": after - before, "status_delta": delta, "projection_decisions": decisions})

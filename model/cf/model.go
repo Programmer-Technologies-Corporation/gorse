@@ -103,16 +103,10 @@ type MatrixFactorization interface {
 	internalPredict(userIndex, itemIndex int32) float32
 	// GetUserIndex returns user index.
 	GetUserIndex() *dataset.FreqDict
-	// GetItemIndex returns item index.
-	GetItemIndex() *dataset.FreqDict
 	// IsUserPredictable returns false if user has no feedback and its embedding vector never be trained.
 	IsUserPredictable(userIndex int32) bool
 	// IsItemPredictable returns false if item has no feedback and its embedding vector never be trained.
 	IsItemPredictable(itemIndex int32) bool
-	// Marshal model into byte stream.
-	Marshal(w io.Writer) error
-	// Unmarshal model from byte stream.
-	Unmarshal(r io.Reader) error
 }
 
 type BaseMatrixFactorization struct {
@@ -444,7 +438,6 @@ func (bpr *BPR) Fit(ctx context.Context, trainSet, valSet dataset.CFSplit, confi
 	for epoch := 1; epoch <= bpr.nEpochs; epoch++ {
 		fitStart := time.Now()
 		// Training epoch
-		cost := make([]float32, config.Jobs)
 		if err := parallel.Parallel(ctx, trainSet.CountFeedback(), config.Jobs, func(workerId, _ int) error {
 			// Select a user
 			var userIndex int32
@@ -467,7 +460,6 @@ func (bpr *BPR) Fit(ctx context.Context, trainSet, valSet dataset.CFSplit, confi
 				}
 			}
 			diff := bpr.internalPredict(userIndex, posIndex) - bpr.internalPredict(userIndex, negIndex)
-			cost[workerId] += math32.Log1p(math32.Exp(-diff))
 			grad := math32.Exp(-diff) / (1.0 + math32.Exp(-diff))
 			// Pairwise update
 			copy(userFactor[workerId], bpr.UserFactor[userIndex])

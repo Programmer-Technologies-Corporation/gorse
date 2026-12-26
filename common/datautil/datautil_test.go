@@ -15,9 +15,27 @@
 package datautil
 
 import (
-	"github.com/stretchr/testify/assert"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
+
+func TestEnsureDatasetDownloadFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	tmp, dst := t.TempDir(), t.TempDir()
+	target := filepath.Join(dst, "example")
+	assert.ErrorContains(t, EnsureDataset(server.URL, tmp, dst, target), "503 Service Unavailable")
+	server.Close()
+	var transport *url.Error
+	assert.ErrorAs(t, EnsureDataset(server.URL, tmp, dst, target), &transport)
+	assert.NoDirExists(t, target)
+}
 
 func TestLoadIris(t *testing.T) {
 	data, target, err := LoadIris()

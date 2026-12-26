@@ -18,18 +18,39 @@ import (
 	"math"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/gorse-io/gorse/common/floats"
 	"github.com/gorse-io/gorse/dataset"
 	"github.com/gorse-io/gorse/model"
+	"github.com/gorse-io/gorse/storage/data"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const benchDelta = 0.01
 
-func newFitConfig(_ int) *FitConfig {
-	cfg := NewFitConfig().SetVerbose(1).SetJobs(runtime.NumCPU())
-	return cfg
+func newFitConfig() *FitConfig {
+	return NewFitConfig().SetVerbose(1).SetJobs(runtime.NumCPU())
+}
+
+func TestBPRPredictabilityRoundTrip(t *testing.T) {
+	train := dataset.NewDataset(time.Now(), 0, 0)
+	for _, id := range []string{"a", "b"} {
+		train.AddUser(data.User{UserId: id})
+		train.AddItem(data.Item{ItemId: id})
+	}
+	train.AddFeedback("a", "b", time.Time{})
+	m := NewBPR(nil)
+	m.Init(train)
+	var buf bytes.Buffer
+	require.NoError(t, MarshalModel(&buf, m))
+	restored, err := UnmarshalModel(&buf)
+	require.NoError(t, err)
+	assert.True(t, restored.IsUserPredictable(restored.GetUserIndex().Id("a")))
+	assert.False(t, restored.IsUserPredictable(restored.GetUserIndex().Id("b")))
+	assert.False(t, restored.IsItemPredictable(restored.GetItemIndex().Id("a")))
+	assert.True(t, restored.IsItemPredictable(restored.GetItemIndex().Id("b")))
 }
 
 func TestBPR_MovieLens(t *testing.T) {
@@ -43,7 +64,7 @@ func TestBPR_MovieLens(t *testing.T) {
 		model.InitMean:   0,
 		model.InitStdDev: 0.001,
 	})
-	fitConfig := newFitConfig(30)
+	fitConfig := newFitConfig()
 	score := m.Fit(t.Context(), trainSet, testSet, fitConfig)
 	assert.InDelta(t, 0.36, score.NDCG, benchDelta)
 	assert.Equal(t, trainSet.GetUserDict(), m.GetUserIndex())
@@ -65,30 +86,15 @@ func TestBPR_MovieLens(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, m.Params, tmp.GetParams())
 	assert.Equal(t, m.Predict("1", "1"), tmp.Predict("1", "1"))
-	assert.True(t, m.IsUserPredictable(1))
-	assert.True(t, m.IsItemPredictable(1))
-	assert.False(t, m.IsUserPredictable(math.MaxInt32))
-	assert.False(t, m.IsItemPredictable(math.MaxInt32))
+	assert.True(t, tmp.IsUserPredictable(1))
+	assert.True(t, tmp.IsItemPredictable(1))
+	assert.False(t, tmp.IsUserPredictable(math.MaxInt32))
+	assert.False(t, tmp.IsItemPredictable(math.MaxInt32))
 
 	// test clear
 	m.Clear()
 	assert.True(t, m.Invalid())
 }
-
-//func TestBPR_Pinterest(t *testing.T) {
-//	trainSet, testSet, err := LoadDataFromBuiltIn("pinterest-20")
-//	assert.NoError(t, err)
-//	m := NewBPR(model.Params{
-//		model.NFactors:   8,
-//		model.Reg:        0.005,
-//		model.Lr:         0.05,
-//		model.NEpochs:    50,
-//		model.InitMean:   0,
-//		model.InitStdDev: 0.001,
-//	})
-//	score := m.Fit(trainSet, testSet, fitConfig)
-//	assertEpsilon(t, 0.53, score.NDCG, benchDelta)
-//}
 
 func TestCCD_MovieLens(t *testing.T) {
 	trainSet, testSet, err := dataset.LoadDataFromBuiltIn("ml-1m")
@@ -99,7 +105,7 @@ func TestCCD_MovieLens(t *testing.T) {
 		model.NEpochs:  30,
 		model.Alpha:    0.05,
 	})
-	fitConfig := newFitConfig(30)
+	fitConfig := newFitConfig()
 	score := m.Fit(t.Context(), trainSet, testSet, fitConfig)
 	assert.InDelta(t, 0.36, score.NDCG, benchDelta)
 
@@ -120,17 +126,3 @@ func TestCCD_MovieLens(t *testing.T) {
 	m.Clear()
 	assert.True(t, m.Invalid())
 }
-
-//func TestCCD_Pinterest(t *testing.T) {
-//	trainSet, testSet, err := LoadDataFromBuiltIn("pinterest-20")
-//	assert.NoError(t, err)
-//	m := NewALS(model.Params{
-//		model.NFactors:   8,
-//		model.Reg:        0.01,
-//		model.NEpochs:    20,
-//		model.InitStdDev: 0.01,
-//		model.Alpha:      0.001,
-//	})
-//	score := m.Fit(trainSet, testSet, fitConfig)
-//	assertEpsilon(t, 0.52, score.NDCG, benchDelta)
-//}

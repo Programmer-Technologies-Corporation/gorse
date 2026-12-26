@@ -19,6 +19,7 @@ import (
 	"container/heap"
 	"encoding/binary"
 	"io"
+	"slices"
 
 	"github.com/chewxy/math32"
 	mapset "github.com/deckarep/golang-set/v2"
@@ -92,7 +93,7 @@ func (p *PriorityQueue) Push(v int32, weight float32) {
 }
 
 // Pop removes the element with the highest priority from the queue and returns it.
-// In case of an empty queue, an error is returned.
+// Pop panics if the queue is empty.
 func (p *PriorityQueue) Pop() (int32, float32) {
 	item := heap.Pop(&p._heap).(Elem[int32, float32])
 	return item.Value, item.Weight
@@ -115,10 +116,10 @@ func (p *PriorityQueue) Elems() []Elem[int32, float32] {
 }
 
 func (p *PriorityQueue) Clone() *PriorityQueue {
-	pq := NewPriorityQueue(p.desc)
-	pq.elems = make([]Elem[int32, float32], p.Len())
-	copy(pq.elems, p.elems)
-	return pq
+	return &PriorityQueue{
+		_heap:  _heap[int32, float32]{desc: p.desc, elems: slices.Clone(p.elems)},
+		lookup: p.lookup.Clone(),
+	}
 }
 
 func (p *PriorityQueue) Reverse() *PriorityQueue {

@@ -20,6 +20,9 @@ import (
 	"testing"
 
 	"github.com/gorse-io/gorse/common/log"
+	"github.com/gorse-io/gorse/protocol"
+	"github.com/gorse-io/gorse/storage"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -29,6 +32,7 @@ type ProxyTestSuite struct {
 	baseTestSuite
 	sqlite     Database
 	server     *ProxyServer
+	serveErr   chan error
 	clientConn *grpc.ClientConn
 }
 
@@ -46,9 +50,9 @@ func (suite *ProxyTestSuite) SetupSuite() {
 	lis, err := net.Listen("tcp", "localhost:0")
 	suite.NoError(err)
 	suite.server = NewProxyServer(suite.sqlite)
+	suite.serveErr = make(chan error, 1)
 	go func() {
-		err = suite.server.Serve(lis)
-		suite.NoError(err)
+		suite.serveErr <- suite.server.Serve(lis)
 	}()
 	// create proxy client
 	suite.clientConn, err = grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -58,6 +62,7 @@ func (suite *ProxyTestSuite) SetupSuite() {
 
 func (suite *ProxyTestSuite) TearDownSuite() {
 	suite.server.Stop()
+	suite.NoError(<-suite.serveErr)
 	suite.NoError(suite.clientConn.Close())
 	suite.NoError(suite.sqlite.Close())
 }
@@ -85,6 +90,13 @@ func (suite *ProxyTestSuite) TestPurge() {
 
 func (suite *ProxyTestSuite) TestScan() {
 	suite.T().Skip()
+}
+
+func TestProxyGetPropagatesDatabaseFailure(t *testing.T) {
+	server := NewProxyServer(NoDatabase{})
+	response, err := server.Get(t.Context(), &protocol.GetRequest{Name: "missing"})
+	require.ErrorIs(t, err, storage.ErrNoDatabase)
+	require.Nil(t, response)
 }
 
 func TestProxy(t *testing.T) {

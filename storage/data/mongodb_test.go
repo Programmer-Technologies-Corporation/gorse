@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 )
 
 var (
@@ -45,10 +46,7 @@ func (suite *MongoTestSuite) SetupSuite() {
 	suite.NoError(err)
 	dbName := "gorse_data_test"
 	databaseComm := suite.getMongoDB()
-	err = databaseComm.client.Database(dbName).Drop(ctx)
-	if err == nil {
-		suite.T().Log("delete existed database:", dbName)
-	}
+	suite.Require().NoError(databaseComm.client.Database(dbName).Drop(ctx))
 	err = suite.Close()
 	suite.NoError(err)
 	// create schema
@@ -64,6 +62,60 @@ func (suite *MongoTestSuite) getMongoDB() *MongoDB {
 	mongoDatabase, ok = suite.Database.(*MongoDB)
 	suite.True(ok)
 	return mongoDatabase
+}
+
+func TestMongoListReadsRejectTruncatedCursor(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	mt.Run("failed getMore", func(mt *mtest.T) {
+		ctx := mt.Context()
+		db := &MongoDB{client: mt.Client, dbName: "test"}
+		failAfterFirst := func(collection string) {
+			mt.ClearMockResponses()
+			mt.AddMockResponses(
+				mtest.CreateCursorResponse(42, "test."+collection, mtest.FirstBatch, bson.D{{Key: "userid", Value: "u"}, {Key: "itemid", Value: "i"}}),
+				mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 43, Message: "lost cursor"}),
+			)
+		}
+		failAfterFirst(db.ItemsTable())
+		cursor, items, err := db.GetItems(ctx, "", 2, nil)
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, cursor)
+		require.Empty(mt, items)
+
+		failAfterFirst(db.UsersTable())
+		cursor, users, err := db.GetUsers(ctx, "", 2)
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, cursor)
+		require.Empty(mt, users)
+
+		failAfterFirst(db.FeedbackTable())
+		cursor, feedback, err := db.GetFeedback(ctx, "", 2, nil, nil)
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, cursor)
+		require.Empty(mt, feedback)
+
+		failAfterFirst(db.ItemsTable())
+		items, err = db.BatchGetItems(ctx, []string{"i", "j"}, GetOptions{})
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, items)
+		failAfterFirst(db.ItemsTable())
+		items, err = db.GetLatestItems(ctx, 2, nil, nil)
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, items)
+
+		failAfterFirst(db.FeedbackTable())
+		feedback, err = db.GetItemFeedback(ctx, "i")
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, feedback)
+		failAfterFirst(db.FeedbackTable())
+		feedback, err = db.GetUserFeedback(ctx, "u", nil)
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, feedback)
+		failAfterFirst(db.FeedbackTable())
+		feedback, err = db.GetUserItemFeedback(ctx, "u", "i")
+		require.ErrorContains(mt, err, "lost cursor")
+		require.Empty(mt, feedback)
+	})
 }
 
 func TestMongo(t *testing.T) {

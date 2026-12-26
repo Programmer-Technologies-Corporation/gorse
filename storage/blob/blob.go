@@ -34,6 +34,7 @@ import (
 
 type Store interface {
 	Open(name string) (io.ReadCloser, error)
+	// Close waits for persistence and returns its final error. The channel signals completion only.
 	Create(name string) (io.WriteCloser, chan struct{}, error)
 	List() ([]string, error)
 	Remove(name string) error
@@ -103,9 +104,13 @@ func (s *MasterStoreServer) UploadBlob(stream grpc.ClientStreamingServer[protoco
 	if err != nil {
 		return err
 	}
-	defer func(file *os.File) {
-		_ = file.Close()
-	}(file)
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = file.Close()
+			_ = os.Remove(file.Name())
+		}
+	}()
 	// Write data
 	var (
 		name      string
@@ -147,6 +152,7 @@ func (s *MasterStoreServer) UploadBlob(stream grpc.ClientStreamingServer[protoco
 	if err != nil {
 		return err
 	}
+	renamed = true
 	return stream.SendAndClose(&protocol.UploadBlobResponse{})
 }
 
@@ -181,15 +187,9 @@ func (s *MasterStoreServer) DownloadBlob(request *protocol.DownloadBlobRequest, 
 }
 
 func (s *MasterStoreServer) ListBlobs(ctx context.Context, request *protocol.ListBlobsRequest) (*protocol.ListBlobsResponse, error) {
-	files, err := os.ReadDir(s.dir)
+	names, err := NewPOSIX(s.dir).List()
 	if err != nil {
 		return nil, err
-	}
-	var names []string
-	for _, file := range files {
-		if !file.IsDir() {
-			names = append(names, file.Name())
-		}
 	}
 	return &protocol.ListBlobsResponse{Names: names}, nil
 }
@@ -233,41 +233,66 @@ func (c *MasterStoreClient) Open(name string) (io.ReadCloser, error) {
 	return pr, nil
 }
 
+type uploadWriter struct {
+	*io.PipeWriter
+	done chan struct{}
+	err  error
+}
+
+func (w *uploadWriter) Close() error {
+	_ = w.PipeWriter.Close()
+	<-w.done
+	return w.err
+}
+
+func startUpload(upload func(io.Reader) error) (io.WriteCloser, chan struct{}, error) {
+	reader, writer := io.Pipe()
+	w := &uploadWriter{PipeWriter: writer, done: make(chan struct{})}
+	go func() {
+		w.err = upload(reader)
+		// Unblock any active Write if the destination failed before consuming the input.
+		_ = reader.CloseWithError(w.err)
+		close(w.done)
+	}()
+	return w, w.done, nil
+}
+
 func (c *MasterStoreClient) Create(name string) (io.WriteCloser, chan struct{}, error) {
-	stream, err := c.client.UploadBlob(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := c.client.UploadBlob(ctx)
 	if err != nil {
+		cancel()
 		return nil, nil, err
 	}
-	done := make(chan struct{})
-	pr, pw := io.Pipe()
-	go func() {
-		defer close(done)
+	return startUpload(func(reader io.Reader) error {
+		defer cancel()
+		timestamp := timestamppb.Now()
 		for {
-			data := make([]byte, 1024*1024*4)
-			n, err := pr.Read(data)
+			// Leave room for the envelope under gRPC's default 4 MiB message limit.
+			data := make([]byte, 1024*1024)
+			n, err := reader.Read(data)
+			if errors.Is(err, io.EOF) {
+				break
+			}
 			if err != nil {
+				return err
+			}
+			if err := stream.Send(&protocol.UploadBlobRequest{
+				Name: name, Timestamp: timestamp, Data: data[:n],
+			}); err != nil {
 				if errors.Is(err, io.EOF) {
-					break
+					// The server's final status is available through CloseAndRecv.
+					if _, finalErr := stream.CloseAndRecv(); finalErr != nil {
+						return finalErr
+					}
+					return io.ErrUnexpectedEOF
 				}
-				log.Logger().Error("failed to read data", zap.Error(err))
-				return
-			}
-			err = stream.Send(&protocol.UploadBlobRequest{
-				Name:      name,
-				Timestamp: timestamppb.Now(),
-				Data:      data[:n],
-			})
-			if err != nil {
-				log.Logger().Error("failed to send data", zap.Error(err))
-				return
+				return err
 			}
 		}
-		_, err = stream.CloseAndRecv()
-		if err != nil {
-			log.Logger().Error("failed to close stream", zap.Error(err))
-		}
-	}()
-	return pw, done, nil
+		_, err := stream.CloseAndRecv()
+		return err
+	})
 }
 
 func (c *MasterStoreClient) List() ([]string, error) {

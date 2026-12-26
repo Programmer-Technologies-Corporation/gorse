@@ -30,6 +30,4 @@ func TestParseRedisUsedMemory(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestRedisImplementsMemoryReporter(t *testing.T) {
-	var _ MemoryReporter = (*Redis)(nil)
-}
+var _ MemoryReporter = (*Redis)(nil)

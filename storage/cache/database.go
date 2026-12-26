@@ -48,8 +48,8 @@ const (
 	//	Global item categories - item_categories
 	ItemCategories = "item_categories"
 
-	LastModifyItemTime = "last_modify_item_time" // the latest timestamp that a user related data was modified
-	LastModifyUserTime = "last_modify_user_time" // the latest timestamp that an item related data was modified
+	LastModifyItemTime = "last_modify_item_time"
+	LastModifyUserTime = "last_modify_user_time"
 
 	// GlobalMeta is global meta information
 	GlobalMeta                 = "global_meta"

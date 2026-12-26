@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 
@@ -31,7 +33,6 @@ type OpenAIServer struct {
 	listener   net.Listener
 	httpServer *http.Server
 	authToken  string
-	ready      chan struct{}
 }
 
 func NewOpenAIServer() *OpenAIServer {
@@ -52,18 +53,21 @@ func NewOpenAIServer() *OpenAIServer {
 	container.Add(ws)
 	s.httpServer = &http.Server{Handler: container}
 	s.authToken = "ollama"
-	s.ready = make(chan struct{})
 	return s
 }
 
 func (s *OpenAIServer) Start() error {
 	var err error
-	s.listener, err = net.Listen("tcp", "")
+	s.listener, err = net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
-	close(s.ready)
-	return s.httpServer.Serve(s.listener)
+	go func() {
+		if err := s.httpServer.Serve(s.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("mock OpenAI server: %v", err)
+		}
+	}()
+	return nil
 }
 
 func (s *OpenAIServer) BaseURL() string {
@@ -72,10 +76,6 @@ func (s *OpenAIServer) BaseURL() string {
 
 func (s *OpenAIServer) AuthToken() string {
 	return s.authToken
-}
-
-func (s *OpenAIServer) Ready() {
-	<-s.ready
 }
 
 func (s *OpenAIServer) Close() error {
@@ -120,7 +120,6 @@ func (s *OpenAIServer) chatCompletion(req *restful.Request, resp *restful.Respon
 }
 
 func (s *OpenAIServer) embeddings(req *restful.Request, resp *restful.Response) {
-	// parse request
 	var r openai.EmbeddingRequest
 	err := req.ReadEntity(&r)
 	if err != nil {
@@ -133,7 +132,6 @@ func (s *OpenAIServer) embeddings(req *restful.Request, resp *restful.Response) 
 		return
 	}
 
-	// write response
 	_ = resp.WriteEntity(openai.EmbeddingResponse{
 		Data: []openai.Embedding{{
 			Embedding: Hash(input),

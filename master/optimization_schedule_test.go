@@ -141,15 +141,21 @@ func TestOptimizationUnsuccessfulWorkDoesNotConsumePeriod(t *testing.T) {
 	}
 }
 
-func TestOptimizationFailureDoesNotBlockOtherModel(t *testing.T) {
-	now := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
-	m := Master{masterState: &masterState{optimizationNow: func() time.Time { return now }}}
-	require.Error(t, m.runOptimizationTask(context.Background(), "period_failed_cf", time.Hour,
-		&m.collaborativeFilteringLastOptimize, func() (bool, error) { return false, errors.New("failed") }))
-	require.NoError(t, m.runOptimizationTask(context.Background(), "period_successful_ctr", time.Hour,
-		&m.clickThroughRateLastOptimize, func() (bool, error) { return true, nil }))
-	require.True(t, m.collaborativeFilteringLastOptimize.IsZero())
-	require.Equal(t, now, m.clickThroughRateLastOptimize)
+func (s *MasterTestSuite) TestOptimizationFailureDoesNotBlockOtherModel() {
+	s.Config.Recommend.Collaborative.OptimizePeriod = time.Hour
+	s.Config.Recommend.Ranker.OptimizePeriod = time.Hour
+	failures := TaskFailuresTotalVec.WithLabelValues("optimize_collaborative_filtering")
+	before := metricValue(failures)
+	ranker := TaskLastSuccessTimestampVec.WithLabelValues("optimize_click_through_rate")
+	ranker.Set(0)
+	// A missing CF split panics inside the first task. The valid empty CTR
+	// split should still be inspected, without consuming either cooldown.
+	empty := &ctr.Dataset{Index: dataset.NewUnifiedDirectIndex(0)}
+	s.runModelOptimizations(s.T().Context(), Datasets{clickTrainSet: empty, clickTestSet: empty}, true, true)
+	s.Equal(before+1, metricValue(failures))
+	s.Greater(metricValue(ranker), float64(0))
+	s.True(s.collaborativeFilteringLastOptimize.IsZero())
+	s.True(s.clickThroughRateLastOptimize.IsZero())
 }
 
 func (s *MasterTestSuite) TestOptimizationEmptyDataDoesNotCheckpoint() {
@@ -176,7 +182,7 @@ func (s *MasterTestSuite) TestOptimizationEmptyDataDoesNotCheckpoint() {
 	s.True(s.clickThroughRateLastOptimize.IsZero())
 }
 
-func (s *MasterTestSuite) TestOptimizationCooldownKeepsDataRefreshAndFitting() {
+func (s *MasterTestSuite) TestOptimizationCooldownKeepsDataRefreshAndTrainingDispatch() {
 	defer func() {
 		s.optimizationNow = nil
 		s.collaborativeFilteringLastOptimize = time.Time{}
@@ -194,6 +200,8 @@ func (s *MasterTestSuite) TestOptimizationCooldownKeepsDataRefreshAndFitting() {
 	s.backgroundWaitGroup.Wait()
 	s.Equal(float64(0), metricValue(UsersTotal))
 	s.Require().NoError(s.DataClient.BatchInsertUsers(s.T().Context(), []data.User{{UserId: "synthetic"}}))
+	TaskLastSuccessTimestampVec.WithLabelValues("train_collaborative_filtering").Set(0)
+	TaskLastSuccessTimestampVec.WithLabelValues("train_click_through_rate").Set(0)
 	now = now.Add(time.Hour)
 	s.NoError(s.runLoadDatasetTask(s.T().Context()))
 	s.backgroundWaitGroup.Wait()

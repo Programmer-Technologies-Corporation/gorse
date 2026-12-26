@@ -152,7 +152,7 @@ func (c *AdminClient) GetConfig() (map[string]any, error) {
 }
 
 func (c *AdminClient) GetConfigMap() (map[string]any, error) {
-	return c.get[map[string]any]("/dashboard/config", nil)
+	return c.GetConfig()
 }
 
 func (c *AdminClient) GetConfigSchema() (map[string]any, error) {
@@ -211,19 +211,24 @@ func (c *AdminClient) GetTimeseries(name, begin, end, duration string) ([]TimeSe
 	return c.get[[]TimeSeriesPoint]("/dashboard/timeseries/"+url.PathEscape(name), params)
 }
 
-func (c *AdminClient) GetFeedback(n int) (FeedbackIterator, error) {
+func listParams(n int, categories []string) url.Values {
 	params := url.Values{}
 	if n != 0 {
 		params.Set("n", fmt.Sprint(n))
 	}
+	for _, category := range categories {
+		params.Add("category", category)
+	}
+	return params
+}
+
+func (c *AdminClient) GetFeedback(n int) (FeedbackIterator, error) {
+	params := listParams(n, nil)
 	return c.get[FeedbackIterator]("/feedback", params)
 }
 
 func (c *AdminClient) GetTypedFeedback(feedbackType string, n int) (FeedbackIterator, error) {
-	params := url.Values{}
-	if n != 0 {
-		params.Set("n", fmt.Sprint(n))
-	}
+	params := listParams(n, nil)
 	return c.get[FeedbackIterator]("/feedback/"+url.PathEscape(feedbackType), params)
 }
 
@@ -252,26 +257,14 @@ func (c *AdminClient) GetTypedItemFeedback(itemID, feedbackType string) ([]Feedb
 }
 
 func (c *AdminClient) GetLatest(n int, categories []string) ([]ScoredItem, error) {
-	params := url.Values{}
-	if n != 0 {
-		params.Set("n", fmt.Sprint(n))
-	}
-	for _, category := range categories {
-		params.Add("category", category)
-	}
+	params := listParams(n, categories)
 	return c.get[[]ScoredItem]("/dashboard/latest", params)
 }
 
 func (c *AdminClient) GetNonPersonalized(name string, n int, userID string, categories []string) ([]ScoredItem, error) {
-	params := url.Values{}
-	if n != 0 {
-		params.Set("n", fmt.Sprint(n))
-	}
+	params := listParams(n, categories)
 	if userID != "" {
 		params.Set("user-id", userID)
-	}
-	for _, category := range categories {
-		params.Add("category", category)
 	}
 	return c.get[[]ScoredItem]("/dashboard/non-personalized/"+url.PathEscape(name), params)
 }
@@ -284,32 +277,17 @@ func (c *AdminClient) GetRecommend(userID, recommender, name string, n int, cate
 	if name != "" {
 		path += "/" + url.PathEscape(name)
 	}
-	params := url.Values{}
-	if n != 0 {
-		params.Set("n", fmt.Sprint(n))
-	}
-	for _, category := range categories {
-		params.Add("category", category)
-	}
+	params := listParams(n, categories)
 	return c.get[[]ScoredItem](path, params)
 }
 
 func (c *AdminClient) GetItemToItem(name, itemID string, n int, categories []string) ([]ScoredItem, error) {
-	params := url.Values{}
-	if n != 0 {
-		params.Set("n", fmt.Sprint(n))
-	}
-	for _, category := range categories {
-		params.Add("category", category)
-	}
+	params := listParams(n, categories)
 	return c.get[[]ScoredItem]("/dashboard/item-to-item/"+url.PathEscape(name)+"/"+url.PathEscape(itemID), params)
 }
 
 func (c *AdminClient) GetUserToUser(name, userID string, n int) ([]ScoreUser, error) {
-	params := url.Values{}
-	if n != 0 {
-		params.Set("n", fmt.Sprint(n))
-	}
+	params := listParams(n, nil)
 	return c.get[[]ScoreUser]("/dashboard/user-to-user/"+url.PathEscape(name)+"/"+url.PathEscape(userID), params)
 }
 
@@ -320,7 +298,7 @@ func (c *AdminClient) ImportUsers(input io.Reader) (client.RowAffected, error) {
 
 // ExportUsers writes users as JSONL to output.
 func (c *AdminClient) ExportUsers(output io.Writer) error {
-	return c.exportData("users", output)
+	return c.download("/bulk/users", output)
 }
 
 // ImportItems imports items from JSONL, replacing records with the same ID.
@@ -330,7 +308,7 @@ func (c *AdminClient) ImportItems(input io.Reader) (client.RowAffected, error) {
 
 // ExportItems writes items as JSONL to output.
 func (c *AdminClient) ExportItems(output io.Writer) error {
-	return c.exportData("items", output)
+	return c.download("/bulk/items", output)
 }
 
 // ImportFeedback imports JSONL feedback, overwriting records with the same key.
@@ -340,7 +318,7 @@ func (c *AdminClient) ImportFeedback(input io.Reader) (client.RowAffected, error
 
 // ExportFeedback writes feedback as JSONL to output.
 func (c *AdminClient) ExportFeedback(output io.Writer) error {
-	return c.exportData("feedback", output)
+	return c.download("/bulk/feedback", output)
 }
 
 func (c *AdminClient) importData(resource string, input io.Reader) (client.RowAffected, error) {
@@ -358,10 +336,10 @@ func (c *AdminClient) importData(resource string, input io.Reader) (client.RowAf
 	return result, nil
 }
 
-func (c *AdminClient) exportData(resource string, output io.Writer) error {
+func (c *AdminClient) download(path string, output io.Writer) error {
 	resp, err := c.client.R().
 		SetDoNotParseResponse(true).
-		Get("/bulk/" + resource)
+		Get(path)
 	if err != nil {
 		return fmt.Errorf("failed to send request: %w", err)
 	}
@@ -393,21 +371,7 @@ func (c *AdminClient) Restore(reader io.Reader) (*DumpStats, error) {
 }
 
 func (c *AdminClient) Dump(output io.Writer) error {
-	resp, err := c.client.R().
-		SetDoNotParseResponse(true).
-		Get("/dump")
-	if err != nil {
-		return fmt.Errorf("failed to send request: %w", err)
-	}
-	defer resp.RawBody().Close()
-	if resp.IsError() {
-		body, _ := io.ReadAll(resp.RawBody())
-		return fmt.Errorf("API request failed: status=%d body=%s", resp.StatusCode(), string(body))
-	}
-	if _, err = io.Copy(output, resp.RawBody()); err != nil {
-		return fmt.Errorf("failed to write response: %w", err)
-	}
-	return nil
+	return c.download("/dump", output)
 }
 
 func (c *AdminClient) get[T any](path string, params url.Values) (T, error) {

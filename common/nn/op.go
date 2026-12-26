@@ -112,10 +112,7 @@ func (a *add) forward(inputs ...*Tensor) *Tensor {
 func (a *add) backward(dy *Tensor) []*Tensor {
 	gx0 := dy.clone()
 	gx1 := Zeros(a.inputs[1].shape...)
-	wSize := 1
-	for i := range gx1.shape {
-		wSize *= gx1.shape[i]
-	}
+	wSize := len(gx1.data)
 	for i := range dy.data {
 		gx1.data[i%wSize] += dy.data[i]
 	}
@@ -139,10 +136,7 @@ func (s *sub) forward(inputs ...*Tensor) *Tensor {
 func (s *sub) backward(dy *Tensor) []*Tensor {
 	gx0 := dy.clone()
 	gx1 := Zeros(s.inputs[1].shape...)
-	wSize := 1
-	for i := range gx1.shape {
-		wSize *= gx1.shape[i]
-	}
+	wSize := len(gx1.data)
 	for i := range dy.data {
 		gx1.data[i%wSize] -= dy.data[i]
 	}
@@ -167,10 +161,7 @@ func (m *mul) backward(dy *Tensor) []*Tensor {
 	gx0 := dy.clone()
 	gx0.mul(m.inputs[1])
 	gx1 := Zeros(m.inputs[1].shape...)
-	wSize := 1
-	for i := range gx1.shape {
-		wSize *= gx1.shape[i]
-	}
+	wSize := len(gx1.data)
 	for i := range dy.data {
 		gx1.data[i%wSize] += dy.data[i] * m.inputs[0].data[i]
 	}
@@ -192,10 +183,7 @@ func (d *div) forward(inputs ...*Tensor) *Tensor {
 }
 
 func (d *div) backward(dy *Tensor) []*Tensor {
-	wSize := 1
-	for i := range d.inputs[1].shape {
-		wSize *= d.inputs[1].shape[i]
-	}
+	wSize := len(d.inputs[1].data)
 	gx0 := Zeros(d.inputs[0].shape...)
 	for i := range dy.data {
 		gx0.data[i] = dy.data[i] / d.inputs[1].data[i%wSize]
@@ -291,10 +279,7 @@ func (p *pow) backward(dy *Tensor) []*Tensor {
 	dx0.mul(p.inputs[1])
 	dx0.div(p.inputs[0])
 	dx0.mul(dy)
-	wSize := 1
-	for i := range p.inputs[1].shape {
-		wSize *= p.inputs[1].shape[i]
-	}
+	wSize := len(p.inputs[1].data)
 	dx1 := Zeros(p.inputs[1].shape...)
 	for i := range dy.data {
 		dx1.data[i%wSize] += dy.data[i] * p.output.Value().data[i] * math32.Log(p.inputs[0].data[i])
@@ -405,8 +390,7 @@ func (p *partialSum) String() string {
 	return "Sum"
 }
 
-func (p *partialSum) forward(inputs ...*Tensor) *Tensor {
-	x := inputs[0]
+func (p *partialSum) dimensions(x *Tensor) (int, int, int) {
 	// Squash the shape.
 	s1, s2, s3 := 1, 1, 1
 	for i := 0; i < len(x.shape); i++ {
@@ -418,6 +402,12 @@ func (p *partialSum) forward(inputs ...*Tensor) *Tensor {
 			s3 *= x.shape[i]
 		}
 	}
+	return s1, s2, s3
+}
+
+func (p *partialSum) forward(inputs ...*Tensor) *Tensor {
+	x := inputs[0]
+	s1, s2, s3 := p.dimensions(x)
 	// Calculate the output size and shape.
 	outputSize := s1 * s3
 	outputShape := make([]int, 0)
@@ -440,17 +430,7 @@ func (p *partialSum) forward(inputs ...*Tensor) *Tensor {
 
 func (p *partialSum) backward(dy *Tensor) []*Tensor {
 	x := p.inputs[0]
-	// Squash the shape.
-	s1, s2, s3 := 1, 1, 1
-	for i := 0; i < len(x.shape); i++ {
-		if int64(i) == p.along {
-			s2 = x.shape[i]
-		} else if int64(i) < p.along {
-			s1 *= x.shape[i]
-		} else {
-			s3 *= x.shape[i]
-		}
-	}
+	s1, s2, s3 := p.dimensions(x)
 	// Calculate the output.
 	dx := Zeros(x.shape...)
 	for i := 0; i < s1; i++ {
@@ -512,9 +492,9 @@ func (m *matMul) backward(dy *Tensor) []*Tensor {
 		// dx1 = x0^T * dy
 		dx1 = m.inputs[0].matMul(dy, true, false, m.jobs)
 	} else if m.transpose1 && !m.transpose2 { // y = x0^T * x1
-		// dx0 = dy * x1^T
+		// dx0 = x1 * dy^T
 		dx0 = m.inputs[1].matMul(dy, false, true, m.jobs)
-		// dx1 = dy^T * x0
+		// dx1 = x0 * dy
 		dx1 = m.inputs[0].matMul(dy, false, false, m.jobs)
 	} else if !m.transpose1 && m.transpose2 { // y = x0 * x1^T
 		// dx0 = dy * x1
@@ -522,9 +502,9 @@ func (m *matMul) backward(dy *Tensor) []*Tensor {
 		// dx1 = dy^T * x0
 		dx1 = dy.matMul(m.inputs[0], true, false, m.jobs)
 	} else { // y = x0^T * x1^T
-		// dx0 = x1 * dy^T
+		// dx0 = x1^T * dy^T
 		dx0 = m.inputs[1].matMul(dy, true, true, m.jobs)
-		// dx1 = dy * x0^T
+		// dx1 = dy^T * x0^T
 		dx1 = dy.matMul(m.inputs[0], true, true, m.jobs)
 	}
 	return []*Tensor{dx0, dx1}
@@ -553,9 +533,9 @@ func (b *batchMatMul) backward(dy *Tensor) []*Tensor {
 		// dx1 = x0^T * dy
 		dx1 = b.inputs[0].batchMatMul(dy, true, false, b.jobs)
 	} else if b.transpose1 && !b.transpose2 { // y = x0^T * x1
-		// dx0 = dy * x1^T
+		// dx0 = x1 * dy^T
 		dx0 = b.inputs[1].batchMatMul(dy, false, true, b.jobs)
-		// dx1 = dy^T * x0
+		// dx1 = x0 * dy
 		dx1 = b.inputs[0].batchMatMul(dy, false, false, b.jobs)
 	} else if !b.transpose1 && b.transpose2 { // y = x0 * x1^T
 		// dx0 = dy * x1
@@ -563,9 +543,9 @@ func (b *batchMatMul) backward(dy *Tensor) []*Tensor {
 		// dx1 = dy^T * x0
 		dx1 = dy.batchMatMul(b.inputs[0], true, false, b.jobs)
 	} else { // y = x0^T * x1^T
-		// dx0 = x1 * dy^T
+		// dx0 = x1^T * dy^T
 		dx0 = b.inputs[1].batchMatMul(dy, true, true, b.jobs)
-		// dx1 = dy * x0^T
+		// dx1 = dy^T * x0^T
 		dx1 = dy.batchMatMul(b.inputs[0], true, true, b.jobs)
 	}
 	return []*Tensor{dx0, dx1}
@@ -586,16 +566,8 @@ func (b *broadcast) forward(inputs ...*Tensor) *Tensor {
 	shape := make([]int, len(x.shape))
 	copy(shape, x.shape)
 	shape = append(shape, b.shape...)
-	size := 1
-	for i := range shape {
-		size *= shape[i]
-	}
-	// Create a new tensor with the new shape
-	y := NewTensor(make([]float32, size), shape...)
-	wSize := 1
-	for i := range b.shape {
-		wSize *= b.shape[i]
-	}
+	y := Zeros(shape...)
+	wSize := shapeSize(b.shape)
 	for i := range x.data {
 		for j := i * wSize; j < (i+1)*wSize; j++ {
 			y.data[j] = x.data[i]
@@ -606,10 +578,7 @@ func (b *broadcast) forward(inputs ...*Tensor) *Tensor {
 
 func (b *broadcast) backward(dy *Tensor) []*Tensor {
 	gx := Zeros(b.inputs[0].shape...)
-	wSize := 1
-	for i := range b.shape {
-		wSize *= b.shape[i]
-	}
+	wSize := shapeSize(b.shape)
 	for i := range gx.data {
 		for j := i * wSize; j < (i+1)*wSize; j++ {
 			gx.data[i] += dy.data[j]
@@ -738,13 +707,13 @@ func (r *relu) String() string {
 
 func (r *relu) forward(inputs ...*Tensor) *Tensor {
 	y := inputs[0].clone()
-	y.maximum(NewScalar(0))
+	y.maximum(0)
 	return y
 }
 
 func (r *relu) backward(dy *Tensor) []*Tensor {
 	x := r.inputs[0]
-	dx := x.clone().gt(NewScalar(0)).mul(dy)
+	dx := x.clone().gt(0).mul(dy)
 	return []*Tensor{dx}
 }
 

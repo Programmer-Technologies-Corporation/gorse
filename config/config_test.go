@@ -28,6 +28,7 @@ import (
 	"github.com/sclevine/yj/convert"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -135,14 +136,13 @@ func TestUnmarshal(t *testing.T) {
 	encodings := []convert.Encoding{convert.TOML{}, convert.YAML{}, convert.JSON{}}
 	for _, encoding := range encodings {
 		t.Run(encoding.String(), func(t *testing.T) {
-			filePath := filepath.Join(os.TempDir(), fmt.Sprintf("config.%s", strings.ToLower(encoding.String())))
-			fp, err := os.Create(filePath)
-			assert.NoError(t, err)
-			err = encoding.Encode(fp, r)
-			assert.NoError(t, err)
+			filePath := filepath.Join(t.TempDir(), fmt.Sprintf("config.%s", strings.ToLower(encoding.String())))
+			var encoded bytes.Buffer
+			require.NoError(t, encoding.Encode(&encoded, r))
+			require.NoError(t, os.WriteFile(filePath, encoded.Bytes(), 0600))
 
 			config, err := LoadConfig(filePath)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			// [database]
 			assert.Equal(t, "redis://localhost:6379/0", config.Database.CacheStore)
 			assert.Equal(t, "mysql://gorse:gorse_pass@tcp(localhost:3306)/gorse", config.Database.DataStore)
@@ -313,7 +313,6 @@ func TestBindEnv(t *testing.T) {
 		{"GORSE_MASTER_JOBS", "789"},
 		{"GORSE_DASHBOARD_USER_NAME", "user_name"},
 		{"GORSE_DASHBOARD_PASSWORD", "password"},
-		{"GORSE_DASHBOARD_AUTH_SERVER", "http://127.0.0.1:8888"},
 		{"GORSE_DASHBOARD_REDACTED", "true"},
 		{"GORSE_ADMIN_API_KEY", "<admin_api_key>"},
 		{"GORSE_SERVER_API_KEY", "<server_api_key>"},

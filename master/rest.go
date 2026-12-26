@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -51,7 +52,6 @@ import (
 	"github.com/gorse-io/gorse/storage/meta"
 	"github.com/invopop/jsonschema"
 	"github.com/nikolalohinski/gonja/v2"
-	"github.com/nikolalohinski/gonja/v2/exec"
 	"github.com/pkg/errors"
 	"github.com/rakyll/statik/fs"
 	"github.com/samber/lo"
@@ -490,10 +490,7 @@ func (m *Master) handleUserInfo(request *restful.Request, response *restful.Resp
 }
 
 func (m *Master) getCategories(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	categoryScores, err := m.CacheClient.SearchScores(ctx, cache.ItemCategories, "", nil, 0, -1)
 	if err != nil {
 		server.InternalServerError(response, err)
@@ -586,26 +583,15 @@ func (m *Master) postConfig(request *restful.Request, response *restful.Response
 		return
 	}
 	m.reschedule()
-	if dashboardRedacted {
-		maskedConfig, err := newConfig.Redacted()
-		if err != nil {
-			server.InternalServerError(response, err)
-			return
-		}
-		var configMap map[string]any
-		if err = mapstructure.Decode(maskedConfig, &configMap); err != nil {
-			server.InternalServerError(response, err)
-			return
-		}
-		server.Ok(response, formatConfig(configMap))
-		return
-	}
-	server.Ok(response, newConfig)
+	writeDashboardConfig(response, &next)
 }
 
 func (m *Master) getConfig(_ *restful.Request, response *restful.Response) {
+	writeDashboardConfig(response, m.Config)
+}
+
+func writeDashboardConfig(response *restful.Response, conf *config.Config) {
 	var configMap map[string]any
-	conf := m.Config
 	var err error
 	if conf.Master.DashboardRedacted {
 		conf, err = conf.Redacted()
@@ -668,37 +654,27 @@ type Status struct {
 }
 
 func (m *Master) getStats(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	status := Status{BinaryVersion: version.Version}
 	var err error
-	// read number of users
 	if status.NumUsers, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.NumUsers)).Integer(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get number of users", zap.Error(err))
 	}
-	// read number of items
 	if status.NumItems, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.NumItems)).Integer(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get number of items", zap.Error(err))
 	}
-	// read number of user labels
 	if status.NumUserLabels, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.NumUserLabels)).Integer(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get number of user labels", zap.Error(err))
 	}
-	// read number of item labels
 	if status.NumItemLabels, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.NumItemLabels)).Integer(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get number of item labels", zap.Error(err))
 	}
-	// read number of total positive feedback
 	if status.NumTotalPosFeedback, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.NumTotalPosFeedbacks)).Integer(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get number of total positive feedbacks", zap.Error(err))
 	}
-	// read number of valid positive feedback
 	if status.NumValidPosFeedback, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.NumValidPosFeedbacks)).Integer(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get number of valid positive feedbacks", zap.Error(err))
 	}
-	// read number of valid negative feedback
 	if status.NumValidNegFeedback, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.NumValidNegFeedbacks)).Integer(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get number of valid negative feedbacks", zap.Error(err))
 	}
@@ -716,19 +692,23 @@ func (m *Master) getStats(request *restful.Request, response *restful.Response) 
 			status.NumWorkers++
 		}
 	}
-	// read popular items update time
-	if status.PopularItemsUpdateTime, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.LastUpdatePopularItemsTime)).Time(); err != nil {
-		log.ResponseLogger(response).Warn("failed to get popular items update time", zap.Error(err))
+	for _, source := range m.Config.Recommend.NonPersonalized {
+		var updated *time.Time
+		switch source.Name {
+		case "popular":
+			updated = &status.PopularItemsUpdateTime
+		case "latest":
+			updated = &status.LatestItemsUpdateTime
+		default:
+			continue
+		}
+		if *updated, err = m.CacheClient.Get(ctx, cache.Key(cache.NonPersonalizedUpdateTime, source.Name)).Time(); err != nil {
+			log.ResponseLogger(response).Warn("failed to get recommender update time", zap.String("name", source.Name), zap.Error(err))
+		}
 	}
-	// read the latest items update time
-	if status.LatestItemsUpdateTime, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.LastUpdateLatestItemsTime)).Time(); err != nil {
-		log.ResponseLogger(response).Warn("failed to get latest items update time", zap.Error(err))
-	}
-	// read last fit matching model time
 	if status.MatchingModelFitTime, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.LastFitMatchingModelTime)).Time(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get last fit matching model time", zap.Error(err))
 	}
-	// read last fit ranking model time
 	if status.RankingModelFitTime, err = m.CacheClient.Get(ctx, cache.Key(cache.GlobalMeta, cache.LastFitRankingModelTime)).Time(); err != nil {
 		log.ResponseLogger(response).Warn("failed to get last fit ranking model time", zap.Error(err))
 	}
@@ -761,10 +741,7 @@ func (m *Master) getTasks(_ *restful.Request, response *restful.Response) {
 }
 
 func (m *Master) getTimeseries(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// get time series name
 	name := request.PathParameter("name")
 	// get begin time
@@ -818,10 +795,7 @@ type User struct {
 }
 
 func (m *Master) getUser(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// get user id
 	userId := request.PathParameter("user-id")
 	// get user
@@ -847,11 +821,7 @@ func (m *Master) getUser(request *restful.Request, response *restful.Response) {
 }
 
 func (m *Master) getUsers(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
-	// Authorize
+	ctx := request.Request.Context()
 	cursor := request.QueryParameter("cursor")
 	n, err := server.ParseInt(request, "n", m.Config.Server.DefaultN)
 	if err != nil {
@@ -880,10 +850,7 @@ func (m *Master) getUsers(request *restful.Request, response *restful.Response) 
 }
 
 func (m *Master) getRecommend(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// parse arguments
 	recommenderType := request.PathParameter("recommender")
 	recommenderName := request.PathParameter("name")
@@ -921,9 +888,7 @@ func (m *Master) getRecommend(request *restful.Request, response *restful.Respon
 	})
 
 	// Get item details
-	items, err := m.DataClient.BatchGetItems(ctx, lo.Map(results, func(id string, _ int) string {
-		return id
-	}), data.GetOptions{})
+	items, err := m.DataClient.BatchGetItems(ctx, results, data.GetOptions{})
 	if err != nil {
 		server.InternalServerError(response, err)
 		return
@@ -955,12 +920,23 @@ type DetailedFeedback struct {
 	Comment      string
 }
 
-// get feedback by user-id with feedback type
-func (m *Master) getUserFeedback(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
+func dashboardPage(request *restful.Request, defaultN int) (int, int, error) {
+	offset, err := server.ParseInt(request, "offset", 0)
+	if err != nil {
+		return 0, 0, err
 	}
+	n, err := server.ParseInt(request, "n", defaultN)
+	if err != nil {
+		return 0, 0, err
+	}
+	if offset < 0 || n < 0 || offset > math.MaxInt-n {
+		return 0, 0, fmt.Errorf("invalid offset or page size")
+	}
+	return offset, n, nil
+}
+
+func (m *Master) getUserFeedback(request *restful.Request, response *restful.Response) {
+	ctx := request.Request.Context()
 
 	// parse feedback type
 	feedbackType := request.PathParameter("feedback-type")
@@ -975,28 +951,10 @@ func (m *Master) getUserFeedback(request *restful.Request, response *restful.Res
 		feedbackTypeExpressions = m.Config.Recommend.DataSource.PositiveFeedbackTypes
 	}
 
-	// parse n
-	nStr := request.QueryParameter("n")
-	n := m.Config.Server.DefaultN
-	if nStr != "" {
-		var err error
-		n, err = server.ParseInt(request, "n", m.Config.Server.DefaultN)
-		if err != nil {
-			server.BadRequest(response, err)
-			return
-		}
-	}
-
-	// parse offset
-	offsetStr := request.QueryParameter("offset")
-	offset := 0
-	if offsetStr != "" {
-		var err error
-		offset, err = server.ParseInt(request, "offset", 0)
-		if err != nil {
-			server.BadRequest(response, err)
-			return
-		}
+	offset, n, err := dashboardPage(request, m.Config.Server.DefaultN)
+	if err != nil {
+		server.BadRequest(response, err)
+		return
 	}
 
 	userId := request.PathParameter("user-id")
@@ -1008,12 +966,7 @@ func (m *Master) getUserFeedback(request *restful.Request, response *restful.Res
 	sort.Slice(feedback, func(i, j int) bool {
 		return feedback[i].Timestamp.After(feedback[j].Timestamp)
 	})
-	if offset <= len(feedback) {
-		feedback = feedback[offset:]
-	}
-	if n < len(feedback) {
-		feedback = feedback[:n]
-	}
+	feedback = feedback[min(offset, len(feedback)):min(offset+n, len(feedback))]
 
 	// Get item details
 	items, err := m.DataClient.BatchGetItems(ctx, lo.Map(feedback, func(f data.Feedback, _ int) string {
@@ -1077,17 +1030,9 @@ func (m *Master) GetUser(score cache.Score) (any, error) {
 }
 
 func (m *Master) getLatest(request *restful.Request, response *restful.Response) {
-	var (
-		offset int
-		n      int
-		err    error
-	)
 	categories := server.ReadCategories(request, nil)
-	if offset, err = server.ParseInt(request, "offset", 0); err != nil {
-		server.BadRequest(response, err)
-		return
-	}
-	if n, err = server.ParseInt(request, "n", m.Config.Server.DefaultN); err != nil {
+	offset, n, err := dashboardPage(request, m.Config.Server.DefaultN)
+	if err != nil {
 		server.BadRequest(response, err)
 		return
 	}
@@ -1100,12 +1045,7 @@ func (m *Master) getLatest(request *restful.Request, response *restful.Response)
 		server.InternalServerError(response, err)
 		return
 	}
-	if offset < len(items) {
-		items = items[offset:]
-	}
-	if n < len(items) {
-		items = items[:n]
-	}
+	items = items[min(offset, len(items)):min(offset+n, len(items))]
 	scores := make([]ScoredItem, len(items))
 	for i := range items {
 		scores[i] = ScoredItem{Item: items[i], Score: float64(items[i].Timestamp.Unix())}
@@ -1249,10 +1189,7 @@ func (m *Master) getExternal(request *restful.Request, response *restful.Respons
 }
 
 func (m *Master) getRankerPrompt(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	queryTplBase64 := request.QueryParameter("query-template")
 	documentTplBase64 := request.QueryParameter("document-template")
 	if queryTplBase64 == "" || documentTplBase64 == "" {
@@ -1340,42 +1277,23 @@ func (m *Master) getRankerPrompt(request *restful.Request, response *restful.Res
 		return
 	}
 
-	// render query
-	var queryBuf strings.Builder
-	queryCtx := exec.NewContext(map[string]any{
-		"user":     &user,
-		"feedback": feedbackItems,
-	})
-	if err := queryTpl.Execute(&queryBuf, queryCtx); err != nil {
+	items := make([]*data.Item, len(latestItems))
+	for i := range latestItems {
+		items[i] = &latestItems[i]
+	}
+	query, documents, err := logics.RenderRerankerPrompt(queryTpl, documentTpl, &user, feedbackItems, items)
+	if err != nil {
 		server.InternalServerError(response, err)
 		return
 	}
-
-	// render documents
-	documents := make([]string, len(latestItems))
-	for i, item := range latestItems {
-		var docBuf strings.Builder
-		docCtx := exec.NewContext(map[string]any{
-			"item": item,
-		})
-		if err := documentTpl.Execute(&docBuf, docCtx); err != nil {
-			server.InternalServerError(response, err)
-			return
-		}
-		documents[i] = docBuf.String()
-	}
-
 	server.Ok(response, RerankerPrompt{
-		Query:     queryBuf.String(),
+		Query:     query,
 		Documents: documents,
 	})
 }
 
 func (m *Master) importExportUsers(response http.ResponseWriter, request *http.Request) {
-	ctx := context.Background()
-	if request != nil {
-		ctx = request.Context()
-	}
+	ctx := request.Context()
 	if !m.checkLogin(request) {
 		resp := restful.NewResponse(response)
 		err := resp.WriteErrorString(http.StatusUnauthorized, "unauthorized")
@@ -1466,10 +1384,7 @@ func (m *Master) importExportUsers(response http.ResponseWriter, request *http.R
 }
 
 func (m *Master) importExportItems(response http.ResponseWriter, request *http.Request) {
-	ctx := context.Background()
-	if request != nil {
-		ctx = request.Context()
-	}
+	ctx := request.Context()
 	if !m.checkLogin(request) {
 		resp := restful.NewResponse(response)
 		err := resp.WriteErrorString(http.StatusUnauthorized, "unauthorized")
@@ -1585,10 +1500,7 @@ func (m *Master) importExportItems(response http.ResponseWriter, request *http.R
 }
 
 func (m *Master) importExportFeedback(response http.ResponseWriter, request *http.Request) {
-	ctx := context.Background()
-	if request != nil {
-		ctx = request.Context()
-	}
+	ctx := request.Context()
 	if !m.checkLogin(request) {
 		writeError(response, http.StatusUnauthorized, "unauthorized")
 		return
@@ -1684,7 +1596,6 @@ func (m *Master) importExportFeedback(response http.ResponseWriter, request *htt
 			}
 			lineCount++
 		}
-		// insert to cache store
 		if len(feedbacks) > 0 {
 			// insert to data store
 			err = m.DataClient.BatchInsertFeedback(ctx, feedbacks,

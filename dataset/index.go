@@ -115,7 +115,6 @@ func (idx *Index) Unmarshal(r io.Reader) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	// write names
 	idx.Names = make([]string, 0, n)
 	idx.Numbers = make(map[string]int32, n)
 	for i := 0; i < int(n); i++ {

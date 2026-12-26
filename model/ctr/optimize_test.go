@@ -26,13 +26,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// NewMapIndexDataset creates a data set.
-func NewMapIndexDataset() *Dataset {
-	s := new(Dataset)
-	s.Index = dataset.NewUnifiedDirectIndex(0)
-	return s
-}
-
 type mockFactorizationMachineForSearch struct {
 	model.BaseModel
 }
@@ -43,14 +36,6 @@ func (m *mockFactorizationMachineForSearch) Marshal(_ io.Writer) error {
 
 func (m *mockFactorizationMachineForSearch) Invalid() bool {
 	panic("implement me")
-}
-
-func (m *mockFactorizationMachineForSearch) GetUserIndex() dataset.Index {
-	panic("don't call me")
-}
-
-func (m *mockFactorizationMachineForSearch) GetItemIndex() dataset.Index {
-	panic("don't call me")
 }
 
 func (m *mockFactorizationMachineForSearch) Fit(_ context.Context, _, _ dataset.CTRSplit, cfg *FitConfig) Score {
@@ -71,14 +56,6 @@ func (m *mockFactorizationMachineForSearch) InternalPredict(_ []int32, _ []float
 
 func (m *mockFactorizationMachineForSearch) Clear() {
 	// do nothing
-}
-
-func (m *mockFactorizationMachineForSearch) GetParamsGrid(_ bool) model.ParamsGrid {
-	return model.ParamsGrid{
-		model.NFactors:   []any{1, 2, 3, 4},
-		model.InitMean:   []any{4, 3, 2, 1},
-		model.InitStdDev: []any{4, 4, 4, 4},
-	}
 }
 
 func (m *mockFactorizationMachineForSearch) SuggestParams(trial goptuna.Trial) model.Params {

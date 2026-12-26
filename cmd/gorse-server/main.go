@@ -18,7 +18,6 @@ import (
 
 	"github.com/gorse-io/gorse/cmd/version"
 	"github.com/gorse-io/gorse/common/log"
-	"github.com/gorse-io/gorse/common/util"
 	"github.com/gorse-io/gorse/internal/cluster"
 	"github.com/gorse-io/gorse/server"
 	"github.com/spf13/cobra"
@@ -28,46 +27,29 @@ import (
 var serverCommand = &cobra.Command{
 	Use:   "gorse-server",
 	Short: "The server node of gorse recommender system.",
-	Run: func(cmd *cobra.Command, args []string) {
-		// show version
+	RunE: func(cmd *cobra.Command, args []string) error {
 		showVersion, _ := cmd.PersistentFlags().GetBool("version")
 		if showVersion {
 			fmt.Println(version.BuildInfo())
-			return
+			return nil
 		}
 
-		// setup logger
 		debug, _ := cmd.PersistentFlags().GetBool("debug")
 		log.SetLogger(cmd.PersistentFlags(), debug)
 
-		// create server
 		masterPort, _ := cmd.PersistentFlags().GetInt("master-port")
 		masterHost, _ := cmd.PersistentFlags().GetString("master-host")
 		httpPort, _ := cmd.PersistentFlags().GetInt("http-port")
 		httpHost, _ := cmd.PersistentFlags().GetString("http-host")
-		cachePath, _ := cmd.PersistentFlags().GetString("cache-path")
-		caFile, _ := cmd.PersistentFlags().GetString("ssl-ca")
-		certFile, _ := cmd.PersistentFlags().GetString("ssl-cert")
-		keyFile, _ := cmd.PersistentFlags().GetString("ssl-key")
-		var tlsConfig *util.TLSConfig
-		if caFile != "" && certFile != "" && keyFile != "" {
-			tlsConfig = &util.TLSConfig{
-				SSLCA:   caFile,
-				SSLCert: certFile,
-				SSLKey:  keyFile,
-			}
-		} else if caFile == "" && certFile == "" && keyFile == "" {
-			tlsConfig = nil
-		} else {
-			log.Logger().Fatal("incomplete SSL configuration",
-				zap.String("ssl_ca", caFile),
-				zap.String("ssl_cert", certFile),
-				zap.String("ssl_key", keyFile))
+		tlsConfig, err := cluster.TLSConfig(cmd.PersistentFlags())
+		if err != nil {
+			return err
 		}
-		s := server.NewServer(masterHost, masterPort, httpHost, httpPort, cachePath, tlsConfig)
+		s := server.NewServer(masterHost, masterPort, httpHost, httpPort, "", tlsConfig)
 
 		cluster.Serve(s)
 		log.Logger().Info("stop gorse server successfully")
+		return nil
 	},
 }
 
@@ -76,13 +58,12 @@ func init() {
 	serverCommand.PersistentFlags().BoolP("version", "v", false, "gorse version")
 	serverCommand.PersistentFlags().Int("master-port", 8086, "port of master node")
 	serverCommand.PersistentFlags().String("master-host", "127.0.0.1", "host of master node")
-	serverCommand.PersistentFlags().Int("http-port", 8087, "host for RESTful APIs and Prometheus metrics export")
-	serverCommand.PersistentFlags().String("http-host", "127.0.0.1", "port for RESTful APIs and Prometheus metrics export")
+	serverCommand.PersistentFlags().Int("http-port", 8087, "port for RESTful APIs and Prometheus metrics export")
+	serverCommand.PersistentFlags().String("http-host", "127.0.0.1", "host for RESTful APIs and Prometheus metrics export")
 	serverCommand.PersistentFlags().Bool("debug", false, "use debug log mode")
-	serverCommand.PersistentFlags().String("cache-path", "server_cache.data", "path of cache file")
-	serverCommand.PersistentFlags().String("ssl-ca", "", "path of SSL CA")
-	serverCommand.PersistentFlags().String("ssl-cert", "", "path of SSL certificate")
-	serverCommand.PersistentFlags().String("ssl-key", "", "path of SSL key")
+	serverCommand.PersistentFlags().String("cache-path", "", "unused")
+	_ = serverCommand.PersistentFlags().MarkDeprecated("cache-path", "this node does not use a local cache file")
+	cluster.AddTLSFlags(serverCommand.PersistentFlags())
 }
 
 func main() {

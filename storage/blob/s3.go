@@ -46,7 +46,7 @@ func NewS3(cfg config.S3Config, bucket string, prefix string) (*S3, error) {
 	}, nil
 }
 
-// Open a file in S3 for reading. This function returns an io.Reader that can be used to read the file's content.
+// Open returns an S3 object reader that the caller must close.
 func (s *S3) Open(name string) (io.ReadCloser, error) {
 	object, err := s.GetObject(context.Background(), s.bucket, filepath.Join(s.prefix, name), minio.GetObjectOptions{})
 	if err != nil {
@@ -59,16 +59,10 @@ func (s *S3) Open(name string) (io.ReadCloser, error) {
 // file. It also returns a done channel that is closed when the writing is complete.
 func (s *S3) Create(name string) (io.WriteCloser, chan struct{}, error) {
 	fullPath := filepath.Join(s.prefix, name)
-	pr, pw := io.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, err := s.PutObject(context.Background(), s.bucket, fullPath, pr, -1, minio.PutObjectOptions{})
-		if err != nil {
-			log.Logger().Error("failed to upload file to S3", zap.String("file", fullPath), zap.Error(err))
-		}
-	}()
-	return pw, done, nil
+	return startUpload(func(reader io.Reader) error {
+		_, err := s.PutObject(context.Background(), s.bucket, fullPath, reader, -1, minio.PutObjectOptions{})
+		return err
+	})
 }
 
 // List files in the S3 bucket with the specified prefix. This function returns a slice of file names.

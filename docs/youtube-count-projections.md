@@ -60,7 +60,10 @@ capacity claims.
 
 ## Tests and reproduction
 
-Set `TWITCH_COUNT_MYSQL_URI` to an isolated disposable MySQL database and run:
+Set `TWITCH_COUNT_MYSQL_URI` to an isolated disposable MySQL 8 database. The
+concurrent patch tests read `performance_schema.data_locks` to confirm the
+second writer is blocked on the fixture row. Use a test account with read
+access to that table. Run the suite and optional experiments with
 
 ```sh
 go test ./storage/data ./server ./config

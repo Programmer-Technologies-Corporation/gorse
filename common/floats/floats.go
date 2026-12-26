@@ -274,7 +274,7 @@ func MulConstAddTo(a []float32, c float32, b, dst []float32) {
 	feature.mulConstAddTo(a, c, b, dst)
 }
 
-// MulConstAddTo multiplies a vector and a const, then adds to dst: dst = dst + a * c
+// MulConstAdd multiplies a vector and a const, then adds to dst: dst = dst + a * c
 func MulConstAdd(a []float32, c float32, dst []float32) {
 	if len(a) != len(dst) {
 		panic("floats: slice lengths do not match")

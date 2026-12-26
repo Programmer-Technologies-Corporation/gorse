@@ -16,6 +16,7 @@ package master
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -230,8 +231,6 @@ func (s *MasterTestSuite) TestFindItemToItem() {
 	s.Equal([]string{"7", "5", "1"}, cache.ConvertDocumentsToValues(similar))
 
 	// similar items (common labels)
-	err = s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyItemTime, "8"), time.Now()))
-	s.NoError(err)
 	s.Config.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "tags", Type: "tags", Column: "item.Labels"}}
 	s.NoError(s.updateItemToItem(s.T().Context(), dataSet))
 	similar, err = logics.QueryItemToItem(ctx, s.VectorClient, s.Config.Recommend.ItemToItem[0], "8", nil, s.Config.Recommend.CacheSize)
@@ -243,10 +242,6 @@ func (s *MasterTestSuite) TestFindItemToItem() {
 	s.Equal([]string{"0", "2", "6"}, cache.ConvertDocumentsToValues(similar))
 
 	// similar items (auto)
-	err = s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyItemTime, "8"), time.Now()))
-	s.NoError(err)
-	err = s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyItemTime, "9"), time.Now()))
-	s.NoError(err)
 	s.Config.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "auto", Type: "auto"}}
 	s.NoError(s.updateItemToItem(s.T().Context(), dataSet))
 	similar, err = logics.QueryItemToItem(ctx, s.VectorClient, s.Config.Recommend.ItemToItem[0], "8", nil, s.Config.Recommend.CacheSize)
@@ -315,8 +310,6 @@ func (s *MasterTestSuite) TestUserToUser() {
 	s.Equal([]string{"7", "5", "3"}, cache.ConvertDocumentsToValues(similar))
 
 	// similar items (common labels)
-	err = s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyUserTime, "8"), time.Now()))
-	s.NoError(err)
 	s.Config.Recommend.UserToUser = []config.UserToUserConfig{{Name: "tags", Type: "tags", Column: "user.Labels"}}
 	s.NoError(s.updateUserToUser(s.T().Context(), dataSet))
 	similar, err = logics.QueryUserToUser(ctx, s.VectorClient, s.Config.Recommend.UserToUser[0], "8", s.Config.Recommend.CacheSize)
@@ -324,10 +317,6 @@ func (s *MasterTestSuite) TestUserToUser() {
 	s.Equal([]string{"0", "2", "4"}, cache.ConvertDocumentsToValues(similar))
 
 	// similar items (auto)
-	err = s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyUserTime, "8"), time.Now()))
-	s.NoError(err)
-	err = s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyUserTime, "9"), time.Now()))
-	s.NoError(err)
 	s.Config.Recommend.UserToUser = []config.UserToUserConfig{{Name: "auto", Type: "auto"}}
 	s.NoError(s.updateUserToUser(s.T().Context(), dataSet))
 	similar, err = logics.QueryUserToUser(ctx, s.VectorClient, s.Config.Recommend.UserToUser[0], "8", s.Config.Recommend.CacheSize)
@@ -376,6 +365,35 @@ func (s *MasterTestSuite) TestEmitSnapshot() {
 	s.Equal(int64(len(feedbacks)), snapshot.FeedbackCount)
 	s.Equal(deepSize(feedbacks), snapshot.FeedbackBytes)
 	s.False(snapshot.Timestamp.IsZero())
+}
+
+// GORM decodes numeric scalars as float64. Feed json.Number labels directly
+// through the same streaming interface used by the dataset loader.
+type numericLabelSource struct{ data.Database }
+
+func (numericLabelSource) GetUserStream(ctx context.Context, _ int) (chan []data.User, chan error) {
+	return retentionStream(ctx, []data.User{
+		{UserId: "a", Labels: map[string]any{"level": json.Number("2.5"), "single": json.Number("9")}},
+		{UserId: "b", Labels: map[string]any{"level": json.Number("7")}},
+	})
+}
+func (numericLabelSource) GetItemStream(ctx context.Context, _ int, _ *time.Time) (chan []data.Item, chan error) {
+	return retentionStream(ctx, []data.Item{
+		{ItemId: "a", Labels: map[string]any{"size": json.Number("3")}},
+		{ItemId: "b", Labels: map[string]any{"size": json.Number("4")}},
+	})
+}
+
+func (s *MasterTestSuite) TestLoadNumericLabels() {
+	ctx := s.T().Context()
+	clicks, ranking, err := s.LoadDataFromDatabase(ctx, numericLabelSource{s.DataClient}, nil, nil, nil, 0, 0, NewOnlineEvaluator(nil, nil), nil)
+	s.Require().NoError(err)
+	for id, expected := range map[string]float32{"a": 2.5, "b": 7} {
+		s.Equal([]lo.Tuple2[int32, float32]{{A: 0, B: expected}}, clicks.UserLabels[ranking.GetUserDict().Id(id)])
+	}
+	for id, expected := range map[string]float32{"a": 3, "b": 4} {
+		s.Equal([]lo.Tuple2[int32, float32]{{A: 0, B: expected}}, clicks.ItemLabels[ranking.GetItemDict().Id(id)])
+	}
 }
 
 func (s *MasterTestSuite) TestLoadDataFromDatabase() {
@@ -474,21 +492,13 @@ func (s *MasterTestSuite) TestLoadDataFromDatabase() {
 	s.Equal(55, datasets.clickTrainSet.PositiveCount+datasets.clickTestSet.PositiveCount)
 	s.Equal(55, datasets.clickTrainSet.NegativeCount+datasets.clickTestSet.NegativeCount)
 
-	// check latest items
-	latest, err := s.DataClient.GetLatestItems(ctx, 3, nil, nil)
-	s.NoError(err)
-	s.Equal([]data.Item{
-		items[8],
-		items[7],
-		items[6],
-	}, latest)
-	latest, err = s.DataClient.GetLatestItems(ctx, 3, []string{"2"}, nil)
-	s.NoError(err)
-	s.Equal([]data.Item{
-		items[8],
-		items[5],
-		items[2],
-	}, latest)
+	loaded := datasets.rankingDataset.GetItems()
+	for _, item := range items {
+		index := datasets.rankingDataset.GetItemDict().Id(item.ItemId)
+		s.Require().GreaterOrEqual(index, int32(0))
+		s.Equal(item.Timestamp, loaded[index].Timestamp)
+		s.Equal(item.Categories, loaded[index].Categories)
+	}
 
 	// check categories
 	categoryScores, err := s.CacheClient.SearchScores(ctx, cache.ItemCategories, "", nil, 0, -1)
@@ -566,11 +576,12 @@ func (s *MasterTestSuite) TestNegativeFeedbackPriority() {
 	s.Equal(4, datasets.clickTrainSet.PositiveCount+datasets.clickTestSet.PositiveCount)
 	s.Equal(5, datasets.clickTrainSet.NegativeCount+datasets.clickTestSet.NegativeCount)
 
-	// Verify negative feedback items are excluded from recommendations
+	// Allow positive history back into recommendations, but never disliked items.
+	s.Config.Recommend.Replacement.EnableReplacement = true
 	recommender, err := logics.NewRecommender(ctx, s.Config, s.CacheClient, s.DataClient, s.VectorClient, true, "1", nil)
-	s.NoError(err)
+	s.Require().NoError(err)
 	excludeSet := recommender.ExcludeSet()
-	// User 1 should have item 0 in exclude set (due to dislike)
+	s.False(excludeSet.Contains("1"), "positive-only history remains eligible")
 	s.True(excludeSet.Contains("0"), "item 0 should be excluded due to dislike feedback")
 }
 

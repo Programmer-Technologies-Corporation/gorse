@@ -72,7 +72,7 @@ func TestNoDatabase(t *testing.T) {
 
 	err = database.BatchInsertFeedback(ctx, nil, false, false, false)
 	assert.ErrorIs(t, err, storage.ErrNoDatabase)
-	err = database.BatchInsertFeedback(ctx, nil, false, false, false)
+	_, err = database.GetLatestItems(ctx, 1, nil, nil)
 	assert.ErrorIs(t, err, storage.ErrNoDatabase)
 	_, err = database.GetUserFeedback(ctx, "", new(time.Now()))
 	assert.ErrorIs(t, err, storage.ErrNoDatabase)

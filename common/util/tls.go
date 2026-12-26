@@ -17,10 +17,11 @@ package util
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"os"
+
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/security/advancedtls"
-	"os"
 )
 
 type TLSConfig struct {
@@ -29,8 +30,7 @@ type TLSConfig struct {
 	SSLKey  string
 }
 
-func NewServerCreds(o *TLSConfig) (credentials.TransportCredentials, error) {
-	// Load certification authority
+func (o *TLSConfig) options() (*advancedtls.Options, error) {
 	ca := x509.NewCertPool()
 	pem, err := os.ReadFile(o.SSLCA)
 	if err != nil {
@@ -39,41 +39,11 @@ func NewServerCreds(o *TLSConfig) (credentials.TransportCredentials, error) {
 	if !ca.AppendCertsFromPEM(pem) {
 		return nil, errors.New("failed to append certificate")
 	}
-	// Load certification
 	certificate, err := tls.LoadX509KeyPair(o.SSLCert, o.SSLKey)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	// Create server credentials
-	return advancedtls.NewServerCreds(&advancedtls.Options{
-		IdentityOptions: advancedtls.IdentityCertificateOptions{
-			Certificates: []tls.Certificate{certificate},
-		},
-		RootOptions: advancedtls.RootCertificateOptions{
-			RootCertificates: ca,
-		},
-		RequireClientCert: true,
-		VerificationType:  advancedtls.CertVerification,
-	})
-}
-
-func NewClientCreds(o *TLSConfig) (credentials.TransportCredentials, error) {
-	// Load certification authority
-	ca := x509.NewCertPool()
-	pem, err := os.ReadFile(o.SSLCA)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	if !ca.AppendCertsFromPEM(pem) {
-		return nil, errors.New("failed to append certificate")
-	}
-	// Load certification
-	certificate, err := tls.LoadX509KeyPair(o.SSLCert, o.SSLKey)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	// Create client credentials
-	return advancedtls.NewClientCreds(&advancedtls.Options{
+	return &advancedtls.Options{
 		IdentityOptions: advancedtls.IdentityCertificateOptions{
 			Certificates: []tls.Certificate{certificate},
 		},
@@ -81,5 +51,22 @@ func NewClientCreds(o *TLSConfig) (credentials.TransportCredentials, error) {
 			RootCertificates: ca,
 		},
 		VerificationType: advancedtls.CertVerification,
-	})
+	}, nil
+}
+
+func NewServerCreds(o *TLSConfig) (credentials.TransportCredentials, error) {
+	options, err := o.options()
+	if err != nil {
+		return nil, err
+	}
+	options.RequireClientCert = true
+	return advancedtls.NewServerCreds(options)
+}
+
+func NewClientCreds(o *TLSConfig) (credentials.TransportCredentials, error) {
+	options, err := o.options()
+	if err != nil {
+		return nil, err
+	}
+	return advancedtls.NewClientCreds(options)
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/gorse-io/gorse/common/log"
 	"github.com/gorse-io/gorse/storage"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -33,8 +34,6 @@ var (
 )
 
 func init() {
-	// os.Setenv("MYSQL_URI", "mysql://root:password@tcp(127.0.0.1:3306)/")
-	// os.Setenv("POSTGRES_URI", "postgres://gorse:gorse_pass@127.0.0.1/")
 	mySqlDSN = os.Getenv("MYSQL_URI")
 	postgresDSN = os.Getenv("POSTGRES_URI")
 }
@@ -128,8 +127,22 @@ func (suite *SQLiteTestSuite) SetupSuite() {
 	suite.NoError(err)
 }
 
-func (suite *SQLiteTestSuite) TearDownSuite() {
-	suite.NoError(suite.Close())
+func TestSQLiteScanReturnsLateError(t *testing.T) {
+	database, err := Open("sqlite://"+t.TempDir()+"/cache.db", "gorse_")
+	require.NoError(t, err)
+	defer database.Close()
+	db := database.(*SQLDatabase)
+	// The first row succeeds. SQLite evaluates the malformed JSON on the next step.
+	_, err = db.client.Exec("CREATE VIEW " + db.ValuesTable() +
+		" AS SELECT 'first' AS name UNION ALL SELECT json('invalid')")
+	require.NoError(t, err)
+	var keys []string
+	err = db.Scan(func(key string) error {
+		keys = append(keys, key)
+		return nil
+	})
+	require.Equal(t, []string{"first"}, keys)
+	require.ErrorContains(t, err, "malformed JSON")
 }
 
 func TestSQLite(t *testing.T) {

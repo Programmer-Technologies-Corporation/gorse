@@ -26,8 +26,6 @@ import (
 	"github.com/gorse-io/gorse/common/monitor"
 	"github.com/gorse-io/gorse/common/util"
 	"github.com/gorse-io/gorse/config"
-	"github.com/gorse-io/gorse/dataset"
-	"github.com/gorse-io/gorse/model"
 	"github.com/gorse-io/gorse/model/cf"
 	"github.com/gorse-io/gorse/model/ctr"
 	"github.com/gorse-io/gorse/protocol"
@@ -41,17 +39,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func newRankingDataset() (*dataset.Dataset, *dataset.Dataset) {
-	return dataset.NewDataset(time.Now(), 0, 0), dataset.NewDataset(time.Now(), 0, 0)
-}
-
-func newClickDataset() (*ctr.Dataset, *ctr.Dataset) {
-	dataSet := &ctr.Dataset{
-		Index: dataset.NewUnifiedMapIndexBuilder().Build(),
-	}
-	return dataSet, dataSet
-}
-
 type mockMasterRPC struct {
 	Master
 	addr       chan string
@@ -64,14 +51,6 @@ func newMockMasterRPC(t *testing.T) *mockMasterRPC {
 	assert.NoError(t, err)
 	err = metaStore.Init()
 	assert.NoError(t, err)
-	// create click model
-	train, test := newClickDataset()
-	fm := ctr.NewAFM(model.Params{model.NEpochs: 0})
-	fm.Fit(t.Context(), train, test, &ctr.FitConfig{})
-	// create ranking model
-	trainSet, testSet := newRankingDataset()
-	bpr := cf.NewBPR(model.Params{model.NEpochs: 0})
-	bpr.Fit(t.Context(), trainSet, testSet, cf.NewFitConfig())
 	return &mockMasterRPC{
 		Master: Master{
 			RestServer: server.RestServer{
@@ -128,6 +107,7 @@ func TestRPC(t *testing.T) {
 	address := <-rpcServer.addr
 	conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	assert.NoError(t, err)
+	defer conn.Close()
 	client := protocol.NewMasterClient(conn)
 	ctx := t.Context()
 
@@ -169,8 +149,6 @@ func TestRPC(t *testing.T) {
 		&protocol.NodeInfo{NodeType: protocol.NodeType_Worker, Uuid: "worker2", Hostname: "yoga"})
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"worker2"}, metaResp.Workers)
-
-	rpcServer.Stop()
 }
 
 func TestReloadConfig(t *testing.T) {

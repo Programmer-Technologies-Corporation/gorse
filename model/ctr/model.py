@@ -125,7 +125,7 @@ class Evaluator:
 class FactorizationMachine(torch.nn.Module):
 
     def __init__(
-            self, num_fields: int, num_features: int, k: int = 8, init_stddev=0.01
+            self, num_features: int, k: int = 8, init_stddev=0.01
     ) -> None:
         super().__init__()
         self.b = torch.nn.Parameter(torch.zeros(1))
@@ -199,7 +199,7 @@ class FactorizationMachine(torch.nn.Module):
 @click.option('-device', default="cpu", help="Device to use.")
 def main(dataset: str, dim: int, iter: int, learn_rate: float, regular: float, device: str):
     train, test = load_dataset(dataset)
-    model = FactorizationMachine(train.num_fields, train.num_features, dim)
+    model = FactorizationMachine(train.num_features, dim)
     model.fit(train, test, iter, learn_rate, regular, device=device)
 
 

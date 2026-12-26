@@ -19,6 +19,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/gorse-io/gorse/storage"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -134,6 +137,9 @@ func (suite *baseTestSuite) TestExists() {
 	// Test deleted key no longer exists
 	ret = suite.Get(ctx, Key("test", "exists"))
 	suite.False(ret.Exists())
+	value, err = ret.String()
+	suite.NoError(err)
+	suite.Empty(value)
 
 	// Test with integer values
 	err = suite.Set(ctx, Integer(Key("test", "int"), 42))
@@ -181,6 +187,9 @@ func (suite *baseTestSuite) TestPurge() {
 	suite.NoError(err)
 	ret = suite.Get(ctx, "key")
 	suite.False(ret.Exists())
+	value, err := ret.String()
+	suite.NoError(err)
+	suite.Empty(value)
 
 	// purge empty dataset
 	err = suite.Purge()
@@ -309,13 +318,13 @@ func (suite *baseTestSuite) TestDocument() {
 	suite.NoError(err)
 	suite.Empty(documents)
 
-	// update is hidden
-	err = suite.UpdateScores(ctx, []string{"a"}, nil, "0", ScorePatch{IsHidden: new(false)})
-	suite.NoError(err)
-	documents, err = suite.SearchScores(ctx, "a", "", []string{"b"}, 0, 1)
-	suite.NoError(err)
-	suite.Len(documents, 1)
-	suite.Equal("0", documents[0].Id)
+	err = suite.UpdateScores(ctx, []string{"a"}, nil, "0", ScorePatch{
+		IsHidden: new(false), Categories: []string{"updated"}, Score: new(42.0),
+	})
+	suite.Require().NoError(err)
+	documents, err = suite.SearchScores(ctx, "a", "", []string{"updated"}, 0, 1)
+	suite.Require().NoError(err)
+	suite.Equal([]Score{{Id: "0", Score: 42, Categories: []string{"updated"}, Timestamp: ts}}, documents)
 }
 
 func (suite *baseTestSuite) TestSubsetDocument() {
@@ -444,35 +453,42 @@ func (suite *baseTestSuite) TestScanScores() {
 			{Id: "9", Score: 9, Categories: []string{"b"}, Timestamp: timestamp},
 		},
 	}
-	for k, v := range scores {
-		err := suite.AddScores(suite.T().Context(), k.A, k.B, v)
-		suite.NoError(err)
+	type scannedScore struct {
+		collection, subset, id string
+		timestamp              time.Time
+	}
+	var expected, actual []scannedScore
+	ctx := suite.T().Context()
+	for key, rows := range scores {
+		suite.Require().NoError(suite.AddScores(ctx, key.A, key.B, rows))
+		for _, row := range rows {
+			expected = append(expected, scannedScore{key.A, key.B, row.Id, row.Timestamp})
+		}
 	}
 
-	// scan scores
-	totalScores := 0
-	ctx := suite.T().Context()
+	// Redis Cluster may call back concurrently from different masters.
+	var mu sync.Mutex
 	err := suite.ScanScores(ctx, func(collection, id, subset string, t time.Time) error {
-		totalScores++
-		suite.Equal(timestamp, t.UTC())
+		mu.Lock()
+		actual = append(actual, scannedScore{collection, subset, id, t.UTC()})
+		mu.Unlock()
 		return nil
 	})
-	suite.NoError(err)
-	suite.Equal(9, totalScores)
+	suite.Require().NoError(err)
+	suite.ElementsMatch(expected, actual)
 
-	// scan scores with timeout
-	scanScores := 0
-	ctx, cancel := context.WithTimeout(suite.T().Context(), time.Millisecond)
+	var scanned atomic.Int32
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
 	err = suite.ScanScores(ctx, func(collection, id, subset string, timestamp time.Time) error {
-		time.Sleep(time.Millisecond)
-		scanScores++
+		scanned.Add(1)
+		<-ctx.Done()
 		return nil
 	})
-	if err != nil && status.Code(err) != codes.DeadlineExceeded {
+	if status.Code(err) != codes.DeadlineExceeded {
 		suite.ErrorIs(err, context.DeadlineExceeded)
 	}
-	suite.Less(scanScores, 9)
+	suite.Less(int(scanned.Load()), len(expected))
 }
 
 func (suite *baseTestSuite) TestTimeSeries() {
@@ -569,36 +585,29 @@ func benchmark(b *testing.B, database Database) {
 	})
 }
 
-func benchmarkAddDocuments(b *testing.B, database Database) {
-	ctx := b.Context()
-	var documents []Score
-	for i := 1; i <= b.N; i++ {
-		documents = append(documents, Score{
+func benchmarkDocuments(size int) []Score {
+	documents := make([]Score, size)
+	for i := 1; i <= size; i++ {
+		documents[i-1] = Score{
 			Id:         strconv.Itoa(i),
 			Score:      float64(-i),
 			Categories: lo.Map(primeFactor(i), func(n, _ int) string { return strconv.Itoa(n) }),
 			Timestamp:  time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
-		})
+		}
 	}
+	return documents
+}
+
+func benchmarkAddDocuments(b *testing.B, database Database) {
+	ctx := b.Context()
+	documents := benchmarkDocuments(b.N)
 	b.ResetTimer()
-	err := database.AddScores(ctx, "a", "", documents)
-	assert.NoError(b, err)
+	require.NoError(b, database.AddScores(ctx, "a", "", documents))
 }
 
 func benchmarkSearchDocuments(b *testing.B, database Database) {
-	// insert data
 	ctx := b.Context()
-	var documents []Score
-	for i := 1; i <= benchmarkDataSize; i++ {
-		documents = append(documents, Score{
-			Id:         strconv.Itoa(i),
-			Score:      float64(-i),
-			Categories: lo.Map(primeFactor(i), func(n, _ int) string { return strconv.Itoa(n) }),
-			Timestamp:  time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
-		})
-	}
-	err := database.AddScores(ctx, "a", "", documents)
-	assert.NoError(b, err)
+	require.NoError(b, database.AddScores(ctx, "a", "", benchmarkDocuments(benchmarkDataSize)))
 	// search data
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -613,14 +622,22 @@ func benchmarkSearchDocuments(b *testing.B, database Database) {
 
 func benchmarkUpdateDocuments(b *testing.B, database Database) {
 	ctx := b.Context()
+	require.NoError(b, database.AddScores(ctx, "updates", "", benchmarkDocuments(benchmarkDataSize)))
+	highest := 0
 	b.ResetTimer()
-	for i := 1; i <= b.N; i++ {
-		// select a random number
+	for i := 0; i < b.N; i++ {
 		n := rand.IntN(benchmarkDataSize) + 1
-		// update documents
-		err := database.UpdateScores(ctx, []string{"a"}, nil, strconv.Itoa(n), ScorePatch{
+		highest = max(highest, n)
+		if err := database.UpdateScores(ctx, []string{"updates"}, nil, strconv.Itoa(n), ScorePatch{
 			Score: new(float64(n)),
-		})
-		assert.NoError(b, err)
+		}); err != nil {
+			b.Fatal(err)
+		}
 	}
+	b.StopTimer()
+	rows, err := database.SearchScores(ctx, "updates", "", nil, 0, 1)
+	require.NoError(b, err)
+	require.Len(b, rows, 1)
+	require.Equal(b, strconv.Itoa(highest), rows[0].Id)
+	require.Equal(b, float64(highest), rows[0].Score)
 }

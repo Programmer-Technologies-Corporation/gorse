@@ -77,7 +77,7 @@ func CheckPanic() {
 	}
 }
 
-// ValidateId validates user/item id. Id cannot be empty and contain [/,].
+// ValidateId rejects blank user or item IDs and IDs containing a slash.
 func ValidateId(text string) error {
 	text = strings.TrimSpace(text)
 	if text == "" {

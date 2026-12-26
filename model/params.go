@@ -15,8 +15,8 @@
 package model
 
 import (
+	"fmt"
 	"maps"
-	"reflect"
 
 	"github.com/gorse-io/gorse/common/log"
 	"go.uber.org/zap"
@@ -67,6 +67,10 @@ func (parameters Params) Copy() Params {
 	return newParams
 }
 
+func logTypeMismatch(name ParamName, value any) {
+	log.Logger().Error("type mismatch", zap.String("param_name", string(name)), zap.String("actual_type", fmt.Sprintf("%T", value)))
+}
+
 // GetBool gets a boolean parameter by name. Returns _default if not exists or type doesn't match.
 func (parameters Params) GetBool(name ParamName, _default bool) bool {
 	if val, exist := parameters[name]; exist {
@@ -74,9 +78,7 @@ func (parameters Params) GetBool(name ParamName, _default bool) bool {
 		case bool:
 			return val
 		default:
-			log.Logger().Error("type mismatch",
-				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+			logTypeMismatch(name, val)
 		}
 	}
 	return _default
@@ -89,9 +91,7 @@ func (parameters Params) GetInt(name ParamName, _default int) int {
 		case int:
 			return val
 		default:
-			log.Logger().Error("type mismatch",
-				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+			logTypeMismatch(name, val)
 		}
 	}
 	return _default
@@ -107,9 +107,7 @@ func (parameters Params) GetInt64(name ParamName, _default int64) int64 {
 		case int:
 			return int64(val)
 		default:
-			log.Logger().Error("type mismatch",
-				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+			logTypeMismatch(name, val)
 		}
 	}
 	return _default
@@ -125,9 +123,7 @@ func (parameters Params) GetFloat32(name ParamName, _default float32) float32 {
 		case int:
 			return float32(val)
 		default:
-			log.Logger().Error("type mismatch",
-				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+			logTypeMismatch(name, val)
 		}
 	}
 	return _default
@@ -147,9 +143,7 @@ func (parameters Params) GetIntSlice(name ParamName, _default []int) []int {
 		case []int:
 			return val
 		default:
-			log.Logger().Error("type mismatch",
-				zap.String("param_name", string(name)),
-				zap.String("actual_type", reflect.TypeFor[ParamName]().Name()))
+			logTypeMismatch(name, val)
 		}
 	}
 	return _default

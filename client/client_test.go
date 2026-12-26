@@ -245,7 +245,6 @@ func (suite *GorseClientTestSuite) TestRecommend() {
 	suite.NoError(err)
 	recommendations, err := suite.client.GetRecommend(ctx, "3000", client.RecommendOptions{N: 3})
 	suite.NoError(err)
-	suite.Len(recommendations, 3)
 	if suite.Len(recommendations, 3) {
 		suite.Equal("315", recommendations[0].Id)
 		suite.Equal("1432", recommendations[1].Id)

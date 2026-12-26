@@ -254,7 +254,7 @@ func (db *SQLDatabase) Scan(work func(string) error) error {
 		}
 	}
 
-	return nil
+	return errors.WithStack(valuerRows.Err())
 }
 
 func (db *SQLDatabase) Purge() error {
@@ -304,7 +304,7 @@ func (db *SQLDatabase) Get(ctx context.Context, name string) *ReturnValue {
 		}
 		return &ReturnValue{value: value, exists: true}
 	}
-	return &ReturnValue{value: "", exists: false}
+	return &ReturnValue{err: errors.WithStack(rs.Err())}
 }
 
 func (db *SQLDatabase) Delete(ctx context.Context, name string) error {
@@ -374,6 +374,7 @@ func (db *SQLDatabase) SearchScores(ctx context.Context, collection, subset stri
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	defer rows.Close()
 	documents := make([]Score, 0, 10)
 	for rows.Next() {
 		switch db.driver {
@@ -396,6 +397,9 @@ func (db *SQLDatabase) SearchScores(ctx context.Context, collection, subset stri
 			document.Timestamp = document.Timestamp.In(time.UTC)
 			documents = append(documents, document)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errors.WithStack(err)
 	}
 	return documents, nil
 }
@@ -469,6 +473,9 @@ func (db *SQLDatabase) ScanScores(ctx context.Context, callback func(collection,
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return errors.WithStack(err)
+		}
 		var collection, id, subset string
 		var timestamp time.Time
 		if err = rows.Scan(&collection, &id, &subset, &timestamp); err != nil {
@@ -478,7 +485,7 @@ func (db *SQLDatabase) ScanScores(ctx context.Context, callback func(collection,
 			return errors.WithStack(err)
 		}
 	}
-	return nil
+	return errors.WithStack(rows.Err())
 }
 
 func (db *SQLDatabase) AddTimeSeriesPoints(ctx context.Context, points []TimeSeriesPoint) error {
@@ -537,6 +544,9 @@ func (db *SQLDatabase) GetTimeSeriesPoints(ctx context.Context, name string, beg
 				return nil, errors.WithStack(err)
 			}
 			points = append(points, point)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, errors.WithStack(err)
 		}
 	}
 	return points, nil

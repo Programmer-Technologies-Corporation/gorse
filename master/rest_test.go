@@ -126,10 +126,7 @@ func (suite *MasterAPITestSuite) SetupTest() {
 	suite.handler.Add(suite.WebService)
 	// creat mock AI server
 	suite.openAIServer = mock.NewOpenAIServer()
-	go func() {
-		_ = suite.openAIServer.Start()
-	}()
-	suite.openAIServer.Ready()
+	suite.Require().NoError(suite.openAIServer.Start())
 	clientConfig := openai.DefaultConfig(suite.openAIServer.AuthToken())
 	clientConfig.BaseURL = suite.openAIServer.BaseURL()
 	suite.openAIClient = openai.NewClientWithConfig(clientConfig)
@@ -387,6 +384,9 @@ func (suite *MasterAPITestSuite) TestGetCluster() {
 
 func (suite *MasterAPITestSuite) TestGetStats() {
 	ctx := suite.T().Context()
+	suite.Config.Recommend.NonPersonalized = []config.NonPersonalizedConfig{{Name: "popular"}, {Name: "latest"}}
+	popular, latest := time.Unix(1234, 0).UTC(), time.Unix(5678, 0).UTC()
+	suite.Require().NoError(suite.CacheClient.Set(ctx, cache.Time(cache.Key(cache.NonPersonalizedUpdateTime, "popular"), popular), cache.Time(cache.Key(cache.NonPersonalizedUpdateTime, "latest"), latest)))
 	// set stats
 	err := suite.CacheClient.Set(ctx, cache.Integer(cache.Key(cache.GlobalMeta, cache.NumUsers), 123))
 	suite.NoError(err)
@@ -404,11 +404,13 @@ func (suite *MasterAPITestSuite) TestGetStats() {
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(marshal(suite.T(), Status{
-			NumUsers:            123,
-			NumItems:            234,
-			NumValidPosFeedback: 345,
-			NumValidNegFeedback: 456,
-			BinaryVersion:       "unknown-version",
+			PopularItemsUpdateTime: popular,
+			LatestItemsUpdateTime:  latest,
+			NumUsers:               123,
+			NumItems:               234,
+			NumValidPosFeedback:    345,
+			NumValidNegFeedback:    456,
+			BinaryVersion:          "unknown-version",
 		})).
 		End()
 }
@@ -495,6 +497,7 @@ func (suite *MasterAPITestSuite) TestGetLatestItems() {
 		Status(http.StatusOK).
 		Body(marshal(suite.T(), scores)).
 		End()
+	suite.checkPages("/api/dashboard/latest", len(scores), scores[1:2])
 }
 
 func (suite *MasterAPITestSuite) TestSearchDocumentsOfItems() {
@@ -648,6 +651,28 @@ func (suite *MasterAPITestSuite) TestFeedback() {
 		Status(http.StatusOK).
 		Body(marshal(suite.T(), feedback)).
 		End()
+	suite.checkPages("/api/dashboard/user/0/feedback/click", len(feedback), feedback[1:2])
+}
+
+func (suite *MasterAPITestSuite) checkPages(path string, size int, second any) {
+	for _, tc := range []struct {
+		offset, n int
+		body      string
+	}{
+		{1, 1, marshal(suite.T(), second)},
+		{0, 0, "[]"},
+		{size, 1, "[]"},
+		{size + 1, 1, "[]"},
+	} {
+		apitest.New().Handler(suite.handler).Get(path).
+			Query("offset", fmt.Sprint(tc.offset)).Query("n", fmt.Sprint(tc.n)).
+			Header("Cookie", suite.cookie).Expect(suite.T()).Status(http.StatusOK).Body(tc.body).End()
+	}
+	for _, tc := range [][2]string{{"-1", "1"}, {"0", "-1"}, {"9223372036854775807", "1"}} {
+		apitest.New().Handler(suite.handler).Get(path).
+			Query("offset", tc[0]).Query("n", tc[1]).
+			Header("Cookie", suite.cookie).Expect(suite.T()).Status(http.StatusBadRequest).End()
+	}
 }
 
 func (suite *MasterAPITestSuite) TestGetRecommends() {
@@ -867,21 +892,26 @@ func (suite *MasterAPITestSuite) TestConfig() {
 	suite.Equal("admin-api-key-secret", suite.Config.Master.AdminAPIKey)
 	suite.Equal("s3-secret-access-key-secret", suite.Config.Blob.S3.SecretAccessKey)
 	suite.Equal("openai-auth-token-secret", suite.Config.OpenAI.AuthToken)
+	redactedConfig.Server.DefaultN++
 	apitest.New().
 		Handler(suite.handler).
 		Post("/api/dashboard/config").
 		Header("Cookie", suite.cookie).
 		Header("Content-Type", "application/json").
-		Body(redactedConfigJSON).
+		Body(marshal(suite.T(), formatConfig(convertToMapStructure(suite.T(), redactedConfig)))).
 		Expect(suite.T()).
 		Status(http.StatusOK).
 		Body(redactedConfigJSON).
 		End()
 	suite.Equal("reranker-auth-token-secret", suite.Config.Recommend.Ranker.RerankerAPI.AuthToken)
 
+	suite.Require().NotEmpty(suite.scheduled)
+	<-suite.scheduled
 	suite.Config.Master.DashboardRedacted = false
 	newConfig := *suite.Config
 	newConfig.Recommend.Ranker.Type = "llm"
+	expected := marshal(suite.T(), formatConfig(convertToMapStructure(suite.T(), newConfig)))
+	newConfig.Server.DefaultN++
 	apitest.New().
 		Handler(suite.handler).
 		Post("/api/dashboard/config").
@@ -890,6 +920,7 @@ func (suite *MasterAPITestSuite) TestConfig() {
 		Body(marshal(suite.T(), formatConfig(convertToMapStructure(suite.T(), newConfig)))).
 		Expect(suite.T()).
 		Status(http.StatusOK).
+		Body(expected).
 		End()
 	suite.Equal("llm", suite.Config.Recommend.Ranker.Type)
 	suite.NotEmpty(suite.scheduled)

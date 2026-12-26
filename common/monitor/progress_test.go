@@ -75,7 +75,6 @@ func TestConcurrentSpanUpdates(t *testing.T) {
 
 func TestProgress(t *testing.T) {
 	t.Run("divide by zero", func(t *testing.T) {
-		// Test case: child with zero Total should not cause panic
 		span := &Span{
 			name:   "parent",
 			status: StatusRunning,
@@ -83,7 +82,6 @@ func TestProgress(t *testing.T) {
 			count:  5,
 			start:  time.Now(),
 		}
-		// Add a child with zero total
 		childSpan := &Span{
 			name:   "child-zero-total",
 			status: StatusRunning,
@@ -93,7 +91,6 @@ func TestProgress(t *testing.T) {
 		}
 		span.children.Store("child-zero-total", childSpan)
 
-		// This should not panic
 		progress := span.Progress()
 		assert.Equal(t, "parent", progress.Name)
 		assert.Equal(t, StatusRunning, progress.Status)
@@ -102,7 +99,6 @@ func TestProgress(t *testing.T) {
 	})
 
 	t.Run("child with zero total", func(t *testing.T) {
-		// Test case: multiple children, one with zero Total
 		span := &Span{
 			name:   "parent",
 			status: StatusRunning,
@@ -110,7 +106,6 @@ func TestProgress(t *testing.T) {
 			count:  5,
 			start:  time.Now(),
 		}
-		// Add a normal child
 		child1 := &Span{
 			name:   "child1",
 			status: StatusRunning,
@@ -118,7 +113,6 @@ func TestProgress(t *testing.T) {
 			count:  50,
 			start:  time.Now(),
 		}
-		// Add a child with zero total
 		child2 := &Span{
 			name:   "child2",
 			status: StatusRunning,
@@ -129,7 +123,6 @@ func TestProgress(t *testing.T) {
 		span.children.Store("child1", child1)
 		span.children.Store("child2", child2)
 
-		// This should not panic
 		progress := span.Progress()
 		assert.Equal(t, "parent", progress.Name)
 		assert.Equal(t, 650, progress.Count)
@@ -137,7 +130,6 @@ func TestProgress(t *testing.T) {
 	})
 
 	t.Run("all children with zero total", func(t *testing.T) {
-		// Test case: all children have zero Total
 		span := &Span{
 			name:   "parent",
 			status: StatusRunning,
@@ -145,7 +137,6 @@ func TestProgress(t *testing.T) {
 			count:  5,
 			start:  time.Now(),
 		}
-		// All children have zero total
 		child1 := &Span{
 			name:   "child1",
 			status: StatusRunning,
@@ -163,7 +154,6 @@ func TestProgress(t *testing.T) {
 		span.children.Store("child1", child1)
 		span.children.Store("child2", child2)
 
-		// This should not panic
 		// childTotal=1, so parentCount = 5 + 1 + 1 = 7, parentTotal = 10
 		progress := span.Progress()
 		assert.Equal(t, "parent", progress.Name)

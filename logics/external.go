@@ -30,7 +30,6 @@ type External struct {
 	vm     *quickjs.VM
 	client *http.Client
 	script string
-	name   string
 }
 
 func NewExternal(cfg config.ExternalConfig) (*External, error) {
@@ -44,7 +43,6 @@ func NewExternal(cfg config.ExternalConfig) (*External, error) {
 		vm:     vm,
 		client: &http.Client{},
 		script: cfg.Script,
-		name:   cfg.Name,
 	}
 	if err = vm.RegisterFunc("fetch", external.fetch, false); err != nil {
 		return nil, errors.WithStack(err)
@@ -80,22 +78,19 @@ func (e *External) Pull(userId string) (res []string, err error) {
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	var raw string
 	switch v := result.(type) {
 	case string:
-		var items []string
-		if err := json.Unmarshal([]byte(v), &items); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		return items, nil
+		raw = v
 	case *quickjs.Object:
-		var items []string
-		if err := json.Unmarshal([]byte(v.String()), &items); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		return items, nil
+		raw = v.String()
 	default:
 		return nil, errors.New("script must return string or object")
 	}
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return res, nil
 }
 
 func (e *External) fetch(args ...quickjs.Value) quickjs.Value {
@@ -129,6 +124,7 @@ func (e *External) fetch(args ...quickjs.Value) quickjs.Value {
 	if err != nil {
 		panic(err)
 	}
+	defer resp.Body.Close()
 	return e.newResponse(resp)
 }
 
@@ -177,9 +173,6 @@ func (e *External) parseRequest(url string, req quickjs.Value) *http.Request {
 
 // newResponse convert http.Response to Fetch API Response.
 func (e *External) newResponse(resp *http.Response) quickjs.Value {
-	if resp == nil {
-		return quickjs.UndefinedValue
-	}
 	response := lo.Must(e.vm.NewObjectValue())
 	// Response.ok
 	okKey := lo.Must(e.vm.NewAtom("ok"))

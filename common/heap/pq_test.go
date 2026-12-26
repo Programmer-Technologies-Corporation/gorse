@@ -35,11 +35,11 @@ func TestPriorityQueue(t *testing.T) {
 	assert.ElementsMatch(t, elements, pq.Values())
 	assert.Equal(t, len(elements), len(pq.Elems()))
 
-	// test clone
 	cp := pq.Clone()
+	cp.Push(elements[0], -1)
+	assert.Equal(t, pq.Elems(), cp.Elems())
 	assert.Equal(t, len(elements), cp.Len())
 
-	// test peek pop
 	sort.Sort(sortutil.Int32Slice(elements))
 	for _, e := range elements {
 		value, weight := pq.Peek()
@@ -50,7 +50,6 @@ func TestPriorityQueue(t *testing.T) {
 		assert.Equal(t, e, int32(weight))
 	}
 
-	// test reverse
 	r := cp.Reverse()
 	slices.Reverse(elements)
 	for _, e := range elements {

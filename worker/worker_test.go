@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,7 +39,6 @@ import (
 	"github.com/gorse-io/gorse/dataset"
 	"github.com/gorse-io/gorse/logics"
 	"github.com/gorse-io/gorse/model"
-	"github.com/gorse-io/gorse/model/cf"
 	"github.com/gorse-io/gorse/model/ctr"
 	"github.com/gorse-io/gorse/protocol"
 	"github.com/gorse-io/gorse/storage"
@@ -102,8 +100,6 @@ func (suite *WorkerTestSuite) SetupTest() {
 	suite.Config.Recommend.Fallback.Recommenders = []string{"latest"}
 	suite.Jobs = 1
 	suite.dontskipColdStartUsers = true
-	// reset random generator
-	suite.randGenerator = rand.New(rand.NewPCG(0, 0))
 	// reset models and vectors
 	suite.MatrixFactorizationUsers = nil
 	suite.MatrixFactorizationId = 1
@@ -147,7 +143,7 @@ func (suite *WorkerTestSuite) TestCheckRecommendCacheTimeout() {
 	err := suite.CacheClient.AddScores(ctx, cache.Recommend, "0", []cache.Score{{Id: "0", Score: 0, Categories: []string{""}}})
 	suite.NoError(err)
 
-	// digest mismatch
+	// missing digest
 	suite.True(suite.checkRecommendCacheOutOfDate(ctx, "0"))
 	err = suite.CacheClient.Set(ctx, cache.String(cache.Key(cache.RecommendDigest, "0"), suite.Config.Recommend.Hash()))
 	suite.NoError(err)
@@ -161,6 +157,9 @@ func (suite *WorkerTestSuite) TestCheckRecommendCacheTimeout() {
 	err = suite.CacheClient.Set(ctx, cache.Time(cache.Key(cache.RecommendUpdateTime, "0"), time.Now().Add(time.Hour*100)))
 	suite.NoError(err)
 	suite.False(suite.checkRecommendCacheOutOfDate(ctx, "0"))
+	suite.Require().NoError(suite.CacheClient.Set(ctx, cache.String(cache.Key(cache.RecommendDigest, "0"), "different-config")))
+	suite.True(suite.checkRecommendCacheOutOfDate(ctx, "0"))
+	suite.Require().NoError(suite.CacheClient.Set(ctx, cache.String(cache.Key(cache.RecommendDigest, "0"), suite.Config.Recommend.Hash())))
 	err = suite.CacheClient.DeleteScores(ctx, []string{cache.Recommend}, cache.ScoreCondition{Subset: new("0")})
 	suite.NoError(err)
 	suite.True(suite.checkRecommendCacheOutOfDate(ctx, "0"))
@@ -195,8 +194,8 @@ func (suite *WorkerTestSuite) TestRecommendCollaborative() {
 	suite.NoError(err)
 
 	// create mock model
-	matrixFactorizationItemVectors := make([]vectors.Vector, 0, 10)
-	for i := range 10 {
+	matrixFactorizationItemVectors := make([]vectors.Vector, 0, 12)
+	for i := range 12 {
 		vector := vectors.Vector{Id: strconv.Itoa(i), Values: []float32{float32(i), 1}}
 		if i == 1 || i == 3 {
 			vector.Categories = []string{"*"}
@@ -209,7 +208,6 @@ func (suite *WorkerTestSuite) TestRecommendCollaborative() {
 	suite.MatrixFactorizationUsers.Add("0", []float32{1, 0})
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
 
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
 
@@ -250,7 +248,6 @@ func (suite *WorkerTestSuite) TestRecommendColdStart() {
 func (suite *WorkerTestSuite) TestRecommendItemToItem() {
 	ctx := suite.T().Context()
 	suite.Config.Recommend.Ranker.Recommenders = []string{"item-to-item/default"}
-	suite.Config.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "default"}}
 	suite.Config.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{expression.MustParseFeedbackTypeExpression("a")}
 	// insert feedback
 	err := suite.DataClient.BatchInsertFeedback(ctx, []data.Feedback{
@@ -290,10 +287,8 @@ func (suite *WorkerTestSuite) TestRecommendItemToItem() {
 	err = suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "26", Categories: []string{"*"}}, {ItemId: "28", Categories: []string{"*"}}})
 	suite.NoError(err)
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
-	// read recommend result
 	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 3)
 	suite.NoError(err)
 	suite.Equal([]cache.Score{
@@ -429,10 +424,8 @@ func (suite *WorkerTestSuite) TestRecommendUserToUser() {
 	})
 	suite.NoError(err)
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
-	// read recommend result
 	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 3)
 	suite.NoError(err)
 	suite.Equal([]cache.Score{
@@ -467,10 +460,8 @@ func (suite *WorkerTestSuite) TestRecommendLatest() {
 	err = suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "21", IsHidden: true}})
 	suite.NoError(err)
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
-	// read recommend result
 	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 3)
 	suite.NoError(err)
 	suite.Equal([]cache.Score{
@@ -521,10 +512,8 @@ func (suite *WorkerTestSuite) TestRecommendNonPersonalized() {
 	err = suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "11", IsHidden: true}})
 	suite.NoError(err)
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
-	// read recommend result
 	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 3)
 	suite.NoError(err)
 	suite.Equal([]cache.Score{
@@ -603,10 +592,8 @@ func (suite *WorkerTestSuite) TestRecommend() {
 	suite.NoError(err)
 
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
-	// read recommend result
 	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 5)
 	suite.NoError(err)
 	suite.Equal([]cache.Score{
@@ -621,72 +608,23 @@ func (suite *WorkerTestSuite) TestRecommend() {
 func (suite *WorkerTestSuite) TestRecommendRankerNone() {
 	ctx := suite.T().Context()
 	suite.Config.Recommend.Ranker.Type = "none"
-	suite.Config.Recommend.DataSource.PositiveFeedbackTypes = []expression.FeedbackTypeExpression{expression.MustParseFeedbackTypeExpression("a")}
-	suite.Config.Recommend.CacheSize = 1
-	suite.Config.Recommend.NonPersonalized = []config.NonPersonalizedConfig{{Name: "popular"}}
-	suite.Config.Recommend.ItemToItem = []config.ItemToItemConfig{{Name: "default"}}
-	suite.Config.Recommend.UserToUser = []config.UserToUserConfig{{Name: "default", Type: "items"}}
-	err := suite.VectorClient.AddVectors(ctx, vectors.CollaborativeFilteringCollection(suite.MatrixFactorizationId), []vectors.Vector{{Id: "4", Values: []float32{4, 1}}})
-	suite.NoError(err)
-	suite.MatrixFactorizationUsers = logics.NewMatrixFactorizationUsers()
-	suite.MatrixFactorizationUsers.Add("0", []float32{1, 0})
+	suite.Config.Recommend.Ranker.Recommenders = []string{"latest"}
+	suite.Config.Recommend.CacheSize = 2
 	suite.ClickThroughRateModel = new(mockFactorizationMachine)
-
-	// insert items
-	err = suite.DataClient.BatchInsertItems(ctx, []data.Item{
-		{ItemId: "0", Timestamp: time.Unix(0, 0)},
-		{ItemId: "1", Timestamp: time.Unix(1, 0)},
-		{ItemId: "2", Timestamp: time.Unix(2, 0)},
-		{ItemId: "3", Timestamp: time.Unix(3, 0)},
-		{ItemId: "4", Timestamp: time.Unix(4, 0)},
-		{ItemId: "5", Categories: []string{"a"}, Timestamp: time.Unix(5, 0)},
-	})
-	suite.NoError(err)
-
-	// insert feedback
-	err = suite.DataClient.BatchInsertFeedback(ctx, []data.Feedback{
-		{FeedbackKey: data.FeedbackKey{FeedbackType: "a", UserId: "0", ItemId: "0"}},
-		{FeedbackKey: data.FeedbackKey{FeedbackType: "a", UserId: "1", ItemId: "1"}},
-	}, true, true, true)
-	suite.NoError(err)
-
-	// insert non-personalized recommendation
-	err = suite.CacheClient.AddScores(ctx, cache.NonPersonalized, "popular", []cache.Score{{Id: "3", Categories: []string{""}}})
-	suite.NoError(err)
-
-	// insert item-to-item vectors
-	itemCollection := vectors.ItemToItemCollection("default")
-	err = suite.VectorClient.AddCollection(ctx, itemCollection, 0, vectors.Dot, vectors.VectorConfig{})
-	suite.NoError(err)
-	err = suite.VectorClient.AddVectors(ctx, itemCollection, []vectors.Vector{
-		{Id: "0", Indices: []uint32{0}, Values: []float32{1}},
-		{Id: "2", Indices: []uint32{0}, Values: []float32{1}},
-	})
-	suite.NoError(err)
-
-	// insert user-to-user vectors
-	userCollection := vectors.UserToUserCollection("default")
-	err = suite.VectorClient.AddCollection(ctx, userCollection, 0, vectors.Dot, vectors.VectorConfig{})
-	suite.NoError(err)
-	err = suite.VectorClient.AddVectors(ctx, userCollection, []vectors.Vector{
-		{Id: "0", Indices: []uint32{0}, Values: []float32{1}},
-		{Id: "1", Indices: []uint32{0}, Values: []float32{1}},
-	})
-	suite.NoError(err)
-
+	suite.Require().NoError(suite.DataClient.BatchInsertUsers(ctx, []data.User{{UserId: "0"}}))
+	// The mock predictor scores by item ID, reversing this timestamp order.
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{
+		{ItemId: "1", Timestamp: time.Unix(50, 0)},
+		{ItemId: "2", Timestamp: time.Unix(40, 0)},
+	}))
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
-	suite.NoError(err)
-	// read recommend result
-	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 5)
-	suite.NoError(err)
-	suite.NotEqual([]cache.Score{
-		{Id: "5", Score: 5, Timestamp: recommendTime, Categories: []string{"a"}},
-		{Id: "4", Score: 4, Timestamp: recommendTime},
-		{Id: "3", Score: 3, Timestamp: recommendTime},
-		{Id: "2", Score: 2, Timestamp: recommendTime},
-		{Id: "1", Score: 1, Timestamp: recommendTime},
+	suite.Require().NoError(err)
+	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, -1)
+	suite.Require().NoError(err)
+	suite.Equal([]cache.Score{
+		{Id: "1", Score: 50, Timestamp: recommendTime},
+		{Id: "2", Score: 40, Timestamp: recommendTime},
 	}, recommends)
 }
 
@@ -694,10 +632,6 @@ func marshal(t *testing.T, v any) string {
 	s, err := json.Marshal(v)
 	assert.NoError(t, err)
 	return string(s)
-}
-
-func newRankingDataset() (*dataset.Dataset, *dataset.Dataset) {
-	return dataset.NewDataset(time.Now(), 0, 0), dataset.NewDataset(time.Now(), 0, 0)
 }
 
 func newClickDataset() (*ctr.Dataset, *ctr.Dataset) {
@@ -714,9 +648,7 @@ type mockMaster struct {
 	cacheFilePath string
 	dataFilePath  string
 	meta          *protocol.Meta
-	rankingModel  []byte
 	clickModel    []byte
-	userIndex     []byte
 }
 
 func newMockMaster(t *testing.T) *mockMaster {
@@ -732,19 +664,6 @@ func newMockMaster(t *testing.T) *mockMaster {
 	err := ctr.MarshalModel(clickModelBuffer, fm)
 	assert.NoError(t, err)
 
-	// create ranking model
-	trainSet, testSet := newRankingDataset()
-	bpr := cf.NewBPR(model.Params{model.NEpochs: 0})
-	bpr.Fit(t.Context(), trainSet, testSet, cf.NewFitConfig())
-	rankingModelBuffer := bytes.NewBuffer(nil)
-	err = cf.MarshalModel(rankingModelBuffer, bpr)
-	assert.NoError(t, err)
-
-	// create user index
-	userIndexBuffer := bytes.NewBuffer(nil)
-	err = dataset.MarshalIndex(userIndexBuffer, dataset.NewMapIndex())
-	assert.NoError(t, err)
-
 	return &mockMaster{
 		addr: make(chan string),
 		meta: &protocol.Meta{
@@ -754,9 +673,7 @@ func newMockMaster(t *testing.T) *mockMaster {
 		},
 		cacheFilePath: cfg.Database.CacheStore,
 		dataFilePath:  cfg.Database.DataStore,
-		userIndex:     userIndexBuffer.Bytes(),
 		clickModel:    clickModelBuffer.Bytes(),
-		rankingModel:  rankingModelBuffer.Bytes(),
 	}
 }
 
@@ -971,10 +888,8 @@ func (suite *WorkerTestSuite) TestReplacement() {
 	}, true, false, true)
 	suite.NoError(err)
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err := suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
-	// read recommend result
 	recommends, err := suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 3)
 	suite.NoError(err)
 	suite.Equal([]cache.Score{
@@ -986,10 +901,8 @@ func (suite *WorkerTestSuite) TestReplacement() {
 	suite.Config.Recommend.CacheExpire = 0
 	suite.Config.Recommend.Ranker.Recommenders = []string{"latest"}
 	suite.Recommend(ctx, []data.User{{UserId: "0"}}, nil)
-	// read recommend time
 	recommendTime, err = suite.CacheClient.Get(ctx, cache.Key(cache.RecommendUpdateTime, "0")).Time()
 	suite.NoError(err)
-	// read recommend result
 	recommends, err = suite.CacheClient.SearchScores(ctx, cache.Recommend, "0", nil, 0, 3)
 	suite.NoError(err)
 	suite.Equal([]cache.Score{

@@ -87,15 +87,14 @@ func safeBatchPredict(
 	return output, nil
 }
 
-// recoverUserJob converts a panic inside a per-user recommendation job into a
-// logged, counted failure so the remaining users are still processed.
-func recoverUserJob(userId string) {
+func finishUserJob(userId string, outcome *string) {
 	if r := recover(); r != nil {
 		RecommendPanicsTotal.Inc()
-		RecommendOutcomesTotal.WithLabelValues("panic").Inc()
+		*outcome = "panic"
 		log.Logger().Error("panic recovered while recommending for user",
 			zap.String("user_id", userId),
 			zap.Any("panic", r),
 			zap.Stack("stack"))
 	}
+	RecommendOutcomesTotal.WithLabelValues(*outcome).Inc()
 }

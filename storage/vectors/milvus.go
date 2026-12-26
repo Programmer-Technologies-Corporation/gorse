@@ -38,8 +38,6 @@ const (
 	milvusHiddenField     = "hidden"
 	milvusTimestampField  = "timestamp"
 
-	milvusIVFRQIndexType = index.IvfRabitQ
-
 	defaultMilvusIVFNList  = 128
 	defaultMilvusPQBits    = 8
 	defaultMilvusRQNProbe  = 8
@@ -124,20 +122,13 @@ func (db *Milvus) DescribeCollection(ctx context.Context, name string) (*Collect
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	var distance Distance
-	switch metricType := entity.MetricType(idx.Params()[index.MetricTypeKey]); metricType {
-	case "", entity.COSINE:
-		distance = Cosine
-	case entity.L2:
-		distance = Euclidean
-	case entity.IP:
-		distance = Dot
-	default:
-		return nil, fmt.Errorf("distance method %s %w", metricType, storage.ErrNotSupported)
+	distance, err := milvusDistance(idx.Params()[index.MetricTypeKey])
+	if err != nil {
+		return nil, err
 	}
 	config := VectorConfig{}
 	switch index.IndexType(idx.Params()[index.IndexTypeKey]) {
-	case milvusIVFRQIndexType:
+	case index.IvfRabitQ:
 		config.Type = QuantizationRQ
 	case index.IvfSQ8:
 		config.Type = QuantizationSQ
@@ -550,26 +541,32 @@ func milvusIndex(metricType entity.MetricType, dimensions int, config VectorConf
 	}
 }
 
+func milvusDistance(metric string) (Distance, error) {
+	switch entity.MetricType(metric) {
+	case "", entity.COSINE:
+		return Cosine, nil
+	case entity.L2:
+		return Euclidean, nil
+	case entity.IP:
+		return Dot, nil
+	default:
+		return Cosine, fmt.Errorf("distance method %s %w", metric, storage.ErrNotSupported)
+	}
+}
+
 func (db *Milvus) searchParam(ctx context.Context, collection string) (index.AnnParam, Distance, error) {
 	idx, err := db.client.DescribeIndex(ctx, milvusclient.NewDescribeIndexOption(collection, milvusVectorField))
 	if err != nil {
 		return nil, Cosine, errors.WithStack(err)
 	}
-	var distance Distance
-	switch metricType := entity.MetricType(idx.Params()[index.MetricTypeKey]); metricType {
-	case "", entity.COSINE:
-		distance = Cosine
-	case entity.L2:
-		distance = Euclidean
-	case entity.IP:
-		distance = Dot
-	default:
-		return nil, Cosine, fmt.Errorf("distance method %s %w", metricType, storage.ErrNotSupported)
+	distance, err := milvusDistance(idx.Params()[index.MetricTypeKey])
+	if err != nil {
+		return nil, Cosine, err
 	}
 	switch index.IndexType(idx.Params()[index.IndexTypeKey]) {
 	case index.SparseInverted, index.SparseWAND:
 		return index.NewSparseAnnParam(), distance, nil
-	case milvusIVFRQIndexType:
+	case index.IvfRabitQ:
 		return index.NewIvfRabitQAnnParam(defaultMilvusRQNProbe).WithRefineK(defaultMilvusRQRefineK), distance, nil
 	case index.IvfPQ, index.IvfSQ8:
 		searchParam := index.NewCustomAnnParam()

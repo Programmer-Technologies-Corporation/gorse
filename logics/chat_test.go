@@ -68,31 +68,3 @@ func TestChatReranker(t *testing.T) {
 		{Id: "tt0435761", Score: 0.2},
 	}, items)
 }
-
-func TestParseArrayFromCompletion(t *testing.T) {
-	assert.Empty(t, parseArrayFromCompletion("```json\n```"))
-
-	// parse JSON object
-	completion := "```json\n{\"a\": 1, \"b\": 2}\n```"
-	parsed := parseArrayFromCompletion(completion)
-	assert.Equal(t, []string{"{\"a\": 1, \"b\": 2}\n"}, parsed)
-
-	// parse JSON array
-	completion = "```json\n[1, 2]\n```"
-	parsed = parseArrayFromCompletion(completion)
-	assert.Equal(t, []string{"1", "2"}, parsed)
-
-	// parse CSV
-	completion = "```csv\n1\n2\n3\n```"
-	parsed = parseArrayFromCompletion(completion)
-	assert.Equal(t, []string{"1", "2", "3"}, parsed)
-
-	// parse text
-	completion = "Hello, world!\nThis is a test."
-	parsed = parseArrayFromCompletion(completion)
-	assert.Equal(t, []string{"Hello, world!", "This is a test."}, parsed)
-
-	// strip think
-	completion = "<think>hello</think>World!"
-	assert.Equal(t, "World!", stripThinkInCompletion(completion))
-}

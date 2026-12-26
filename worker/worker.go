@@ -19,7 +19,6 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -63,7 +62,6 @@ type Worker struct {
 	masterHost string
 	masterPort int
 	tlsConfig  *util.TLSConfig
-	cacheFile  string
 
 	// Sync publishes settings and membership under mu. Each job retains its
 	// own stores and immutable settings while the master keeps polling.
@@ -78,7 +76,6 @@ type Worker struct {
 
 	latestCollaborativeFilteringModelId int64
 	latestClickThroughRateModelId       int64
-	randGenerator                       *rand.Rand
 
 	// peers
 	peers             []string
@@ -104,7 +101,7 @@ func NewWorker(
 	httpHost string,
 	httpPort int,
 	jobs int,
-	cacheFile string,
+	_ string, // Cache path is unused.
 	tlsConfig *util.TLSConfig,
 	interval time.Duration,
 ) *Worker {
@@ -117,9 +114,7 @@ func NewWorker(
 			VectorClient: vectors.NoDatabase{},
 			Jobs:         jobs,
 		},
-		randGenerator: util.NewRand(time.Now().UTC().UnixNano()),
 		// config
-		cacheFile:  cacheFile,
 		masterHost: masterHost,
 		masterPort: masterPort,
 		tlsConfig:  tlsConfig,

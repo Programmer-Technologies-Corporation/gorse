@@ -16,7 +16,6 @@ package logics
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 
 	"github.com/gorse-io/gorse/common/reranker"
@@ -25,9 +24,6 @@ import (
 	"github.com/gorse-io/gorse/storage/data"
 	"github.com/nikolalohinski/gonja/v2"
 	"github.com/nikolalohinski/gonja/v2/exec"
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/text"
 )
 
 type FeedbackItem struct {
@@ -43,9 +39,7 @@ type ChatReranker struct {
 }
 
 func NewChatReranker(cfg config.RerankerAPIConfig, queryTemplate, docTemplate string) (*ChatReranker, error) {
-	// create reranker client
 	client := reranker.NewClient(cfg.AuthToken, cfg.URL)
-	// create templates
 	qTpl, err := gonja.FromString(queryTemplate)
 	if err != nil {
 		return nil, err
@@ -62,15 +56,16 @@ func NewChatReranker(cfg config.RerankerAPIConfig, queryTemplate, docTemplate st
 	}, nil
 }
 
-func (r *ChatReranker) Rank(ctx context.Context, user *data.User, feedback []*FeedbackItem, items []*data.Item) ([]cache.Score, error) {
+// RenderRerankerPrompt renders the same templates for dashboard previews and live ranking.
+func RenderRerankerPrompt(queryTemplate, docTemplate *exec.Template, user *data.User, feedback []*FeedbackItem, items []*data.Item) (string, []string, error) {
 	// render query
 	var queryBuf strings.Builder
 	queryCtx := exec.NewContext(map[string]any{
 		"user":     user,
 		"feedback": feedback,
 	})
-	if err := r.queryTemplate.Execute(&queryBuf, queryCtx); err != nil {
-		return nil, err
+	if err := queryTemplate.Execute(&queryBuf, queryCtx); err != nil {
+		return "", nil, err
 	}
 	// render documents
 	documents := make([]string, len(items))
@@ -79,101 +74,31 @@ func (r *ChatReranker) Rank(ctx context.Context, user *data.User, feedback []*Fe
 		docCtx := exec.NewContext(map[string]any{
 			"item": item,
 		})
-		if err := r.docTemplate.Execute(&docBuf, docCtx); err != nil {
-			return nil, err
+		if err := docTemplate.Execute(&docBuf, docCtx); err != nil {
+			return "", nil, err
 		}
 		documents[i] = docBuf.String()
 	}
-	// rerank
+	return queryBuf.String(), documents, nil
+}
+
+func (r *ChatReranker) Rank(ctx context.Context, user *data.User, feedback []*FeedbackItem, items []*data.Item) ([]cache.Score, error) {
+	query, documents, err := RenderRerankerPrompt(r.queryTemplate, r.docTemplate, user, feedback, items)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := r.client.Rerank(ctx, reranker.RerankRequest{
 		Model:     r.model,
-		Query:     queryBuf.String(),
+		Query:     query,
 		Documents: documents,
 	})
 	if err != nil {
 		return nil, err
 	}
-	// sort items
 	result := make([]cache.Score, len(resp.Results))
 	for i, rerankResult := range resp.Results {
 		result[i].Id = items[rerankResult.Index].ItemId
 		result[i].Score = rerankResult.RelevanceScore
 	}
 	return result, nil
-}
-
-// parseArrayFromCompletion parse JSON array from completion.
-// If the completion contains a JSON array, it will return each element in the array.
-// If the completion contains a JSON object, it will return the object as a string.
-// Otherwise, it will return the completion as a string.
-func stripThinkInCompletion(s string) string {
-	if len(s) < 7 || s[:7] != "<think>" {
-		return s
-	}
-	_, after, ok := strings.Cut(s, "</think>")
-	if !ok {
-		return s
-	}
-	return after
-}
-
-func parseArrayFromCompletion(completion string) []string {
-	source := []byte(stripThinkInCompletion(completion))
-	root := goldmark.DefaultParser().Parse(text.NewReader(source))
-	for n := root.FirstChild(); n != nil; n = n.NextSibling() {
-		if n.Kind() != ast.KindFencedCodeBlock {
-			continue
-		}
-		if codeBlock, ok := n.(*ast.FencedCodeBlock); ok {
-			if string(codeBlock.Language(source)) == "json" {
-				bytes := codeBlock.Lines().Value(source)
-				if len(bytes) == 0 {
-					return nil
-				}
-				if bytes[0] == '[' {
-					var temp []any
-					err := json.Unmarshal(bytes, &temp)
-					if err != nil {
-						return []string{string(bytes)}
-					}
-					var result []string
-					for _, v := range temp {
-						var bytes []byte
-						switch typed := v.(type) {
-						case string:
-							bytes = []byte(typed)
-						default:
-							bytes, err = json.Marshal(v)
-							if err != nil {
-								return []string{string(bytes)}
-							}
-						}
-						result = append(result, string(bytes))
-					}
-					return result
-				}
-				return []string{string(bytes)}
-			} else if string(codeBlock.Language(source)) == "csv" {
-				// If the code block is CSV, retrieve 1st column as IDs.
-				bytes := codeBlock.Lines().Value(source)
-				lines := strings.Split(string(bytes), "\n")
-				var result []string
-				for _, line := range lines {
-					fields := strings.Split(line, ",")
-					if len(fields) > 0 && strings.TrimSpace(fields[0]) != "" {
-						result = append(result, strings.TrimSpace(fields[0]))
-					}
-				}
-				return result
-			}
-		}
-	}
-	var result []string
-	for line := range strings.SplitSeq(string(source), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			result = append(result, line)
-		}
-	}
-	return result
 }

@@ -22,7 +22,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"sync"
 	"testing"
 	"time"
 
@@ -127,6 +126,7 @@ func recall(expected []string, actual []ScoredVector) float64 {
 	hits := 0
 	for _, result := range actual {
 		if _, ok := want[result.Id]; ok {
+			delete(want, result.Id)
 			hits++
 		}
 	}
@@ -324,6 +324,7 @@ func TestHNSWPersistence(t *testing.T) {
 		var err error
 		before[i], err = db.QueryVectors(ctx, "dense", Vector{Values: data[i*17]}, []string{"twitch"}, k)
 		require.NoError(t, err)
+		require.Len(t, before[i], k)
 	}
 	require.NoError(t, db.Close())
 
@@ -345,7 +346,7 @@ func TestHNSWPersistence(t *testing.T) {
 	for i := range before {
 		after, err := db.QueryVectors(ctx, "dense", Vector{Values: data[i*17]}, []string{"twitch"}, k)
 		require.NoError(t, err)
-		require.Equal(t, len(before[i]), len(after))
+		require.Len(t, after, k)
 		for j := range after {
 			require.Equal(t, before[i][j].Id, after[j].Id)
 			require.Equal(t, before[i][j].Score, after[j].Score)
@@ -441,7 +442,7 @@ func TestHNSWTornSnapshotRecoversPrevious(t *testing.T) {
 func TestHNSWCompaction(t *testing.T) {
 	log.SetTestLogger(t)
 	ctx := context.Background()
-	const n, dim, k = 4000, 32, 10
+	const n, dim, k, extra = 4000, 32, 10, 200
 	data := fp16Vectors(5, 2*n, dim, 16)
 	db := openHNSW(t, t.TempDir(), "?compact_ratio=0.2")
 	defer db.Close()
@@ -453,66 +454,43 @@ func TestHNSWCompaction(t *testing.T) {
 	// Replace half of the vectors while a compaction may already be running,
 	// and keep writing new ones during it.
 	replaced := toVectors(data[n:n+n/2], time.Now(), nil)
-	var writers sync.WaitGroup
-	writers.Add(1)
+	writerErr := make(chan error, 1)
 	go func() {
-		defer writers.Done()
-		for i := 0; i < 200; i++ {
-			_ = db.AddVectors(ctx, "c", []Vector{{Id: fmt.Sprintf("extra-%d", i), Values: data[n+n/2+i]}})
+		for i := 0; i < extra; i++ {
+			v := Vector{Id: fmt.Sprintf("item-%d", n+i), Values: data[n+n/2+i]}
+			if err := db.AddVectors(ctx, "c", []Vector{v}); err != nil {
+				writerErr <- err
+				return
+			}
 		}
+		writerErr <- nil
 	}()
-	require.NoError(t, db.AddVectors(ctx, "c", replaced))
-	writers.Wait()
+	err = db.AddVectors(ctx, "c", replaced)
+	require.NoError(t, <-writerErr)
+	require.NoError(t, err)
 	require.NoError(t, db.Optimize(ctx, "c"))
 	require.Eventually(t, func() bool { return !collection.needsCompaction() }, 30*time.Second, 50*time.Millisecond)
 
 	collection.mu.RLock()
 	require.Less(t, collection.tombstones(), n/2, "tombstones were reclaimed")
-	require.Equal(t, n+200, collection.meta.live)
+	require.Equal(t, n+extra, collection.meta.live)
 	require.Equal(t, collection.totalSlots(), collection.dense.slots())
 	collection.mu.RUnlock()
 
-	// item-i now holds data[n+i] for the replaced half and data[i] otherwise.
-	current := make([][]float32, n)
-	for i := range current {
-		current[i] = data[i]
-		if i < n/2 {
-			current[i] = data[n+i]
-		}
-	}
+	current := make([][]float32, n+extra)
+	copy(current, data[:n])
+	copy(current[:n/2], data[n:])
+	copy(current[n:], data[n+n/2:])
 	var total float64
 	for i := 0; i < 50; i++ {
 		query := data[n+i]
 		results, err := db.QueryVectors(ctx, "c", Vector{Values: query}, nil, k)
 		require.NoError(t, err)
+		require.Len(t, results, k)
 		require.Equal(t, fmt.Sprintf("item-%d", i), results[0].Id)
-		total += recallIgnoringExtras(exactNeighbors(current, query, k, Euclidean, nil), results)
+		total += recall(exactNeighbors(current, query, k, Euclidean, nil), results)
 	}
 	require.GreaterOrEqual(t, total/50, 0.9)
-}
-
-// recallIgnoringExtras compares against the exact neighbors among item-*
-// vectors; extra-* vectors written during the compaction are not in the
-// reference set.
-func recallIgnoringExtras(expected []string, actual []ScoredVector) float64 {
-	want := make(map[string]struct{}, len(expected))
-	for _, id := range expected {
-		want[id] = struct{}{}
-	}
-	hits, considered := 0, 0
-	for _, result := range actual {
-		if len(result.Id) >= 6 && result.Id[:6] == "extra-" {
-			continue
-		}
-		considered++
-		if _, ok := want[result.Id]; ok {
-			hits++
-		}
-	}
-	if considered == 0 {
-		return 1
-	}
-	return float64(hits) / float64(considered)
 }
 
 func TestHNSWFilteredSearch(t *testing.T) {
@@ -647,16 +625,28 @@ func TestHNSWSparseMatchesExactScores(t *testing.T) {
 	}
 	require.Error(t, db.AddVectors(ctx, "s", []Vector{{Id: "dup", Indices: []uint32{2, 2}, Values: []float32{1, 1}}}))
 
-	// Rewriting every vector (IDF weights move each cycle) is reclaimed in place.
-	for i := range batch {
-		batch[i].Values = append([]float32(nil), batch[i].Values...)
-		batch[i].Values[0] += 0.25
-	}
-	for cycle := 0; cycle < 4; cycle++ {
+	// Change every vector on each cycle until the minimum tombstone count is reached.
+	for cycle := 0; cycle*n < hnswMinTombstones; cycle++ {
+		for i := range batch {
+			batch[i].Values[0] += 0.25
+		}
 		require.NoError(t, db.AddVectors(ctx, "s", batch))
-		require.NoError(t, db.Optimize(ctx, "s"))
 	}
-	require.Less(t, collection.totalSlots(), 2*n+hnswMinTombstones+1)
+	require.GreaterOrEqual(t, collection.tombstones(), hnswMinTombstones)
+	require.NoError(t, db.Optimize(ctx, "s"))
+	require.Equal(t, n, collection.totalSlots())
+	require.Zero(t, collection.tombstones())
+	// Compaction must retain the latest weights, including reordered coordinates.
+	updated, err := db.GetVectors(ctx, "s", []string{batch[0].Id})
+	require.NoError(t, err)
+	require.Len(t, updated, 1)
+	weights := make(map[uint32]float32)
+	for j, index := range updated[0].Indices {
+		weights[index] = updated[0].Values[j]
+	}
+	for j, index := range batch[0].Indices {
+		require.Equal(t, batch[0].Values[j], weights[index])
+	}
 }
 
 // Searches reuse pooled scratch: no visited set, heap or result buffer is

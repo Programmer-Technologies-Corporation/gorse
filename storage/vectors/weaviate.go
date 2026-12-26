@@ -122,12 +122,23 @@ func (db *Weaviate) DescribeCollection(ctx context.Context, name string) (*Colle
 		}
 		return nil, errors.WithStack(err)
 	}
+	return weaviateCollectionInfo(name, class)
+}
+
+func weaviateCollectionInfo(name string, class *models.Class) (*CollectionInfo, error) {
+	if class == nil {
+		return nil, errors.Errorf("missing Weaviate schema for collection %s", name)
+	}
 	vectorIndexConfig, ok := class.VectorIndexConfig.(map[string]any)
 	if !ok {
 		return nil, errors.Errorf("failed to parse vector index config for collection %s", name)
 	}
 	var distance Distance
-	switch distanceValue := vectorIndexConfig["distance"].(string); distanceValue {
+	distanceValue, ok := vectorIndexConfig["distance"].(string)
+	if !ok {
+		return nil, errors.Errorf("invalid Weaviate distance for collection %s", name)
+	}
+	switch distanceValue {
 	case "", "cosine":
 		distance = Cosine
 	case "l2-squared":
@@ -247,17 +258,31 @@ func weaviateApplyQuantization(vectorIndexConfig map[string]any, config VectorCo
 }
 
 func weaviateVectorConfig(vectorIndexConfig map[string]any) (VectorConfig, error) {
-	if quantizationConfig, ok := vectorIndexConfig["rq"].(map[string]any); ok && quantizationConfig["enabled"].(bool) {
-		return VectorConfig{
-			Type: QuantizationRQ,
-			Bits: int(quantizationConfig["bits"].(float64)),
-		}, nil
-	}
-	if quantizationConfig, ok := vectorIndexConfig["pq"].(map[string]any); ok && quantizationConfig["enabled"].(bool) {
-		return VectorConfig{Type: QuantizationPQ}, nil
-	}
-	if quantizationConfig, ok := vectorIndexConfig["sq"].(map[string]any); ok && quantizationConfig["enabled"].(bool) {
-		return VectorConfig{Type: QuantizationSQ}, nil
+	for _, kind := range []QuantizationType{QuantizationRQ, QuantizationPQ, QuantizationSQ} {
+		raw, present := vectorIndexConfig[string(kind)]
+		if !present {
+			continue
+		}
+		settings, ok := raw.(map[string]any)
+		if !ok {
+			return VectorConfig{}, errors.Errorf("invalid Weaviate %s configuration", kind)
+		}
+		enabled, ok := settings["enabled"].(bool)
+		if !ok {
+			return VectorConfig{}, errors.Errorf("invalid Weaviate %s enabled flag", kind)
+		}
+		if !enabled {
+			continue
+		}
+		config := VectorConfig{Type: kind}
+		if kind == QuantizationRQ {
+			bits, ok := settings["bits"].(float64)
+			if !ok || int(bits) <= 0 || float64(int(bits)) != bits {
+				return VectorConfig{}, errors.New("invalid Weaviate RQ bit count")
+			}
+			config.Bits = int(bits)
+		}
+		return config, nil
 	}
 	return VectorConfig{}, nil
 }

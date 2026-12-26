@@ -463,7 +463,7 @@ func (db *Qdrant) QueryVectors(ctx context.Context, collection string, q Vector,
 		CollectionName: collection,
 		Limit:          new(uint64(topK)),
 		WithPayload:    qdrant.NewWithPayloadEnable(true),
-		WithVectors:    qdrant.NewWithVectorsEnable(true),
+		WithVectors:    qdrant.NewWithVectorsInclude(qdrantVectorName), Using: new(qdrantVectorName),
 		Filter: &qdrant.Filter{Must: []*qdrant.Condition{
 			qdrant.NewMatchBool(qdrantPayloadHiddenKey, false),
 		}},
@@ -473,8 +473,6 @@ func (db *Qdrant) QueryVectors(ctx context.Context, collection string, q Vector,
 	} else {
 		request.Query = qdrant.NewQueryDense(q.Float32Values())
 	}
-	request.Using = new(qdrantVectorName)
-	request.WithVectors = qdrant.NewWithVectorsInclude(qdrantVectorName)
 	for _, category := range categories {
 		request.Filter.Must = append(request.Filter.Must,
 			qdrant.NewMatchKeyword(qdrantPayloadCategoriesKey, category))
@@ -506,9 +504,6 @@ func (db *Qdrant) QueryVectors(ctx context.Context, collection string, q Vector,
 }
 
 func qdrantId(payload map[string]*qdrant.Value) string {
-	if payload == nil {
-		return ""
-	}
 	if value, ok := payload[qdrantPayloadIdKey]; ok {
 		return value.GetStringValue()
 	}
@@ -538,9 +533,6 @@ func qdrantListValue(items []string) *qdrant.Value {
 }
 
 func qdrantCategories(payload map[string]*qdrant.Value) []string {
-	if payload == nil {
-		return []string{}
-	}
 	value, ok := payload[qdrantPayloadCategoriesKey]
 	if !ok || value == nil {
 		return []string{}

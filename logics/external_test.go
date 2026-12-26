@@ -96,7 +96,7 @@ func TestExternal(t *testing.T) {
 	defer ts.Close()
 
 	external, err := NewExternal(config.ExternalConfig{
-		Script: fmt.Sprintf(`fetch("%s?user_id=1").body`, ts.URL),
+		Script: fmt.Sprintf(`fetch("%s?user_id=" + encodeURIComponent(user_id)).body`, ts.URL),
 		Name:   "test",
 	})
 	assert.NoError(t, err)

@@ -201,9 +201,7 @@ func (suite *vectorsTestSuite) TestCollections() {
 	info, err := suite.DescribeCollection(ctx, "test")
 	suite.NoError(err)
 	suite.Equal("test", info.Name)
-	if info.Dimension > 0 {
-		suite.Equal(defaultVectorSize, info.Dimension)
-	}
+	suite.Equal(defaultVectorSize, info.Dimension)
 	suite.Equal(Cosine, info.Distance)
 	suite.Equal(QuantizationNone, info.Type)
 	suite.Zero(info.Bits)
@@ -280,10 +278,9 @@ func (suite *vectorsTestSuite) TestVectors() {
 
 	results, err = suite.QueryVectors(ctx, "test", Vector{Values: vectorA}, nil, 1)
 	suite.NoError(err)
-	suite.NotEmpty(results)
-	for _, result := range results {
-		suite.NotEmpty(result.Categories)
-	}
+	suite.Require().Len(results, 1)
+	suite.Equal("a", results[0].Id)
+	suite.NotEmpty(results[0].Categories)
 
 	queryVectors, err := suite.GetVectors(ctx, "test", []string{"a"})
 	suite.NoError(err)

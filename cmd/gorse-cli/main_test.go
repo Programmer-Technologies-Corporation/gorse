@@ -116,11 +116,6 @@ func (s *CLITestSuite) SetupTest() {
 		{Id: "recommend-1", Score: 1, Categories: []string{"news"}},
 	}))
 	s.Require().NoError(s.m.CacheClient.Set(ctx, cache.String(cache.Key(cache.NonPersonalizedDigest, "popular"), "digest")))
-	s.Require().NoError(s.m.CacheClient.AddTimeSeriesPoints(ctx, []cache.TimeSeriesPoint{{
-		Name:      "requests",
-		Timestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		Value:     1,
-	}}))
 }
 
 func (s *CLITestSuite) execute(args ...string) (string, error) {
@@ -348,24 +343,35 @@ Labels:
 }
 
 func (s *CLITestSuite) TestGetFeedback() {
-	tests := [][]string{
-		{"get", "feedback", "-n", "1"},
-		{"get", "feedback", "--type", "click", "--user", "alice", "-n", "1"},
-		{"get", "feedback", "--type", "click", "--item", "item-1", "-n", "1"},
-		{"get", "feedback", "--type", "click", "--user", "alice", "--item", "item-1", "-n", "1"},
-	}
-	for _, args := range tests {
-		out, err := s.execute(args...)
+	stamp := time.Date(2026, 1, 1, 3, 0, 0, 0, time.UTC)
+	s.Require().NoError(s.m.DataClient.BatchInsertFeedback(s.T().Context(), []data.Feedback{
+		{FeedbackKey: data.FeedbackKey{FeedbackType: "click", UserId: "bob", ItemId: "item-1"}, Timestamp: stamp},
+		{FeedbackKey: data.FeedbackKey{FeedbackType: "click", UserId: "alice", ItemId: "item-2"}, Timestamp: stamp},
+		{FeedbackKey: data.FeedbackKey{FeedbackType: "read", UserId: "alice", ItemId: "item-1"}, Timestamp: stamp},
+	}, true, true, true))
+	const target = "click alice item-1"
+	for _, tc := range []struct {
+		flags []string
+		want  []string
+	}{
+		{nil, []string{target, "click bob item-1", "click alice item-2", "read alice item-1"}},
+		{[]string{"--type", "click", "--user", "alice"}, []string{target, "click alice item-2"}},
+		{[]string{"--type", "click", "--item", "item-1"}, []string{target, "click bob item-1"}},
+		{[]string{"--type", "click", "--user", "alice", "--item", "item-1"}, []string{target}},
+	} {
+		out, err := s.execute(append([]string{"get", "feedback", "-n", "10"}, tc.flags...)...)
 		s.Require().NoError(err)
-
 		lines := strings.Split(strings.TrimSpace(out), "\n")
-		s.Require().Len(lines, 2)
+		s.Require().Len(lines, len(tc.want)+1)
 		s.Require().Regexp(`^FEEDBACK-TYPE\s+USER-ID\s+ITEM-ID\s+VALUE\s+TIMESTAMP\s+COMMENT\s+UPDATED\s+LABELS$`, lines[0])
-		s.Require().Regexp(`^click\s+alice\s+item-1\s+0\s+2026-01-01T03:00:00Z\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s*$`, lines[1])
+		var got []string
+		for _, line := range lines[1:] {
+			s.Require().Regexp(`^\S+\s+\S+\s+\S+\s+0\s+2026-01-01T03:00:00Z\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s*$`, line)
+			got = append(got, strings.Join(strings.Fields(line)[:3], " "))
+		}
+		s.Require().ElementsMatch(tc.want, got, tc.flags)
 		s.Require().NotContains(out, "Cursor")
-		s.Require().NotContains(out, "┌")
-		s.Require().NotContains(out, "│")
-		s.Require().NotContains(out, "└")
+		s.requireNoBoxDrawing(out)
 	}
 
 	out, err := executeRawCommand(rootCmd, "", "get", "feedback", "click")
@@ -388,9 +394,7 @@ func (s *CLITestSuite) TestGetItems() {
 	s.Require().Regexp(`^similar-1\s+\["news"\]\s+false\s+2026-01-05T00:00:00Z\s*$`, lines[6])
 	s.Require().NotContains(out, "LABELS-EMBEDDING")
 	s.Require().NotContains(out, "0.4")
-	s.Require().NotContains(out, "┌")
-	s.Require().NotContains(out, "│")
-	s.Require().NotContains(out, "└")
+	s.requireNoBoxDrawing(out)
 }
 
 func (s *CLITestSuite) TestSearchItems() {
@@ -402,9 +406,7 @@ func (s *CLITestSuite) TestSearchItems() {
 	s.Require().Regexp(`^ITEM-ID\s+COMMENT\s+CATEGORIES\s+IS-HIDDEN\s+TIMESTAMP\s+LABELS$`, lines[0])
 	s.Require().Regexp(`^item-1\s+raw item\s+\["news"\]\s+false\s+2026-01-01T01:00:00Z\s+\{"embedding":"\[0\.1, 0\.2, 0\.3, \.\.\.\] \(10 values\)"\}$`, lines[1])
 	s.Require().Regexp(`^item-2\s+listed item\s+\["books"\]\s+false\s+2026-01-01T02:00:00Z\s+\{"description":"`+strings.Repeat("x", 120)+`"\}$`, lines[2])
-	s.Require().NotContains(out, "┌")
-	s.Require().NotContains(out, "│")
-	s.Require().NotContains(out, "└")
+	s.requireNoBoxDrawing(out)
 }
 
 func (s *CLITestSuite) TestPipelineGetCmd() {
@@ -432,13 +434,20 @@ func (s *CLITestSuite) TestPipelineSchemaCmd() {
 	s.Require().Contains(out, "RecommendConfig")
 }
 
+func (s *CLITestSuite) pipelineConfig() map[string]any {
+	cfg, err := adminclient.NewAdminClient(s.endpoint, testAPIKey).GetConfig()
+	s.Require().NoError(err)
+	return cfg["recommend"].(map[string]any)
+}
+
 func (s *CLITestSuite) TestPipelinePatchCmd() {
-	patch := `[{"op":"replace","path":"/cache_size","value":100},{"op":"replace","path":"/ranker/type","value":"llm"}]`
+	patch := `[{"op":"replace","path":"/cache_size","value":137},{"op":"replace","path":"/ranker/type","value":"llm"}]`
 	out, err := s.execute("pipeline", "patch", patch)
 	s.Require().NoError(err)
-	s.Require().Contains(out, "CacheSize")
-	s.Require().Contains(out, "100")
-	s.Require().Contains(out, "llm")
+	s.Require().Contains(out, "cache_size")
+	cfg := s.pipelineConfig()
+	s.Require().EqualValues(137, cfg["cache_size"])
+	s.Require().Equal("llm", cfg["ranker"].(map[string]any)["type"])
 
 	setOut, err := executeRawCommand(rootCmd, "", "pipeline", "set", "recommend.cache_size=100")
 	s.Require().Error(err)
@@ -446,16 +455,20 @@ func (s *CLITestSuite) TestPipelinePatchCmd() {
 }
 
 func (s *CLITestSuite) TestPipelineResetCmd() {
+	_, err := s.execute("pipeline", "patch", `[{"op":"replace","path":"/cache_size","value":137}]`)
+	s.Require().NoError(err)
+	s.Require().EqualValues(137, s.pipelineConfig()["cache_size"])
 	cancelOut, err := s.executeCommandWithInput("N\n", "pipeline", "reset")
 	s.Require().NoError(err)
 	s.Require().Contains(cancelOut, "Confirm [y/N]")
 	s.Require().Contains(cancelOut, "Pipeline reset canceled")
-	s.Require().NotContains(cancelOut, "Pipeline reset to defaults")
+	s.Require().EqualValues(137, s.pipelineConfig()["cache_size"])
 
 	resetOut, err := s.executeCommandWithInput("y\n", "pipeline", "reset")
 	s.Require().NoError(err)
 	s.Require().Contains(resetOut, "Confirm [y/N]")
-	s.Require().Contains(resetOut, "Pipeline reset")
+	s.Require().Contains(resetOut, "Pipeline reset to defaults.")
+	s.Require().EqualValues(config.GetDefaultConfig().Recommend.CacheSize, s.pipelineConfig()["cache_size"])
 }
 
 func (s *CLITestSuite) TestDumpRestore() {

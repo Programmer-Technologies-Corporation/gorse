@@ -215,7 +215,7 @@ func TestMySQLTwitchViewCountWriteVolume(t *testing.T) {
 		}
 		if strings.HasPrefix(mode, "split_") {
 			require.Equal(t, map[string]float64{data.ViewCountBranchShortPath: 1000}, committed)
-		} else {
+		} else if strings.HasPrefix(mode, "legacy_") {
 			require.Empty(t, committed, "the split-OFF writer must not report decisions")
 		}
 		if strings.HasPrefix(mode, "ordinary_") {

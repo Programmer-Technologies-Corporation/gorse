@@ -1,5 +1,4 @@
 #include "munit.h"
-#include "math.h"
 
 const size_t kVectorLength = 63;
 const size_t kIteration = 1;
@@ -98,7 +97,7 @@ float euclidean(float *a, float *b, int64_t n)
   return sqrtf(sum);
 }
 
-int rand_float(float *a, int64_t n)
+void rand_float(float *a, int64_t n)
 {
   for (int i = 0; i < n; i++)
   {
@@ -150,7 +149,7 @@ MunitResult mm256_mul_const_add_test(const MunitParameter params[], void *user_d
   float a[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const_add(a, &b, expect, kVectorLength);
@@ -175,7 +174,7 @@ MunitResult mm256_mul_const_test(const MunitParameter params[], void *user_data_
 {
   float expect[kVectorLength], actual[kVectorLength];
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const(expect, &b, kVectorLength);
@@ -201,7 +200,7 @@ MunitResult mm256_sub_test(const MunitParameter params[], void *user_data_or_fix
   float expected[kVectorLength], actual[kVectorLength], b[kVectorLength];
   rand_float(b, kVectorLength);
   rand_float(expected, kVectorLength);
-  memcpy(expected, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expected, sizeof(actual));
 
   sub(expected, b, kVectorLength);
   _mm256_sub(actual, b, kVectorLength);
@@ -237,7 +236,6 @@ MunitResult mm256_sqrt_to_test(const MunitParameter params[], void *user_data_or
 {
   float a[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
 
   sqrt_to(a, expect, kVectorLength);
   _mm256_sqrt_to(a, actual, kVectorLength);
@@ -283,16 +281,11 @@ MunitTest mm256_tests[] = {
     {"euclidean", mm256_euclidean_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL}};
 
-static const MunitSuite mm256_suite = {
-    "mm256_", mm256_tests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE};
-
 MunitResult mm512_mul_const_add_to_test(const MunitParameter params[], void *user_data_or_fixture)
 {
-  float a[kVectorLength], b[kVectorLength], c[kVectorLength], expect[kVectorLength], actual[kVectorLength];
+  float a[kVectorLength], b[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
   rand_float(b, kVectorLength);
-  rand_float(c, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
   float d = munit_rand_double();
 
   mul_const_add_to(a, &d, b, expect, kVectorLength);
@@ -306,7 +299,7 @@ MunitResult mm512_mul_const_add_test(const MunitParameter params[], void *user_d
   float a[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const_add(a, &b, expect, kVectorLength);
@@ -331,7 +324,7 @@ MunitResult mm512_mul_const_test(const MunitParameter params[], void *user_data_
 {
   float expect[kVectorLength], actual[kVectorLength];
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const(expect, &b, kVectorLength);
@@ -345,7 +338,7 @@ MunitResult mm512_sub_test(const MunitParameter params[], void *user_data_or_fix
   float expected[kVectorLength], actual[kVectorLength], b[kVectorLength];
   rand_float(b, kVectorLength);
   rand_float(expected, kVectorLength);
-  memcpy(expected, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expected, sizeof(actual));
 
   sub(expected, b, kVectorLength);
   _mm512_sub(actual, b, kVectorLength);
@@ -393,7 +386,6 @@ MunitResult mm512_sqrt_to_test(const MunitParameter params[], void *user_data_or
 {
   float a[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
 
   sqrt_to(a, expect, kVectorLength);
   _mm512_sqrt_to(a, actual, kVectorLength);
@@ -439,15 +431,10 @@ MunitTest mm512_tests[] = {
     {"euclidean", mm512_euclidean_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL}};
 
-static const MunitSuite mm512_suite = {
-    "mm512_", mm512_tests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE};
-
-int main(int argc, char *const argv[MUNIT_ARRAY_PARAM(argc + 1)])
-{
-  munit_suite_main(&mm256_suite, NULL, argc, argv);
-  munit_suite_main(&mm512_suite, NULL, argc, argv);
-  return 0;
-}
+static MunitSuite suites[] = {
+    {"mm256_", mm256_tests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE},
+    {"mm512_", mm512_tests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE},
+    {0}};
 
 #elif defined(__aarch64__)
 
@@ -481,7 +468,7 @@ MunitResult vmul_const_add_test(const MunitParameter params[], void *user_data_o
   float a[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const_add(a, &b, expect, kVectorLength);
@@ -506,7 +493,7 @@ MunitResult vmul_const_test(const MunitParameter params[], void *user_data_or_fi
 {
   float expect[kVectorLength], actual[kVectorLength];
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const(expect, &b, kVectorLength);
@@ -553,15 +540,13 @@ MunitResult veuclidean_test(const MunitParameter params[], void *user_data_or_fi
 
 MunitTest vtests[] = {
     {"mul_const_add_to", vmul_const_add_to_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
+    {"mul_const_add", vmul_const_add_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"mul_const_to", vmul_const_to_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"mul_const", vmul_const_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"mul_to", vmul_to_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"dot", vdot_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"euclidean", veuclidean_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL}};
-
-static const MunitSuite vsuite = {
-    "v", vtests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE};
 
 void svmul_const_add_to(float *a, float *b, float *c, float *dst, long n);
 void svmul_const_to(float *a, float *b, float *c, long n);
@@ -597,7 +582,7 @@ MunitResult svmul_const_test(const MunitParameter params[], void *user_data_or_f
 {
   float expect[kVectorLength], actual[kVectorLength];
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const(expect, &b, kVectorLength);
@@ -625,15 +610,10 @@ MunitTest svtests[] = {
     {"mul_to", svmul_to_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL}};
 
-static const MunitSuite svsuite = {
-    "sv", svtests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE};
-
-int main(int argc, char *const argv[MUNIT_ARRAY_PARAM(argc + 1)])
-{
-  munit_suite_main(&vsuite, NULL, argc, argv);
-  munit_suite_main(&svsuite, NULL, argc, argv);
-  return 0;
-}
+static MunitSuite suites[] = {
+    {"v", vtests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE},
+    {"sv", svtests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE},
+    {0}};
 
 #elif defined(__riscv) && (__riscv_xlen == 64)
 
@@ -667,7 +647,7 @@ MunitResult vmul_const_add_test(const MunitParameter params[], void *user_data_o
   float a[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const_add(a, &b, expect, kVectorLength);
@@ -692,7 +672,7 @@ MunitResult vmul_const_test(const MunitParameter params[], void *user_data_or_fi
 {
   float expect[kVectorLength], actual[kVectorLength];
   rand_float(expect, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
+  memcpy(actual, expect, sizeof(actual));
   float b = munit_rand_double();
 
   mul_const(expect, &b, kVectorLength);
@@ -717,7 +697,6 @@ MunitResult vsqrt_to_test(const MunitParameter params[], void *user_data_or_fixt
 {
   float a[kVectorLength], expect[kVectorLength], actual[kVectorLength];
   rand_float(a, kVectorLength);
-  memcpy(expect, actual, sizeof(float) * kVectorLength);
 
   sqrt_to(a, expect, kVectorLength);
   vsqrt_to(a, actual, kVectorLength);
@@ -751,6 +730,7 @@ MunitResult veuclidean_test(const MunitParameter params[], void *user_data_or_fi
 
 MunitTest vtests[] = {
     {"mul_const_add_to", vmul_const_add_to_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
+    {"mul_const_add", vmul_const_add_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"mul_const_to", vmul_const_to_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"mul_const", vmul_const_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {"mul_to", vmul_to_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
@@ -759,13 +739,14 @@ MunitTest vtests[] = {
     {"euclidean", veuclidean_test, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL},
     {NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL}};
 
-static const MunitSuite vsuite = {
-    "v", vtests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE};
+static MunitSuite suites[] = {
+    {"v", vtests, NULL, kIteration, MUNIT_SUITE_OPTION_NONE},
+    {0}};
+
+#endif
 
 int main(int argc, char *const argv[MUNIT_ARRAY_PARAM(argc + 1)])
 {
-  munit_suite_main(&vsuite, NULL, argc, argv);
-  return 0;
+  const MunitSuite suite = {"", NULL, suites, kIteration, MUNIT_SUITE_OPTION_NONE};
+  return munit_suite_main(&suite, NULL, argc, argv);
 }
-
-#endif

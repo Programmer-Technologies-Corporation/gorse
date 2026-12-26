@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/pprof"
 	"strconv"
@@ -682,16 +683,10 @@ func (s *RestServer) SearchDocuments(collection, subset string, categories []str
 	}
 	userId = request.QueryParameter("user-id")
 
-	readItems := mapset.NewSet[string]()
-	if userId != "" {
-		feedback, err := s.DataClient.GetUserFeedback(ctx, userId, s.Config.Now())
-		if err != nil {
-			InternalServerError(response, err)
-			return
-		}
-		for _, f := range feedback {
-			readItems.Add(f.ItemId)
-		}
+	readItems, err := s.readItemIDs(ctx, userId)
+	if err != nil {
+		InternalServerError(response, err)
+		return
 	}
 
 	end := offset + n
@@ -755,16 +750,10 @@ func (s *RestServer) getLatest(request *restful.Request, response *restful.Respo
 	categories := ReadCategories(request, nil)
 	userId := request.QueryParameter("user-id")
 
-	readItems := mapset.NewSet[string]()
-	if userId != "" {
-		feedback, err := s.DataClient.GetUserFeedback(ctx, userId, s.Config.Now())
-		if err != nil {
-			InternalServerError(response, err)
-			return
-		}
-		for _, f := range feedback {
-			readItems.Add(f.ItemId)
-		}
+	readItems, err := s.readItemIDs(ctx, userId)
+	if err != nil {
+		InternalServerError(response, err)
+		return
 	}
 
 	limit := offset + n
@@ -846,28 +835,48 @@ func FilterVisibleItemsByCategories(ctx context.Context, dataClient data.Databas
 	}), nil
 }
 
-func (s *RestServer) SearchItemToItem(itemToItemConfig config.ItemToItemConfig, itemId string, categories []string, request *restful.Request, response *restful.Response) {
-	ctx := request.Request.Context()
+func (s *RestServer) neighborPage(request *restful.Request) (int, int, error) {
 	offset, err := ParseInt(request, "offset", 0)
 	if err != nil {
-		BadRequest(response, err)
-		return
+		return 0, 0, err
 	}
 	n, err := ParseInt(request, "n", s.Config.Server.DefaultN)
 	if err != nil {
+		return 0, 0, err
+	}
+	// The vector lookup requests one extra result to exclude the source.
+	if offset < 0 || n < 0 || offset >= math.MaxInt-n {
+		return 0, 0, errors.New("invalid neighbor offset or n")
+	}
+	return offset, n, nil
+}
+
+func neighborScores(results []cache.Score, offset, n int) []cache.Score {
+	if offset >= len(results) {
+		return nil
+	}
+	results = results[offset:]
+	if n > 0 && len(results) > n {
+		return results[:n]
+	}
+	return results
+}
+
+func (s *RestServer) SearchItemToItem(itemToItemConfig config.ItemToItemConfig, itemId string, categories []string, request *restful.Request, response *restful.Response) {
+	ctx := request.Request.Context()
+	offset, n, err := s.neighborPage(request)
+	if err != nil {
 		BadRequest(response, err)
 		return
 	}
-	readItems := mapset.NewSet[string]()
-	if userId := request.QueryParameter("user-id"); userId != "" {
-		feedback, err := s.DataClient.GetUserFeedback(ctx, userId, s.Config.Now())
-		if err != nil {
-			InternalServerError(response, err)
-			return
-		}
-		for _, f := range feedback {
-			readItems.Add(f.ItemId)
-		}
+	readItems, err := s.readItemIDs(ctx, request.QueryParameter("user-id"))
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	if readItems.Cardinality() >= math.MaxInt-offset-n {
+		BadRequest(response, errors.New("neighbor query too large"))
+		return
 	}
 	queryN := max(offset+n+readItems.Cardinality(), s.Config.Recommend.CacheSize)
 	results, err := s.QueryItemToItem(ctx, itemToItemConfig, itemId, queryN)
@@ -883,15 +892,7 @@ func (s *RestServer) SearchItemToItem(itemToItemConfig config.ItemToItemConfig, 
 	results = lo.Filter(results, func(result cache.Score, _ int) bool {
 		return !readItems.Contains(result.Id)
 	})
-	if offset < len(results) {
-		results = results[offset:]
-	} else {
-		results = nil
-	}
-	if n > 0 && len(results) > n {
-		results = results[:n]
-	}
-	Ok(response, results)
+	Ok(response, neighborScores(results, offset, n))
 }
 
 func (s *RestServer) getUserToUser(request *restful.Request, response *restful.Response) {
@@ -906,12 +907,7 @@ func (s *RestServer) getUserToUser(request *restful.Request, response *restful.R
 }
 
 func (s *RestServer) SearchUserToUser(userToUserConfig config.UserToUserConfig, userId string, request *restful.Request, response *restful.Response) {
-	offset, err := ParseInt(request, "offset", 0)
-	if err != nil {
-		BadRequest(response, err)
-		return
-	}
-	n, err := ParseInt(request, "n", s.Config.Server.DefaultN)
+	offset, n, err := s.neighborPage(request)
 	if err != nil {
 		BadRequest(response, err)
 		return
@@ -921,15 +917,7 @@ func (s *RestServer) SearchUserToUser(userToUserConfig config.UserToUserConfig, 
 		InternalServerError(response, err)
 		return
 	}
-	if offset < len(results) {
-		results = results[offset:]
-	} else {
-		results = nil
-	}
-	if n > 0 && len(results) > n {
-		results = results[:n]
-	}
-	Ok(response, results)
+	Ok(response, neighborScores(results, offset, n))
 }
 
 func (s *RestServer) SetLastModified(request *restful.Request, response *restful.Response, key string) {
@@ -943,10 +931,7 @@ func (s *RestServer) SetLastModified(request *restful.Request, response *restful
 
 // get feedback by item-id with feedback type
 func (s *RestServer) getTypedFeedbackByItem(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	feedbackType := request.PathParameter("feedback-type")
 	itemId := request.PathParameter("item-id")
 	feedback, err := s.DataClient.GetItemFeedback(ctx, itemId, feedbackType)
@@ -959,10 +944,7 @@ func (s *RestServer) getTypedFeedbackByItem(request *restful.Request, response *
 
 // get feedback by item-id
 func (s *RestServer) getFeedbackByItem(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	itemId := request.PathParameter("item-id")
 	feedback, err := s.DataClient.GetItemFeedback(ctx, itemId)
 	if err != nil {
@@ -988,7 +970,6 @@ func (s *RestServer) getItemNeighbors(request *restful.Request, response *restfu
 
 // getUserNeighbors gets neighbors of a user from database.
 func (s *RestServer) getUserNeighbors(request *restful.Request, response *restful.Response) {
-	// Get item id
 	userId := request.PathParameter("user-id")
 	if len(s.Config.Recommend.UserToUser) == 0 {
 		PageNotFound(response, errors.New("user-to-user recommendation is not enabled"))
@@ -1012,10 +993,7 @@ func (s *RestServer) getCollaborativeFiltering(request *restful.Request, respons
 }
 
 func (s *RestServer) getRecommend(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// parse arguments
 	userId := request.PathParameter("user-id")
 	apiVersion := strings.TrimSpace(request.HeaderParameter("X-API-Version"))
@@ -1082,16 +1060,13 @@ func (s *RestServer) getRecommend(request *restful.Request, response *restful.Re
 }
 
 func (s *RestServer) sessionRecommend(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
 	if len(s.Config.Recommend.ItemToItem) == 0 {
 		PageNotFound(response, errors.New("item-to-item recommendation is not enabled"))
 		return
 	}
 	itemToItemConfig := s.Config.Recommend.ItemToItem[0]
 
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// parse arguments
 	var feedbacks []Feedback
 	if err := request.ReadEntity(&feedbacks); err != nil {
@@ -1150,7 +1125,6 @@ func (s *RestServer) sessionRecommend(request *restful.Request, response *restfu
 			return
 		}
 		// add unseen items
-		// similarItems = s.FilterOutHiddenScores(response, similarItems, "")
 		for _, item := range similarItems {
 			if !excludeSet.Contains(item.Id) {
 				candidates[item.Id] += item.Score
@@ -1252,7 +1226,22 @@ func (s *RestServer) checkUserSize(user data.User) error {
 	return nil
 }
 
-func (s *RestServer) checkUserCountLimit(ctx context.Context, userIds []string) error {
+func (s *RestServer) readItemIDs(ctx context.Context, userId string) (mapset.Set[string], error) {
+	ids := mapset.NewSet[string]()
+	if userId == "" {
+		return ids, nil
+	}
+	feedback, err := s.DataClient.GetUserFeedback(ctx, userId, s.Config.Now())
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range feedback {
+		ids.Add(f.ItemId)
+	}
+	return ids, nil
+}
+
+func (s *RestServer) checkUserCountLimit(ctx context.Context, userCount int) error {
 	limit := s.Config.Quota.MaxUsersCount
 	if limit <= 0 {
 		return nil
@@ -1262,8 +1251,8 @@ func (s *RestServer) checkUserCountLimit(ctx context.Context, userIds []string) 
 		log.Logger().Warn("failed to check user count limit", zap.Error(err))
 		return nil
 	}
-	if totalUsers+len(userIds) > limit {
-		return errors.Errorf("users count exceeds limit (%d > %d)", totalUsers+len(userIds), limit)
+	if totalUsers+userCount > limit {
+		return errors.Errorf("users count exceeds limit (%d > %d)", totalUsers+userCount, limit)
 	}
 	return nil
 }
@@ -1285,39 +1274,12 @@ func (s *RestServer) checkItemCountLimit(ctx context.Context, itemCount int) err
 }
 
 func (s *RestServer) insertUser(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
-	temp := data.User{}
-	// get userInfo from request and put into temp
-	if err := request.ReadEntity(&temp); err != nil {
+	var user data.User
+	if err := request.ReadEntity(&user); err != nil {
 		BadRequest(response, err)
 		return
 	}
-	// validate labels
-	if err := data.ValidateLabels(temp.Labels); err != nil {
-		BadRequest(response, err)
-		return
-	}
-	if err := s.checkUserSize(temp); err != nil {
-		TooManyRequests(response, err)
-		return
-	}
-	if err := s.checkUserCountLimit(ctx, []string{temp.UserId}); err != nil {
-		TooManyRequests(response, err)
-		return
-	}
-	if err := s.DataClient.BatchInsertUsers(ctx, []data.User{temp}); err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	// insert modify timestamp
-	if err := s.CacheClient.Set(ctx, cache.Time(cache.Key(cache.LastModifyUserTime, temp.UserId), time.Now())); err != nil {
-		InternalServerError(response, err)
-		return
-	}
-	Ok(response, Success{RowAffected: 1})
+	s.batchInsertUsers(request.Request.Context(), response, []data.User{user})
 }
 
 func writePatchError(response *restful.Response, err error) {
@@ -1332,10 +1294,7 @@ func writePatchError(response *restful.Response, err error) {
 }
 
 func (s *RestServer) modifyUser(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// get user id
 	userId := request.PathParameter("user-id")
 	// modify user
@@ -1371,10 +1330,7 @@ func (s *RestServer) modifyUser(request *restful.Request, response *restful.Resp
 }
 
 func (s *RestServer) getUser(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// get user id
 	userId := request.PathParameter("user-id")
 	// get user
@@ -1391,18 +1347,16 @@ func (s *RestServer) getUser(request *restful.Request, response *restful.Respons
 }
 
 func (s *RestServer) insertUsers(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
-	var temp []data.User
-	// get param from request and put into temp
-	if err := request.ReadEntity(&temp); err != nil {
+	var users []data.User
+	if err := request.ReadEntity(&users); err != nil {
 		BadRequest(response, err)
 		return
 	}
-	// validate labels
-	for _, user := range temp {
+	s.batchInsertUsers(request.Request.Context(), response, users)
+}
+
+func (s *RestServer) batchInsertUsers(ctx context.Context, response *restful.Response, users []data.User) {
+	for _, user := range users {
 		if err := data.ValidateLabels(user.Labels); err != nil {
 			BadRequest(response, err)
 			return
@@ -1412,27 +1366,24 @@ func (s *RestServer) insertUsers(request *restful.Request, response *restful.Res
 			return
 		}
 	}
-	if err := s.checkUserCountLimit(ctx, lo.Map(temp, func(user data.User, index int) string {
-		return user.UserId
-	})); err != nil {
+	if err := s.checkUserCountLimit(ctx, len(users)); err != nil {
 		TooManyRequests(response, err)
 		return
 	}
-	// range temp and achieve user
-	if err := s.DataClient.BatchInsertUsers(ctx, temp); err != nil {
+	if err := s.DataClient.BatchInsertUsers(ctx, users); err != nil {
 		InternalServerError(response, err)
 		return
 	}
 	// insert modify timestamp
-	values := make([]cache.Value, len(temp))
-	for i, user := range temp {
+	values := make([]cache.Value, len(users))
+	for i, user := range users {
 		values[i] = cache.Time(cache.Key(cache.LastModifyUserTime, user.UserId), time.Now())
 	}
 	if err := s.CacheClient.Set(ctx, values...); err != nil {
 		InternalServerError(response, err)
 		return
 	}
-	Ok(response, Success{RowAffected: len(temp)})
+	Ok(response, Success{RowAffected: len(users)})
 }
 
 type UserIterator struct {
@@ -1441,10 +1392,7 @@ type UserIterator struct {
 }
 
 func (s *RestServer) getUsers(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	cursor := request.QueryParameter("cursor")
 	n, err := ParseInt(request, "n", s.Config.Server.DefaultN)
 	if err != nil {
@@ -1462,10 +1410,7 @@ func (s *RestServer) getUsers(request *restful.Request, response *restful.Respon
 
 // delete a user by user-id
 func (s *RestServer) deleteUser(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// get user-id and put into temp
 	userId := request.PathParameter("user-id")
 	if err := s.DataClient.DeleteUser(ctx, userId); err != nil {
@@ -1477,10 +1422,7 @@ func (s *RestServer) deleteUser(request *restful.Request, response *restful.Resp
 
 // get feedback by user-id with feedback type
 func (s *RestServer) getTypedFeedbackByUser(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	feedbackType := request.PathParameter("feedback-type")
 	var feednackTypeExpr expression.FeedbackTypeExpression
 	if err := feednackTypeExpr.FromString(feedbackType); err != nil {
@@ -1498,10 +1440,7 @@ func (s *RestServer) getTypedFeedbackByUser(request *restful.Request, response *
 
 // get feedback by user-id
 func (s *RestServer) getFeedbackByUser(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	userId := request.PathParameter("user-id")
 	feedback, err := s.DataClient.GetUserFeedback(ctx, userId, s.Config.Now())
 	if err != nil {
@@ -1621,10 +1560,7 @@ func (s *RestServer) batchInsertItems(ctx context.Context, response *restful.Res
 }
 
 func (s *RestServer) insertItems(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	var items []Item
 	if err := request.ReadEntity(&items); err != nil {
 		BadRequest(response, err)
@@ -1651,10 +1587,7 @@ func (s *RestServer) insertItems(request *restful.Request, response *restful.Res
 }
 
 func (s *RestServer) insertItem(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	var item Item
 	var err error
 	if err = request.ReadEntity(&item); err != nil {
@@ -1670,10 +1603,7 @@ func (s *RestServer) insertItem(request *restful.Request, response *restful.Resp
 }
 
 func (s *RestServer) modifyItem(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	itemId := request.PathParameter("item-id")
 	var patch data.ItemPatch
 	if err := request.ReadEntity(&patch); err != nil {
@@ -1750,10 +1680,7 @@ type ItemIterator struct {
 }
 
 func (s *RestServer) getItems(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	n, err := ParseInt(request, "n", s.Config.Server.DefaultN)
 	if err != nil {
 		BadRequest(response, err)
@@ -1786,10 +1713,7 @@ func (s *RestServer) getItems(request *restful.Request, response *restful.Respon
 }
 
 func (s *RestServer) getItem(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// Get item id
 	itemId := request.PathParameter("item-id")
 	// Get item
@@ -1806,10 +1730,7 @@ func (s *RestServer) getItem(request *restful.Request, response *restful.Respons
 }
 
 func (s *RestServer) deleteItem(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	itemId := request.PathParameter("item-id")
 	release, err := s.itemWrites.acquire(ctx, itemId)
 	if err != nil {
@@ -1895,10 +1816,7 @@ func (f Feedback) ToDataFeedback() (data.Feedback, error) {
 
 func (s *RestServer) insertFeedback(overwrite bool) func(request *restful.Request, response *restful.Response) {
 	return func(request *restful.Request, response *restful.Response) {
-		ctx := context.Background()
-		if request != nil && request.Request != nil {
-			ctx = request.Request.Context()
-		}
+		ctx := request.Request.Context()
 		// add ratings
 		var feedbackLiterTime []Feedback
 		if err := request.ReadEntity(&feedbackLiterTime); err != nil {
@@ -1932,7 +1850,7 @@ func (s *RestServer) insertFeedback(overwrite bool) func(request *restful.Reques
 			}
 		}
 		if s.Config.Server.AutoInsertUser {
-			if err = s.checkUserCountLimit(ctx, users.ToSlice()); err != nil {
+			if err = s.checkUserCountLimit(ctx, users.Cardinality()); err != nil {
 				TooManyRequests(response, err)
 				return
 			}
@@ -1974,10 +1892,7 @@ type FeedbackIterator struct {
 }
 
 func (s *RestServer) getFeedback(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// Parse parameters
 	cursor := request.QueryParameter("cursor")
 	n, err := ParseInt(request, "n", s.Config.Server.DefaultN)
@@ -1994,10 +1909,7 @@ func (s *RestServer) getFeedback(request *restful.Request, response *restful.Res
 }
 
 func (s *RestServer) getTypedFeedback(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// Parse parameters
 	feedbackType := request.PathParameter("feedback-type")
 	cursor := request.QueryParameter("cursor")
@@ -2015,10 +1927,7 @@ func (s *RestServer) getTypedFeedback(request *restful.Request, response *restfu
 }
 
 func (s *RestServer) getUserItemFeedback(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// Parse parameters
 	userId := request.PathParameter("user-id")
 	itemId := request.PathParameter("item-id")
@@ -2030,10 +1939,7 @@ func (s *RestServer) getUserItemFeedback(request *restful.Request, response *res
 }
 
 func (s *RestServer) deleteUserItemFeedback(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// Parse parameters
 	userId := request.PathParameter("user-id")
 	itemId := request.PathParameter("item-id")
@@ -2045,10 +1951,7 @@ func (s *RestServer) deleteUserItemFeedback(request *restful.Request, response *
 }
 
 func (s *RestServer) getTypedUserItemFeedback(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// Parse parameters
 	feedbackType := request.PathParameter("feedback-type")
 	userId := request.PathParameter("user-id")
@@ -2063,10 +1966,7 @@ func (s *RestServer) getTypedUserItemFeedback(request *restful.Request, response
 }
 
 func (s *RestServer) deleteTypedUserItemFeedback(request *restful.Request, response *restful.Response) {
-	ctx := context.Background()
-	if request != nil && request.Request != nil {
-		ctx = request.Request.Context()
-	}
+	ctx := request.Request.Context()
 	// Parse parameters
 	feedbackType := request.PathParameter("feedback-type")
 	userId := request.PathParameter("user-id")
@@ -2117,37 +2017,25 @@ func (s *RestServer) checkLive(_ *restful.Request, response *restful.Response) {
 
 // BadRequest returns a bad request error.
 func BadRequest(response *restful.Response, err error) {
-	response.Header().Set("Access-Control-Allow-Origin", "*")
 	log.ResponseLogger(response).Error("bad request", zap.Error(err))
-	if err = response.WriteError(http.StatusBadRequest, err); err != nil {
-		log.ResponseLogger(response).Error("failed to write error", zap.Error(err))
-	}
+	Error(response, http.StatusBadRequest, err)
 }
 
 // TooManyRequests returns a too many requests error.
 func TooManyRequests(response *restful.Response, err error) {
-	response.Header().Set("Access-Control-Allow-Origin", "*")
 	log.ResponseLogger(response).Error("too many requests", zap.Error(err))
-	if err = response.WriteError(http.StatusTooManyRequests, err); err != nil {
-		log.ResponseLogger(response).Error("failed to write error", zap.Error(err))
-	}
+	Error(response, http.StatusTooManyRequests, err)
 }
 
 // InternalServerError returns a internal server error.
 func InternalServerError(response *restful.Response, err error) {
-	response.Header().Set("Access-Control-Allow-Origin", "*")
 	log.ResponseLogger(response).Error("internal server error", zap.Error(err))
-	if err = response.WriteError(http.StatusInternalServerError, err); err != nil {
-		log.ResponseLogger(response).Error("failed to write error", zap.Error(err))
-	}
+	Error(response, http.StatusInternalServerError, err)
 }
 
 // PageNotFound returns a not found error.
 func PageNotFound(response *restful.Response, err error) {
-	response.Header().Set("Access-Control-Allow-Origin", "*")
-	if err := response.WriteError(http.StatusNotFound, err); err != nil {
-		log.ResponseLogger(response).Error("failed to write error", zap.Error(err))
-	}
+	Error(response, http.StatusNotFound, err)
 }
 
 // Ok sends the content as JSON to the client.
@@ -2180,7 +2068,7 @@ func withWildCard(categories []string) []string {
 	return result
 }
 
-// ReadCategories tries to read categories from the request. If the category is not found, it returns an empty string.
+// ReadCategories prefers a path category, then filters empty query values, and defaults only when neither is supplied.
 func ReadCategories(request *restful.Request, defaultCategories []string) []string {
 	if pathValue := request.PathParameter("category"); pathValue != "" {
 		return []string{pathValue}

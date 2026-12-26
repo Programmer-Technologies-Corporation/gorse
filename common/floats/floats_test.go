@@ -163,10 +163,10 @@ func TestMulConst(t *testing.T) {
 }
 
 func TestDiv(t *testing.T) {
-	a := []float32{1, 4, 9, 16}
+	a := []float32{1, 6, 9, 16}
 	b := []float32{1, 2, 3, 4}
 	Div(a, b)
-	assert.Equal(t, []float32{1, 2, 3, 4}, a)
+	assert.Equal(t, []float32{1, 3, 3, 4}, a)
 	assert.Panics(t, func() { Div([]float32{1}, nil) })
 }
 
@@ -224,11 +224,11 @@ func TestAddConst(t *testing.T) {
 }
 
 func TestDivTo(t *testing.T) {
-	a := []float32{1, 4, 9, 16}
+	a := []float32{1, 6, 9, 16}
 	b := []float32{1, 2, 3, 4}
 	c := make([]float32, 4)
 	DivTo(a, b, c)
-	assert.Equal(t, []float32{1, 2, 3, 4}, c)
+	assert.Equal(t, []float32{1, 3, 3, 4}, c)
 	assert.Panics(t, func() { DivTo([]float32{1}, nil, nil) })
 }
 
@@ -338,11 +338,11 @@ func (suite *NativeTestSuite) TestMulTo() {
 }
 
 func (suite *NativeTestSuite) TestDivTo() {
-	a := []float32{1, 4, 9, 16}
+	a := []float32{1, 6, 9, 16}
 	b := []float32{1, 2, 3, 4}
 	c := make([]float32, 4)
 	divTo(a, b, c)
-	suite.Equal([]float32{1, 2, 3, 4}, c)
+	suite.Equal([]float32{1, 3, 3, 4}, c)
 }
 
 func (suite *NativeTestSuite) TestSqrtTo() {
@@ -506,10 +506,11 @@ func (suite *SIMDTestSuite) TestMulConst() {
 }
 
 func (suite *SIMDTestSuite) TestDivTo() {
-	a := []float32{1, 4, 9, 16, 25, 36, 49, 64, 81, 100, 121, 144, 169, 196, 225, 256, 289, 324, 361, 400}
+	a := []float32{1, 6, 9, 16, 25, 36, 49, 64, 81, 100, 121, 144, 169, 196, 225, 256, 289, 324, 361, 400}
 	b := []float32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
 	c := make([]float32, len(a))
 	suite.divTo(a, b, c)
+	suite.Equal(float32(3), c[1])
 	d := make([]float32, len(a))
 	divTo(a, b, d)
 	assert.Equal(suite.T(), c, d)
