@@ -82,6 +82,10 @@ func TestParams_GetInt(t *testing.T) {
 	// Wrong type case
 	p[NFactors] = "hello"
 	assert.Equal(t, -1, p.GetInt(NFactors, -1))
+	for _, invalid := range []float64{3.5, -0.5, 1 << 53, -(1 << 53), 1e100} {
+		p[NFactors] = invalid
+		assert.Equal(t, -1, p.GetInt(NFactors, -1))
+	}
 }
 
 func TestParams_GetInt64(t *testing.T) {
