@@ -76,9 +76,11 @@ const (
 	PositiveFeedbackRatio      = "positive_feedback_ratio"
 )
 
+// ItemCache lists the cached item lists that must follow an item's visibility, categories and deletion.
 var ItemCache = []string{
 	NonPersonalized,
 	ItemToItem,
+	CollaborativeFiltering,
 	Recommend,
 }
 
