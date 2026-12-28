@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -83,6 +84,25 @@ func (suite *ServerTestSuite) TestNeighborSearchFollowsThePageNotTheCacheSize() 
 	suite.Equal([]string{"near", "far"}, suite.neighborIds("/api/item-to-item/neighbors/source?n=0"))
 	// One extra result leaves room for the source itself.
 	suite.Equal([]int{minNeighborSearch + 1, minNeighborSearch + 1, 51, 241}, limits.topK)
+}
+
+func (suite *ServerTestSuite) TestNeighborSearchRefillsPageUsingCurrentCategories() {
+	suite.enableIncrementalItemToItem()
+	suite.Config.Recommend.CacheSize = 240
+	items := []Item{
+		{ItemId: "source", Labels: map[string]any{"embedding": []float64{0, 0}}},
+		{ItemId: "match", Labels: map[string]any{"embedding": []float64{50, 0}}},
+	}
+	for i := range 40 {
+		items = append(items, Item{ItemId: fmt.Sprintf("closer-%d", i), Categories: []string{"series"},
+			Labels: map[string]any{"embedding": []float64{float64(i + 1), 0}}})
+	}
+	apitest.New().Handler(suite.handler).Post("/api/items").Header("X-API-Key", apiKey).JSON(items).
+		Expect(suite.T()).Status(http.StatusOK).End()
+
+	// A new category may not have reached the vector index yet.
+	suite.Require().NoError(suite.DataClient.ModifyItem(suite.T().Context(), "match", data.ItemPatch{Categories: []string{"movie"}}))
+	suite.Equal([]string{"match"}, suite.neighborIds("/api/item-to-item/neighbors/source?category=movie&n=1"))
 }
 
 func (suite *ServerTestSuite) TestIncrementalItemToItemOnInsert() {
