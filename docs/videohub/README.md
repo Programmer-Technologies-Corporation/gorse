@@ -309,6 +309,18 @@ responses still check current visibility and categories using an ID-only
 data query. Track direct fallback results with
 `gorse_server_item_to_item_fallback_total{recommender,result}`.
 
+`GET /api/item-to-item/{name}/{item-id}` searches for the requested page plus
+the user's read items, and for at least 30 neighbors so that small pages survive
+the visibility check. Upstream searches for at least `recommend.cache_size`,
+so a larger candidate cache would slow every direct query.
+
+`GET /api/collaborative-filtering/{user-id}` returns the matrix factorization
+candidates that the worker caches for the user. Upstream returns the final
+ranked list there, the same items as `GET /api/recommend/{user-id}`, so a caller
+that blends both endpoints counts one list twice. Scores are dot products. They
+can be negative and are comparable only within one response. Hiding, recategorizing
+or deleting an item updates this list too, which upstream does not do.
+
 Feedback queries deduplicate reads within groups of 64 signals and preserve
 their order and repeated contributions. Workers coalesce concurrent loads
 and retain up to 16,384 positive and negative entries per recommendation run,
@@ -325,8 +337,7 @@ orthogonal and opposite unit vectors give 1, 1/3 and 1/5. Cosine collections
 return similarity directly. VideoHub requests normalized Bedrock embeddings,
 so the order of exact neighbors for a single source is the same before
 rounding. Summing the scores over multiple sources can change the candidate
-order. Zero and negative cosine also trigger VideoHub's reciprocal-rank
-fallback for missing source scores.
+order. VideoHub gives a zero or negative neighbor score no source credit.
 
 Run an offline evaluation against a test database with a local configuration.
 

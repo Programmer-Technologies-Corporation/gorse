@@ -56,6 +56,35 @@ func (suite *ServerTestSuite) neighborIds(path string) []string {
 	return lo.Map(scores, func(score cache.Score, _ int) string { return score.Id })
 }
 
+type queryLimits struct {
+	vectors.Database
+	topK []int
+}
+
+func (q *queryLimits) QueryVectors(ctx context.Context, name string, v vectors.Vector, categories []string, topK int) ([]vectors.ScoredVector, error) {
+	q.topK = append(q.topK, topK)
+	return q.Database.QueryVectors(ctx, name, v, categories, topK)
+}
+
+func (suite *ServerTestSuite) TestNeighborSearchFollowsThePageNotTheCacheSize() {
+	suite.enableIncrementalItemToItem()
+	suite.Config.Recommend.CacheSize = 240
+	apitest.New().Handler(suite.handler).Post("/api/items").Header("X-API-Key", apiKey).JSON([]Item{
+		{ItemId: "source", Labels: map[string]any{"embedding": []float64{0, 0}}},
+		{ItemId: "near", Labels: map[string]any{"embedding": []float64{0.1, 0}}},
+		{ItemId: "far", Labels: map[string]any{"embedding": []float64{10, 0}}},
+	}).Expect(suite.T()).Status(http.StatusOK).End()
+	limits := &queryLimits{Database: suite.VectorClient}
+	suite.VectorClient = limits
+
+	suite.Equal([]string{"near"}, suite.neighborIds("/api/item-to-item/neighbors/source?n=1"))
+	suite.Equal([]string{"far"}, suite.neighborIds("/api/item-to-item/neighbors/source?n=1&offset=1"))
+	suite.Equal([]string{"near", "far"}, suite.neighborIds("/api/item-to-item/neighbors/source?n=50"))
+	suite.Equal([]string{"near", "far"}, suite.neighborIds("/api/item-to-item/neighbors/source?n=0"))
+	// One extra result leaves room for the source itself.
+	suite.Equal([]int{minNeighborSearch + 1, minNeighborSearch + 1, 51, 241}, limits.topK)
+}
+
 func (suite *ServerTestSuite) TestIncrementalItemToItemOnInsert() {
 	suite.enableIncrementalItemToItem()
 	ctx := suite.T().Context()

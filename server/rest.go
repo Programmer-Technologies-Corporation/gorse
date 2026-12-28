@@ -862,6 +862,10 @@ func neighborScores(results []cache.Score, offset, n int) []cache.Score {
 	return results
 }
 
+// minNeighborSearch leaves small pages room to lose neighbors that the current visibility or
+// category check rejects, because the vector index can lag behind the data store.
+const minNeighborSearch = 30
+
 func (s *RestServer) SearchItemToItem(itemToItemConfig config.ItemToItemConfig, itemId string, categories []string, request *restful.Request, response *restful.Response) {
 	ctx := request.Request.Context()
 	offset, n, err := s.neighborPage(request)
@@ -878,7 +882,13 @@ func (s *RestServer) SearchItemToItem(itemToItemConfig config.ItemToItemConfig, 
 		BadRequest(response, errors.New("neighbor query too large"))
 		return
 	}
-	queryN := max(offset+n+readItems.Cardinality(), s.Config.Recommend.CacheSize)
+	// VideoHub fork: cache_size bounds precomputed lists and must not set the cost of a query
+	// computed per request, except for n = 0, which asks for everything.
+	minimum := min(minNeighborSearch, s.Config.Recommend.CacheSize)
+	if n == 0 {
+		minimum = s.Config.Recommend.CacheSize
+	}
+	queryN := max(offset+n+readItems.Cardinality(), minimum)
 	results, err := s.QueryItemToItem(ctx, itemToItemConfig, itemId, queryN)
 	if err != nil {
 		InternalServerError(response, err)
@@ -988,8 +998,9 @@ func (s *RestServer) getCollaborativeFiltering(request *restful.Request, respons
 	// Get user id
 	userId := request.PathParameter("user-id")
 	categories := ReadCategories(request, nil)
-	s.SetLastModified(request, response, cache.Key(cache.RecommendUpdateTime, userId))
-	s.SearchDocuments(cache.Recommend, userId, categories, nil, request, response)
+	// VideoHub fork: upstream reads the final ranked list here, which getRecommend already serves.
+	s.SetLastModified(request, response, cache.Key(cache.CollaborativeFilteringUpdateTime, userId))
+	s.SearchDocuments(cache.CollaborativeFiltering, userId, categories, nil, request, response)
 }
 
 func (s *RestServer) getRecommend(request *restful.Request, response *restful.Response) {

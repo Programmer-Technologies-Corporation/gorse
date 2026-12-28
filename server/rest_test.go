@@ -1046,8 +1046,8 @@ func (suite *ServerTestSuite) TestNonPersonalizedRecommend() {
 		// TODO: Support hide users in the future.
 		{"NonPersonalized", cache.NonPersonalized, "trending", "", "/api/non-personalized/trending"},
 		{"NonPersonalizedCategory", cache.NonPersonalized, "trending", "0", "/api/non-personalized/trending"},
-		{"CollaborativeFiltering", cache.Recommend, "0", "", "/api/collaborative-filtering/0"},
-		{"CollaborativeFilteringCategory", cache.Recommend, "0", "0", "/api/collaborative-filtering/0/0"},
+		{"CollaborativeFiltering", cache.CollaborativeFiltering, "0", "", "/api/collaborative-filtering/0"},
+		{"CollaborativeFilteringCategory", cache.CollaborativeFiltering, "0", "0", "/api/collaborative-filtering/0/0"},
 	}
 	lastModified := time.Now()
 
@@ -1151,6 +1151,18 @@ func (suite *ServerTestSuite) TestNonPersonalizedRecommend() {
 				End()
 		})
 	}
+}
+
+func (suite *ServerTestSuite) TestCollaborativeFilteringIsNotTheRankedList() {
+	ctx := suite.T().Context()
+	suite.Require().NoError(suite.CacheClient.AddScores(ctx, cache.CollaborativeFiltering, "0",
+		[]cache.Score{{Id: "similar-taste", Score: -1, Categories: []string{""}}}))
+	suite.Require().NoError(suite.CacheClient.AddScores(ctx, cache.Recommend, "0",
+		[]cache.Score{{Id: "ranked", Score: 1, Categories: []string{""}}}))
+
+	suite.Equal([]string{"similar-taste"}, suite.neighborIds("/api/collaborative-filtering/0"))
+	apitest.New().Handler(suite.handler).Get("/api/recommend/0").Header("X-API-Key", apiKey).
+		Expect(suite.T()).Status(http.StatusOK).Body(suite.marshal([]string{"ranked"})).End()
 }
 
 func (suite *ServerTestSuite) TestUserToUser() {
