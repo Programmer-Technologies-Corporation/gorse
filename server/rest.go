@@ -852,10 +852,7 @@ func (s *RestServer) neighborPage(request *restful.Request) (int, int, error) {
 }
 
 func neighborScores(results []cache.Score, offset, n int) []cache.Score {
-	if offset >= len(results) {
-		return nil
-	}
-	results = results[offset:]
+	results = results[min(offset, len(results)):]
 	if n > 0 && len(results) > n {
 		return results[:n]
 	}
@@ -882,27 +879,45 @@ func (s *RestServer) SearchItemToItem(itemToItemConfig config.ItemToItemConfig, 
 		BadRequest(response, errors.New("neighbor query too large"))
 		return
 	}
-	// VideoHub fork: cache_size bounds precomputed lists and must not set the cost of a query
-	// computed per request, except for n = 0, which asks for everything.
+	// Start with a page-sized search unless n = 0 asks for everything.
 	minimum := min(minNeighborSearch, s.Config.Recommend.CacheSize)
 	if n == 0 {
 		minimum = s.Config.Recommend.CacheSize
 	}
 	queryN := max(offset+n+readItems.Cardinality(), minimum)
-	results, err := s.QueryItemToItem(ctx, itemToItemConfig, itemId, queryN)
-	if err != nil {
-		InternalServerError(response, err)
-		return
+	for {
+		results, err := s.QueryItemToItem(ctx, itemToItemConfig, itemId, queryN)
+		if err != nil {
+			InternalServerError(response, err)
+			return
+		}
+		page, err := s.visibleItemPage(ctx, results, categories, readItems, offset, n)
+		if err != nil {
+			InternalServerError(response, err)
+			return
+		}
+		if len(page) >= n || len(results) < queryN || queryN >= s.Config.Recommend.CacheSize {
+			Ok(response, page)
+			return
+		}
+		// Retry once with the original search window. Filtering in the vector
+		// index would miss items that have since joined the requested category.
+		queryN = s.Config.Recommend.CacheSize
 	}
-	results, err = FilterVisibleItemsByCategories(ctx, s.DataClient, results, categories)
+}
+
+// Both the vector index and a worker's cached candidates can lag item changes.
+// Apply current eligibility before the offset so stale entries don't consume page slots.
+func (s *RestServer) visibleItemPage(ctx context.Context, results []cache.Score,
+	categories []string, readItems mapset.Set[string], offset, n int) ([]cache.Score, error) {
+	results, err := FilterVisibleItemsByCategories(ctx, s.DataClient, results, categories)
 	if err != nil {
-		InternalServerError(response, err)
-		return
+		return nil, err
 	}
 	results = lo.Filter(results, func(result cache.Score, _ int) bool {
 		return !readItems.Contains(result.Id)
 	})
-	Ok(response, neighborScores(results, offset, n))
+	return neighborScores(results, offset, n), nil
 }
 
 func (s *RestServer) getUserToUser(request *restful.Request, response *restful.Response) {
@@ -995,12 +1010,32 @@ func (s *RestServer) getCollaborativeFiltering(request *restful.Request, respons
 		PageNotFound(response, errors.New("collaborative filtering recommendation is disabled"))
 		return
 	}
-	// Get user id
+	ctx := request.Request.Context()
+	offset, n, err := s.neighborPage(request)
+	if err != nil {
+		BadRequest(response, err)
+		return
+	}
+	readItems, err := s.readItemIDs(ctx, request.QueryParameter("user-id"))
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	// Read the bounded list without a category predicate. A refresh from an old
+	// model can overwrite even a corrected category in the cache.
 	userId := request.PathParameter("user-id")
-	categories := ReadCategories(request, nil)
-	// VideoHub fork: upstream reads the final ranked list here, which getRecommend already serves.
 	s.SetLastModified(request, response, cache.Key(cache.CollaborativeFilteringUpdateTime, userId))
-	s.SearchDocuments(cache.CollaborativeFiltering, userId, categories, nil, request, response)
+	items, err := s.CacheClient.SearchScores(ctx, cache.CollaborativeFiltering, userId, nil, 0, s.Config.Recommend.CacheSize)
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	page, err := s.visibleItemPage(ctx, items, ReadCategories(request, nil), readItems, offset, n)
+	if err != nil {
+		InternalServerError(response, err)
+		return
+	}
+	Ok(response, page)
 }
 
 func (s *RestServer) getRecommend(request *restful.Request, response *restful.Response) {

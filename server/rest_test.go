@@ -990,7 +990,7 @@ func (suite *ServerTestSuite) TestNeighborPagination() {
 	scores := []cache.Score{{Id: "a"}, {Id: "b"}, {Id: "c"}}
 	suite.Equal(scores[1:2], neighborScores(scores, 1, 1))
 	suite.Equal(scores[1:], neighborScores(scores, 1, 0))
-	suite.Nil(neighborScores(scores, len(scores), 1))
+	suite.Equal([]cache.Score{}, neighborScores(scores, len(scores), 1))
 	suite.Nil(neighborScores(nil, 1, 1))
 }
 
@@ -1065,8 +1065,11 @@ func (suite *ServerTestSuite) TestNonPersonalizedRecommend() {
 			assert.NoError(t, err)
 			err = suite.CacheClient.Set(ctx, cache.Time(cache.Key(operator.Collection+"_update_time", operator.Subset), lastModified))
 			assert.NoError(t, err)
-			// hidden item
-			assert.NoError(t, suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: documents[3].Id}}))
+			var items []data.Item
+			for _, document := range documents {
+				items = append(items, data.Item{ItemId: document.Id, Categories: document.Categories})
+			}
+			assert.NoError(t, suite.DataClient.BatchInsertItems(ctx, items))
 			apitest.New().
 				Handler(suite.handler).
 				Patch("/api/item/"+strconv.Itoa(i)+"3").
@@ -1155,14 +1158,38 @@ func (suite *ServerTestSuite) TestNonPersonalizedRecommend() {
 
 func (suite *ServerTestSuite) TestCollaborativeFilteringIsNotTheRankedList() {
 	ctx := suite.T().Context()
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{{ItemId: "similar-taste"}}))
 	suite.Require().NoError(suite.CacheClient.AddScores(ctx, cache.CollaborativeFiltering, "0",
 		[]cache.Score{{Id: "similar-taste", Score: -1, Categories: []string{""}}}))
 	suite.Require().NoError(suite.CacheClient.AddScores(ctx, cache.Recommend, "0",
 		[]cache.Score{{Id: "ranked", Score: 1, Categories: []string{""}}}))
 
 	suite.Equal([]string{"similar-taste"}, suite.neighborIds("/api/collaborative-filtering/0"))
-	apitest.New().Handler(suite.handler).Get("/api/recommend/0").Header("X-API-Key", apiKey).
+	apitest.New().Handler(suite.handler).Get("/api/recommend/0").Query("n", "1").Header("X-API-Key", apiKey).
 		Expect(suite.T()).Status(http.StatusOK).Body(suite.marshal([]string{"ranked"})).End()
+}
+
+func (suite *ServerTestSuite) TestCollaborativeFilteringChecksCurrentItemsBeforePaging() {
+	ctx := suite.T().Context()
+	suite.Require().NoError(suite.DataClient.BatchInsertItems(ctx, []data.Item{
+		{ItemId: "hidden", IsHidden: true, Categories: []string{"movie"}},
+		{ItemId: "moved", Categories: []string{"series"}},
+		{ItemId: "first", Categories: []string{"movie"}},
+		{ItemId: "second", Categories: []string{"movie"}},
+	}))
+	// A worker refresh from an older model can restore stale IDs and categories.
+	suite.Require().NoError(suite.CacheClient.AddScores(ctx, cache.CollaborativeFiltering, "0", []cache.Score{
+		{Id: "deleted", Score: 5, Categories: []string{"movie"}},
+		{Id: "hidden", Score: 4, Categories: []string{"movie"}},
+		{Id: "moved", Score: 3, Categories: []string{"movie"}},
+		{Id: "first", Score: 2, Categories: []string{"series"}},
+		{Id: "second", Score: 1, Categories: []string{"movie"}},
+	}))
+
+	const path = "/api/collaborative-filtering/0"
+	suite.Equal([]string{"moved", "first", "second"}, suite.neighborIds(path))
+	suite.Equal([]string{"first"}, suite.neighborIds(path+"/movie?n=1"))
+	suite.Equal([]string{"second"}, suite.neighborIds(path+"?category=movie&offset=1&n=1"))
 }
 
 func (suite *ServerTestSuite) TestUserToUser() {

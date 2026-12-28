@@ -310,16 +310,22 @@ data query. Track direct fallback results with
 `gorse_server_item_to_item_fallback_total{recommender,result}`.
 
 `GET /api/item-to-item/{name}/{item-id}` searches for the requested page plus
-the user's read items, and for at least 30 neighbors so that small pages survive
-the visibility check. Upstream searches for at least `recommend.cache_size`,
+the user's read items, with a minimum of 30 or the cache size if smaller.
+The server checks visibility and categories in the data store before paging.
+If filtering a full search leaves the page short, it retries once with up to
+`recommend.cache_size` neighbors. This also finds newly recategorized items
+whose vector metadata is stale.
+Upstream searches for at least `recommend.cache_size`,
 so a larger candidate cache would slow every direct query.
 
 `GET /api/collaborative-filtering/{user-id}` returns the matrix factorization
 candidates that the worker caches for the user. Upstream returns the final
 ranked list there, the same items as `GET /api/recommend/{user-id}`, so a caller
 that blends both endpoints counts one list twice. Scores are dot products. They
-can be negative and are comparable only within one response. Hiding, recategorizing
-or deleting an item updates this list too, which upstream does not do.
+can be negative and are comparable only within one response. Item changes update
+the cache. A worker can refresh it from an older model, so the server also checks
+the current visibility and categories of up to `recommend.cache_size` candidates
+in one ID-only query before excluding read items and applying pagination.
 
 Feedback queries deduplicate reads within groups of 64 signals and preserve
 their order and repeated contributions. Workers coalesce concurrent loads
